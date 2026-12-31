@@ -1,0 +1,257 @@
+<h2 id="c25-cpu">CPU throttling and the p99 problem</h2>
+
+<p>The most common reason for a mysterious tail on Kubernetes is CPU throttling: the kernel pausing a container that has used its CPU allowance, even though the node has idle cores. <a class="xref" href="#ch-10">Chapter 10</a> explained how CPU limits become CFS quota. This section explains why that quota hurts latency far more than average CPU graphs suggest, and how to prove it.</p>
+
+<h3 id="c25-cfs-recap">CFS quota in one minute</h3>
+
+<p>A CPU limit is enforced by <dfn>CFS bandwidth control</dfn>, a feature of the Linux scheduler. With cgroup v2 the kubelet writes the limit to the container's <code>cpu.max</code> file as two numbers: a quota and a period, both in microseconds. The period is 100 ms (100000 µs). A limit of <code>500m</code> becomes <code>50000 100000</code>: the container may consume 50 ms of CPU time in every 100 ms window, summed across all of its threads and all the cores they run on. When the quota is spent, every thread in the cgroup is taken off the CPU until the next period starts. That pause is <dfn>throttling</dfn>.</p>
+
+<p>Two details make this dangerous. First, quota is CPU time, not cores: four threads running in parallel burn quota four times as fast as one. Second, the pause is absolute. A throttled thread does not run at all, whatever its priority and however idle the node is.</p>
+
+<h3 id="c25-throttle-p99">Why throttling lands in the tail</h3>
+
+<p>Consider a request that needs 160 ms of CPU work that the runtime can spread over four threads, such as a handler plus parallel garbage collection. <a class="xref" href="#c25-fig-throttle"></a> runs it twice: once with no CPU limit on a node with four idle cores, and once with a limit of 1 CPU.</p>
+
+<figure class="fig" id="c25-fig-throttle">
+<div class="fig-frame">
+<svg viewBox="0 28 960 364" role="img" aria-label="Timeline of four threads. Without a limit the work finishes in 40 milliseconds. With a 1 CPU limit the threads exhaust the 100 millisecond quota in 25 milliseconds, are throttled for 75 milliseconds, then finish 15 milliseconds into the next period, at 115 milliseconds.">
+  <!-- section A -->
+  <text class="t-b" x="24" y="76">No CPU limit</text>
+  <text class="t-sm" x="24" y="94">4 idle cores</text>
+  <text class="t-sm t-end" x="188" y="73">T1</text>
+  <text class="t-sm t-end" x="188" y="99">T2</text>
+  <text class="t-sm t-end" x="188" y="125">T3</text>
+  <text class="t-sm t-end" x="188" y="151">T4</text>
+  <rect class="d-pod" x="200" y="60" width="144" height="18" rx="3"/>
+  <rect class="d-pod" x="200" y="86" width="144" height="18" rx="3"/>
+  <rect class="d-pod" x="200" y="112" width="144" height="18" rx="3"/>
+  <rect class="d-pod" x="200" y="138" width="144" height="18" rx="3"/>
+  <line class="d-ln acc" x1="344" y1="52" x2="344" y2="164"/>
+  <text class="t-sm t-acc" x="352" y="73">done at 40 ms</text>
+
+  <line class="d-grid" x1="24" y1="180" x2="936" y2="180"/>
+
+  <!-- section B -->
+  <text class="t-b" x="24" y="228">Limit: 1 CPU</text>
+  <text class="t-sm" x="24" y="246">cpu.max:</text>
+  <text class="t-sm t-mono" x="24" y="264">100000 100000</text>
+  <text class="t-sm t-mid" x="380" y="200">period 1: 100 ms of quota</text>
+  <text class="t-sm t-mid" x="740" y="200">period 2: quota refilled</text>
+  <text class="t-sm t-end" x="188" y="225">T1</text>
+  <text class="t-sm t-end" x="188" y="251">T2</text>
+  <text class="t-sm t-end" x="188" y="277">T3</text>
+  <text class="t-sm t-end" x="188" y="303">T4</text>
+
+  <rect class="d-pod" x="200" y="212" width="90" height="18" rx="3"/>
+  <rect class="d-bad" x="290" y="212" width="270" height="18" rx="3"/>
+  <rect class="d-pod" x="560" y="212" width="54" height="18" rx="3"/>
+  <rect class="d-pod" x="200" y="238" width="90" height="18" rx="3"/>
+  <rect class="d-bad" x="290" y="238" width="270" height="18" rx="3"/>
+  <rect class="d-pod" x="560" y="238" width="54" height="18" rx="3"/>
+  <rect class="d-pod" x="200" y="264" width="90" height="18" rx="3"/>
+  <rect class="d-bad" x="290" y="264" width="270" height="18" rx="3"/>
+  <rect class="d-pod" x="560" y="264" width="54" height="18" rx="3"/>
+  <rect class="d-pod" x="200" y="290" width="90" height="18" rx="3"/>
+  <rect class="d-bad" x="290" y="290" width="270" height="18" rx="3"/>
+  <rect class="d-pod" x="560" y="290" width="54" height="18" rx="3"/>
+
+  <line class="d-ln thin dash" x1="560" y1="206" x2="560" y2="316"/>
+  <line class="d-ln thin dash" x1="920" y1="206" x2="920" y2="316"/>
+  <line class="d-ln bad" x1="614" y1="206" x2="614" y2="316"/>
+  <text class="t-sm t-bad" x="622" y="225">done at 115 ms</text>
+
+  <text class="t-sm t-mid" x="245" y="332">25 ms</text>
+  <text class="t-sm t-bad t-mid" x="425" y="332">throttled for 75 ms</text>
+  <text class="t-sm t-mid" x="587" y="332">15 ms</text>
+
+  <!-- axis -->
+  <line class="d-ln thin" x1="200" y1="352" x2="920" y2="352"/>
+  <line class="d-ln thin" x1="200" y1="352" x2="200" y2="358"/>
+  <line class="d-ln thin" x1="380" y1="352" x2="380" y2="358"/>
+  <line class="d-ln thin" x1="560" y1="352" x2="560" y2="358"/>
+  <line class="d-ln thin" x1="740" y1="352" x2="740" y2="358"/>
+  <line class="d-ln thin" x1="920" y1="352" x2="920" y2="358"/>
+  <text class="t-xs t-mid" x="200" y="372">0</text>
+  <text class="t-xs t-mid" x="380" y="372">50</text>
+  <text class="t-xs t-mid" x="560" y="372">100</text>
+  <text class="t-xs t-mid" x="740" y="372">150</text>
+  <text class="t-xs t-mid" x="920" y="372">200 ms</text>
+</svg>
+</div>
+<figcaption>Four threads spend a 100 ms quota in 25 ms of wall time and then sit idle for 75 ms while the node's cores are free. The same 160 ms of CPU work takes 115 ms instead of 40 ms, and averaged over a minute the container still looks only a few percent busy.</figcaption>
+</figure>
+
+<p>This is the p99 problem in one picture. The container's average CPU use over a minute is tiny, so dashboards say it is idle. But any request that arrives during a burst (a GC cycle, a cache warm-up, a spike of concurrent requests) can lose up to 75 ms per period, and a request that spans several periods loses that several times. Multi-threaded runtimes make it worse: a Go or JVM process on a 32-core node starts dozens of threads, and dozens of threads exhaust a 2-CPU quota in a few milliseconds.</p>
+
+<p>A typical case: <code>checkout</code> has a 2 CPU limit and runs on a 16-core node. During a GC cycle the Go runtime puts mark workers on every idle P (its logical processors, one per <code>GOMAXPROCS</code>). If <code>GOMAXPROCS</code> is 16, sixteen threads burn the 200 ms quota in about 12.5 ms and the whole process freezes for the remaining 87.5 ms of the period. Every in-flight request gains 87.5 ms at once, and the p99 jumps while the p50 hardly moves.</p>
+
+<aside class="note deep">
+<p class="note-t">Under the hood</p>
+<p>The kernel does not check quota on every instruction. A per-cgroup global pool holds the period's quota, and each CPU's runqueue borrows it in slices (the <code>sched_cfs_bandwidth_slice_us</code> sysctl, 5 ms by default). A runqueue that runs out of local slice and cannot borrow more from the pool is throttled until the period timer refills the pool. Kernels before 5.4 also expired unused per-CPU slices, which throttled applications that never reached their quota; that bug made CPU limits look worse than they are on modern kernels. Linux 5.14 added <code>cpu.max.burst</code>, which lets a cgroup carry unused quota into a burst, but the kubelet does not expose it.</p>
+</aside>
+
+<h3 id="c25-measure-throttle">Measuring throttling</h3>
+
+<p>cAdvisor, built into the kubelet, exports three counters per container: <code>container_cpu_cfs_periods_total</code> (periods in which the container was runnable), <code>container_cpu_cfs_throttled_periods_total</code> (periods in which it hit the quota) and <code>container_cpu_cfs_throttled_seconds_total</code>. The ratio of the first two is the share of periods in which the container was throttled:</p>
+
+<pre class="code" data-lang="promql" data-title="throttling-ratio.promql"><code>sum by (namespace, pod, container) (
+  rate(container_cpu_cfs_throttled_periods_total{namespace="tidewater", container!=""}[5m])
+)
+/
+sum by (namespace, pod, container) (
+  rate(container_cpu_cfs_periods_total{namespace="tidewater", container!=""}[5m])
+)</code></pre>
+
+<p>A ratio above about 5% on a latency-critical service deserves attention; above 25% it is almost certainly in your p99. Compare it with CPU usage: a container using 30% of its limit on average while throttled in 40% of periods is bursting, and the bursts are what your slow requests see.</p>
+
+<p>Throttling counters say the quota bit; they do not say how long work waited. <dfn>Pressure stall information</dfn> (PSI) does. The kernel tracks, per cgroup, the share of time in which at least one task was ready to run but waiting for CPU, memory or I/O. The kubelet exposes these as <code>container_pressure_cpu_waiting_seconds_total</code> and related counters on its <code>/metrics/cadvisor</code> endpoint <span class="ver">v1.36 stable</span>, on kernels with PSI enabled (4.20 or later). A rising <code>rate()</code> of the CPU waiting counter means the container's threads are queuing for CPU, whether because of throttling or because the node is genuinely contended.</p>
+
+<pre class="code" data-lang="promql" data-title="cpu-pressure.promql"><code># Fraction of time checkout had runnable work but no CPU to run it on
+rate(container_pressure_cpu_waiting_seconds_total{namespace="tidewater", container="checkout"}[5m])</code></pre>
+
+<aside class="note debug">
+<p class="note-t">Debug it: p99 is high but CPU looks low</p>
+<p><strong>Symptom:</strong> <code>checkout</code> p99 doubled, <code>kubectl top pod</code> shows 400m against a 2 CPU limit. <strong>Check:</strong> run the throttling-ratio query for the Pods, then read the cgroup directly with <code>kubectl exec -n tidewater deploy/checkout -- cat /sys/fs/cgroup/cpu.stat</code> twice, a minute apart. <strong>Interpret:</strong> if <code>nr_throttled</code> grows nearly as fast as <code>nr_periods</code>, the container hits its quota in most periods despite a low average. Check the runtime's thread count next (<code>GOMAXPROCS</code>, JVM active processor count) before raising the limit.</p>
+</aside>
+
+<aside class="note lab">
+<p class="note-t">Try it: watch CFS throttle a container</p>
+<p>In your kind cluster <code>codex</code>, run four busy loops under a 500m limit and read the cgroup counters.</p>
+<pre class="code" data-lang="yaml" data-title="burner.yaml"><code>apiVersion: v1
+kind: Pod
+metadata:
+  name: burner
+  namespace: tidewater
+spec:
+  containers:
+    - name: burner
+      image: busybox:1.36
+      command: ["sh", "-c", "for i in 1 2 3 4; do (while :; do :; done) &amp; done; wait"]
+      resources:
+        requests:
+          cpu: 500m
+          memory: 32Mi
+        limits:
+          cpu: 500m
+          memory: 32Mi</code></pre>
+<pre class="term"><code>$ kubectl apply -f burner.yaml
+pod/burner created
+$ kubectl exec -n tidewater burner -- cat /sys/fs/cgroup/cpu.max
+50000 100000
+$ sleep 30; kubectl exec -n tidewater burner -- cat /sys/fs/cgroup/cpu.stat
+usage_usec 15032412
+user_usec 15011877
+system_usec 20535
+nr_periods 301
+nr_throttled 300
+throttled_usec 104871633
+nr_bursts 0
+burst_usec 0</code></pre>
+<p>About 30 seconds of wall time gave 15 seconds of CPU (0.5 CPU, as limited), and 300 of 301 periods were throttled. <code>throttled_usec</code> is larger than the wall time because it sums the throttled time of every CPU's runqueue. Change the limit to <code>2</code>, re-create the Pod and compare. Delete the Pod when you are done.</p>
+</aside>
+
+<h3 id="c25-throttle-fix">Fixing it: limits, threads, or both</h3>
+
+<p><a class="xref" href="#ch-10">Chapter 10</a> laid out the CPU limits debate. For latency-critical services the evidence points one way, and this is what Tidewater does:</p>
+
+<ol>
+<li><strong>Set CPU requests from measured p95 usage plus headroom</strong>, so the scheduler and the CFS weights guarantee the CPU you need under contention.</li>
+<li><strong>Remove the CPU limit</strong> from latency-critical services (<code>checkout</code>, <code>payments</code>, the gateway proxies), or set it well above the peak parallel demand, for example 2 to 4 times the request. Keep memory limits equal to requests.</li>
+<li><strong>Match the runtime's parallelism to the CPU you pay for.</strong> Without a limit, a runtime that sizes itself from the node's core count can still flood the CPU; with a limit, it must not run more threads than the limit allows. The next section shows how.</li>
+<li><strong>Keep limits where isolation matters more than latency</strong>: batch jobs, untrusted tenants, CI runners. Use <code>ResourceQuota</code> and node pools to bound noisy neighbours instead of per-container throttling.</li>
+</ol>
+
+<aside class="note gotcha">
+<p class="note-t">Gotcha: in-place resize does not fix thread counts</p>
+<p>With in-place Pod resize <span class="ver">v1.35 stable</span> you can raise a CPU limit without restarting the Pod. The kernel applies the new <code>cpu.max</code> at once, but a runtime that read the CPU count at startup keeps its old thread pool sizes. Go 1.25 and later re-read the limit periodically; the JVM and most thread pools do not.</p>
+</aside>
+
+<h2 id="c25-runtimes">Runtimes that know their limits</h2>
+
+<p>Every language runtime makes two sizing decisions at startup: how many threads to run in parallel, and how much memory to use before collecting garbage. Outside containers they base both on the machine. Inside a container the "machine" is a slice of a node, and a runtime that does not read its cgroup makes the wrong decision in both directions: too many threads for its CPU limit, or a heap that grows past its memory limit and gets the container OOM-killed (exit code 137).</p>
+
+<h3 id="c25-go">Go: GOMAXPROCS and GOMEMLIMIT</h3>
+
+<p><dfn>GOMAXPROCS</dfn> is the number of operating system threads that can execute Go code at the same time. Before Go 1.25 it defaulted to the number of CPUs on the node, ignoring cgroups entirely, which is exactly the 16-threads-on-a-2-CPU-limit trap above. The <code>go.uber.org/automaxprocs</code> library fixed this by reading the CFS quota at startup (it rounds fractional limits down).</p>
+
+<p>Go 1.25 made the runtime container-aware. On Linux it reads the cgroup CPU limit and, if that is lower than the CPU count, uses it as the default <code>GOMAXPROCS</code>, rounding a fractional limit up. It also re-checks periodically, so an in-place resize takes effect. It does not look at CPU requests. So a Go 1.25 service with a CPU limit is sized correctly, but a service with no CPU limit (the recommendation above) still sizes itself to the whole node. Set <code>GOMAXPROCS</code> from the request in that case. Setting the variable disables the automatic behaviour.</p>
+
+<p><dfn>GOMEMLIMIT</dfn> (Go 1.19+) is a soft memory limit for the Go runtime: as the heap approaches it, the garbage collector runs more often to stay under it. Set it to about 90% of the container's memory limit, leaving room for goroutine stacks, cgo and non-heap memory. Without it, Go only collects when the heap doubles (the <code>GOGC=100</code> default), and a service with a 600 MiB live heap can try to grow to 1.2 GiB inside a 1 GiB limit.</p>
+
+<pre class="code" data-lang="yaml" data-title="checkout-deployment.yaml" data-hl="23-24,26-32"><code>apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: checkout
+  namespace: tidewater
+spec:
+  replicas: 6
+  selector:
+    matchLabels:
+      app: checkout
+  template:
+    metadata:
+      labels:
+        app: checkout
+    spec:
+      containers:
+        - name: checkout
+          image: ghcr.io/tidewater/checkout:1.8.2
+          resources:
+            requests:
+              cpu: "2"
+              memory: 1Gi
+            limits:
+              memory: 1Gi          # no CPU limit for this latency-critical service
+          env:
+            - name: GOMAXPROCS      # threads = CPUs we requested, not the node's 16
+              valueFrom:
+                resourceFieldRef:
+                  resource: requests.cpu
+                  divisor: "1"
+            - name: GOMEMLIMIT
+              value: "920MiB"       # about 90% of the 1Gi memory limit</code></pre>
+
+<p>The downward API rounds CPU up to a whole number when the divisor is <code>1</code>, so a request of <code>1500m</code> yields <code>GOMAXPROCS=2</code>. Do not feed <code>limits.memory</code> into <code>GOMEMLIMIT</code> through the downward API with a <code>Mi</code> divisor: the runtime reads a bare number as bytes. Write the value with its unit, or use a library such as <code>automemlimit</code> that reads the cgroup and applies a ratio.</p>
+
+<h3 id="c25-jvm">The JVM: heap percentage and processor count</h3>
+
+<p>Modern JVMs (JDK 11 and later, and 8u191 and later) read cgroup limits by default through <code>-XX:+UseContainerSupport</code>. Two defaults still bite. The maximum heap defaults to 25% of the container's memory limit (<code>-XX:MaxRAMPercentage=25</code>), so a <code>payments</code> Pod with a 4 GiB limit gets a 1 GiB heap and wastes most of the memory you pay for. And the active processor count comes from the CPU quota; recent JDKs (19 and later, and late-2022 updates of 11 and 17) ignore CPU shares. With no CPU limit, the JVM sees every core on the node and sizes GC and JIT thread pools for it. With a limit below 2 CPUs or less than about 1.8 GiB of memory, the JVM decides it is not a "server-class machine" and picks the Serial collector, whose stop-the-world pauses land straight in your tail.</p>
+
+<pre class="code" data-lang="yaml" data-title="payments-container-excerpt.yaml"><code>containers:
+  - name: payments
+    image: ghcr.io/tidewater/payments:4.2.0
+    resources:
+      requests:
+        cpu: "2"
+        memory: 4Gi
+      limits:
+        memory: 4Gi
+    env:
+      - name: JAVA_TOOL_OPTIONS
+        value: "-XX:MaxRAMPercentage=75.0 -XX:ActiveProcessorCount=2 -XX:+UseG1GC -XX:+ExitOnOutOfMemoryError"</code></pre>
+
+<p>75% leaves room for metaspace, thread stacks, direct buffers and the code cache. Check what the JVM decided with <code>kubectl exec</code> and <code>java -XshowSettings:system -version</code>, which prints the container limits the JVM detected.</p>
+
+<h3 id="c25-node-python">Node.js, Python and the rest</h3>
+
+<p>Node.js runs JavaScript on one main thread, so CPU limits above 1 CPU help only its libuv thread pool (4 threads by default, <code>UV_THREADPOOL_SIZE</code>) and GC helper threads. Recent Node.js versions size the default heap from the container memory limit, but conservatively (about half of it in Node.js 20, with a cap near 2 GiB), so set <code>--max-old-space-size</code> in MiB explicitly, around 75% of the limit. Scale <code>storefront</code> with more Pods, not bigger ones.</p>
+
+<p>CPython's <code>os.cpu_count()</code> returns the node's CPU count, not the container's limit. Worker formulas such as gunicorn's "2 × cores + 1" then start 33 processes in a Pod allowed 1 CPU, and each process has its own memory. Set the worker count for <code>catalog</code> explicitly from its CPU request.</p>
+
+<div class="tbl-wrap">
+<table>
+<thead><tr><th>Runtime</th><th>Reads from the cgroup by default</th><th>Typical trap</th><th>Set explicitly</th></tr></thead>
+<tbody>
+<tr><td>Go before 1.25</td><td>Nothing</td><td><code>GOMAXPROCS</code> = node cores; heap grows to OOM</td><td><code>GOMAXPROCS</code> (or automaxprocs), <code>GOMEMLIMIT</code></td></tr>
+<tr><td>Go 1.25+</td><td>CPU limit (rounded up, re-read live)</td><td>No CPU limit means node-wide parallelism</td><td><code>GOMAXPROCS</code> from requests when unlimited; <code>GOMEMLIMIT</code></td></tr>
+<tr><td>JVM (11+, 8u191+)</td><td>Memory limit, CPU quota</td><td>25% heap; node-wide threads without a CPU limit; Serial GC below 2 CPUs</td><td><code>-XX:MaxRAMPercentage</code>, <code>-XX:ActiveProcessorCount</code>, GC choice</td></tr>
+<tr><td>Node.js</td><td>Memory limit for the default heap</td><td>Heap far below the limit, or one main thread starved</td><td><code>--max-old-space-size</code>, <code>UV_THREADPOOL_SIZE</code></td></tr>
+<tr><td>CPython</td><td>Nothing (<code>os.cpu_count()</code> is node-wide)</td><td>Dozens of worker processes</td><td>Worker count</td></tr>
+</tbody>
+</table>
+</div>
+
+<aside class="note gotcha">
+<p class="note-t">Gotcha: the base image upgrade that changed your latency</p>
+<p>Rebuilding <code>checkout</code> with Go 1.25 silently changes <code>GOMAXPROCS</code> for every Pod that has a CPU limit and no explicit setting. That is usually an improvement, but it changes GC behaviour and throughput, so treat a toolchain bump on a latency-critical service like a configuration change: load test it.</p>
+</aside>

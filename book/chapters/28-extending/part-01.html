@@ -1,0 +1,43 @@
+<h2 id="c28-schema">A new noun needs a verb</h2>
+
+<p>A CustomResourceDefinition adds an API type with a schema, scope and served versions. A custom resource is one instance. A controller watches instances and acts. An operator is a controller with domain knowledge such as backup, failover and upgrade rules. Installing the schema alone provides storage and validation, with no database creation.</p>
+
+<pre class="code" data-lang="yaml"><code>apiVersion: platform.example.com/v1
+kind: ShopDatabase
+metadata: {name: orders, namespace: shop}
+spec:
+  tier: standard
+  recoveryClass: hourly</code></pre>
+
+<p>This fictional API needs a matching CRD and controller. The requester chooses a tier. The platform decides network, backup and access settings. Status should report conditions, observedGeneration and a safe reference to the provisioned resource. Keep credentials out of status.</p>
+
+<h2 id="c28-loop">The most expensive three seconds</h2>
+
+<p>At 10:00:00 the cloud accepts a database request. At 10:00:03 the controller dies before saving the result. A naive retry creates a second bill. Use a deterministic external identifier based on the resource UID and a provider idempotency key when supported. Look up existing work on every retry and verify ownership before adoption.</p>
+
+<pre class="code" data-lang="text"><code>read latest object by namespace and name
+if gone, finish
+if deleting, reconcile cleanup and return
+ensure cleanup finalizer is recorded before external creation
+find external resource by stable owner UID
+create only when absence is established
+compare observed and desired settings
+write status only if meaningfully changed</code></pre>
+
+<p>An authorization error or timeout tells you nothing about absence. Requeue transient failures with bounded exponential backoff and jitter. Report invalid inputs as actionable conditions. Avoid a loop where every reconciliation changes only a timestamp and triggers the next write.</p>
+
+<h2 id="c28-finalizer">Deletion is a workflow</h2>
+
+<p>A deletion timestamp plus a finalizer keeps the object available while cleanup completes. Confirm your retention agreement first. If data must survive, detach management and record the handoff. If destruction was explicitly intended, verify completion before removing your own finalizer. A missing controller can leave deletion waiting indefinitely.</p>
+
+<h2 id="c28-evolution">Change the contract safely</h2>
+
+<p>When adding a new version, support old clients, test conversion round trips, migrate stored objects and verify stored versions before retiring the old representation. Conversion webhooks are availability dependencies. Test reading old objects while a rollout is in progress.</p>
+
+<aside class="note lab"><p class="note-t">Try it</p><p>Simulate a crash after every line of the pseudocode. For each restart, explain how it can tell whether the external operation happened. Include the case where two reconcile attempts overlap.</p></aside>
+
+<div class="recap"><p class="note-t">Keep this in mind</p><p>Design around repeated observations. A controller must converge safely after lost replies, restarts and deletion.</p></div>
+
+<div class="quiz"><p class="note-t">Check your reasoning</p><details><summary>What makes a condition stale?</summary><p>Its observed generation may trail the current spec. Check the controller’s progress before trusting Ready.</p></details></div>
+
+<p class="deeper"><a href="https://kubernetes.io/docs/concepts/extend-kubernetes/api-extension/custom-resources/">Go deeper · Extending Kubernetes: CRDs, Controllers and Operators</a></p>

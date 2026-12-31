@@ -1,0 +1,296 @@
+<h2 id="c31-images">Images and container creation</h2>
+
+<p>Between "scheduled" and "running" the kubelet must pull the image and assemble the container's configuration: environment variables, mounts, security settings. Failures here show up as <code>ErrImagePull</code>, which becomes <code>ImagePullBackOff</code> while the kubelet waits to retry (the same 10-second doubling to a 300-second cap as crash loops), or as <code>CreateContainerConfigError</code>. In production, Tidewater's nodes pull through an Azure Container Registry cache, <code>tidewaterprod.azurecr.io</code>, that mirrors <code>ghcr.io/tidewater</code>.</p>
+
+<div class="playbook">
+<h3 id="c31-pb-image-pull">ImagePullBackOff: authentication, registry or rate limit</h3>
+<p><span class="sym">failed to authorize: failed to fetch oauth token: unexpected status: 401 Unauthorized</span></p>
+<h4>What you see</h4>
+<pre class="term"><code>$ kubectl describe pod payments-7c5d9e8f4-wq2hn -n tidewater-prod | tail -6
+  Type     Reason   Age                  From     Message
+  ----     ------   ----                 ----     -------
+  Normal   Pulling  2m31s (x4 over 4m)   kubelet  Pulling image "tidewaterprod.azurecr.io/tidewater/payments:2.4.1"
+  Warning  Failed   2m30s (x4 over 4m)   kubelet  Failed to pull image "tidewaterprod.azurecr.io/tidewater/payments:2.4.1": failed to pull and unpack image "tidewaterprod.azurecr.io/tidewater/payments:2.4.1": failed to resolve reference "tidewaterprod.azurecr.io/tidewater/payments:2.4.1": failed to authorize: failed to fetch oauth token: unexpected status: 401 Unauthorized
+  Warning  Failed   2m30s (x4 over 4m)   kubelet  Error: ErrImagePull
+  Normal   BackOff  61s (x7 over 4m)     kubelet  Back-off pulling image "tidewaterprod.azurecr.io/tidewater/payments:2.4.1"</code></pre>
+<h4>Diagnose</h4>
+<ol>
+<li>Read the end of the <code>Failed to pull image</code> message; it names the stage that failed.
+<ul>
+<li><code>not found</code>: the repository or tag does not exist.</li>
+<li><code>401 Unauthorized</code>, <code>failed to fetch anonymous token</code>: no usable credentials. A wrong image name can also produce a 401, because the registry refuses to say whether a private repository exists.</li>
+<li><code>403 Forbidden</code>: credentials accepted, access refused, often a registry firewall or private endpoint rule.</li>
+<li><code>i/o timeout</code>, <code>no such host</code>, <code>TLS handshake timeout</code>, <code>connection reset by peer</code>: the network path or DNS from the node.</li>
+<li><code>429 Too Many Requests</code>, <code>toomanyrequests</code>: a public registry's rate limit. <code>pull QPS exceeded</code>: the kubelet's own pull rate limit (<code>registryPullQPS</code>, default 5).</li>
+<li><code>no match for platform in manifest</code>: go to <a class="xref" href="#c31-pb-arch-mismatch">the architecture playbook</a>.</li>
+</ul></li>
+<li>Prove the reference exists from your workstation: <code>az acr repository show-tags --name tidewaterprod --repository tidewater/payments --output table</code>, or <code>docker manifest inspect</code> for other registries.</li>
+<li>See which credentials the Pod brings: <code>kubectl get pod payments-7c5d9e8f4-wq2hn -n tidewater-prod -o jsonpath='{.spec.imagePullSecrets}'</code>, plus any secrets attached to its ServiceAccount. To check which registries a pull secret covers without printing the credentials: <code>kubectl get secret ghcr-pull -n tidewater-prod -o jsonpath='{.data.\.dockerconfigjson}' | base64 -d | jq '.auths | keys'</code>.</li>
+<li>Separate cluster configuration from the node's network by testing from the node itself. In a node debug shell, <code>crictl pull</code> exercises DNS, routing and TLS from that node, though not the kubelet's credential provider.</li>
+</ol>
+<h4>Likely causes</h4>
+<ol>
+<li><strong>A wrong name or a tag that was never pushed</strong>: the CI push step failed after the deploy step ran, or a hostname typo such as <code>azureacr.io</code>.</li>
+<li><strong>Missing or expired credentials</strong>: an <code>imagePullSecret</code> that exists in another namespace (Secrets are namespaced), an expired token in the secret, or a node identity that lost its pull role on the registry.</li>
+<li><strong>Network policy around the registry</strong>: a private endpoint without the right private DNS zone link, or a firewall that allows the registry's login host but not its separate data host, so the manifest resolves and the layers time out.</li>
+<li><strong>Rate limiting</strong> by a public registry. Every node behind one NAT address shares one anonymous limit, and a scale-out pulls the same image on twenty nodes at once.</li>
+</ol>
+<h4>Fix</h4>
+<ul>
+<li>Correct the reference, or push the missing tag and wait for the next retry.</li>
+<li>Restore credentials: recreate the pull secret in the right namespace, or re-grant the node identity its pull role.</li>
+<li>Mirror public images into your own registry and pull only from there.</li>
+</ul>
+<h4>Prevent</h4>
+<ul>
+<li>Deploy by digest produced by CI, so a manifest can only reference an image that exists.</li>
+<li>Use node or workload identity for registry access instead of long-lived pull secrets, and add a registry reachability check to cluster provisioning.</li>
+</ul>
+</div>
+
+<aside class="note cloud">
+<p class="note-t">On AKS, EKS and GKE</p>
+<p>On AKS, the kubelet identity needs the <code>AcrPull</code> role on the registry (or <code>Container Registry Repository Reader</code> on registries that use attribute-based access control); <code>az aks update --attach-acr</code> grants the former. <code>az aks check-acr --resource-group rg-tidewater-prod --name aks-tidewater-prod-weu --acr tidewaterprod.azurecr.io</code> runs a pull check from inside the cluster and is the fastest way to separate identity from network problems. On EKS, the node IAM role needs ECR read permissions; on GKE, the node service account needs the Artifact Registry Reader role.</p>
+</aside>
+
+<aside class="note gotcha">
+<p class="note-t">Gotcha: <code>IfNotPresent</code> and mutable tags</p>
+<p>With <code>imagePullPolicy: IfNotPresent</code>, a node that already has <code>payments:2.4.1</code> never asks the registry again. Re-push a different image under the same tag and some nodes run the old code while others run the new, with no error anywhere. Never reuse a tag; better, deploy by digest. A related surprise: an image pulled with one Pod's credentials used to be usable by any Pod on that node. With <code>KubeletEnsureSecretPulledImages</code> <span class="ver">v1.35+</span> (beta, on by default), the kubelet checks that a Pod is entitled to an image that was pulled with credentials before reusing it.</p>
+</aside>
+
+<div class="playbook">
+<h3 id="c31-pb-arch-mismatch">Architecture mismatch: exec format error and no matching platform</h3>
+<p><span class="sym">exec /usr/local/bin/checkout: exec format error</span></p>
+<p>One image tag can point to an <dfn>image index</dfn>, a list of per-platform images (for example <code>linux/amd64</code> and <code>linux/arm64</code>); the runtime picks the one matching the node. Two failures follow from that design. If the tag is an index without the node's platform, the pull fails with <code>no match for platform in manifest: not found</code> and you see <code>ImagePullBackOff</code>. If the tag is a single-platform image, the runtime pulls it without checking, the kernel refuses to execute a binary built for another CPU, and the container crash loops with <code>exec format error</code> in its log.</p>
+<h4>What you see</h4>
+<pre class="term"><code>$ kubectl get pods -n tidewater-prod -l app=checkout -o wide
+NAME                       READY   STATUS             RESTARTS     AGE   IP            NODE                            NOMINATED NODE   READINESS GATES
+checkout-6d8f7c5b9-7hjxw   1/1     Running            0            2h    10.244.4.33   aks-user-27384910-vmss000000    &lt;none&gt;           &lt;none&gt;
+checkout-6d8f7c5b9-m4pq2   0/1     CrashLoopBackOff   6 (2m ago)   9m    10.244.9.12   aks-arm64-41920386-vmss000001   &lt;none&gt;           &lt;none&gt;
+$ kubectl logs checkout-6d8f7c5b9-m4pq2 -n tidewater-prod --previous
+exec /usr/local/bin/checkout: exec format error
+$ docker buildx imagetools inspect ghcr.io/tidewater/checkout:1.9.1 | head -3
+Name:      ghcr.io/tidewater/checkout:1.9.1
+MediaType: application/vnd.oci.image.manifest.v1+json
+Digest:    sha256:832ab13829cc6a745bf88843f7040d052a55966545e185922edfb80a44b44c66</code></pre>
+<h4>Diagnose</h4>
+<ol>
+<li>Correlate failures with node architecture: <code>kubectl get nodes -L kubernetes.io/arch</code>. If only the Pods on one architecture fail, stop looking elsewhere.</li>
+<li>Inspect the tag. A <code>MediaType</code> of <code>...image.manifest.v1+json</code> is a single-platform image; <code>...image.index.v1+json</code> is an index, and the output lists each platform it contains.</li>
+<li>If the index lists your platform and you still get <code>exec format error</code>, the image was built for both platforms but something inside it was not: a binary downloaded for <code>amd64</code> during a multi-platform build.</li>
+</ol>
+<h4>Likely causes</h4>
+<ol>
+<li><strong>CI built on an <code>amd64</code> runner without a multi-platform build</strong>, and a new Arm64 pool joined the cluster.</li>
+<li><strong>A Dockerfile that downloads a fixed-architecture binary</strong> instead of using the <code>TARGETARCH</code> build argument.</li>
+<li><strong>An image built on an Apple Silicon laptop</strong> (arm64) and pushed to a registry that amd64 nodes pull from.</li>
+</ol>
+<h4>Fix</h4>
+<ul>
+<li>Now: pin the workload to the architecture it was built for with <code>nodeSelector: {kubernetes.io/arch: amd64}</code>.</li>
+<li>Properly: build an index for every platform you run, <code>docker buildx build --platform linux/amd64,linux/arm64 --push</code>, and use <code>TARGETARCH</code> for anything the Dockerfile downloads.</li>
+</ul>
+<h4>Prevent</h4>
+<ul>
+<li>Fail CI if the pushed tag is not an index containing every platform your clusters run, and smoke test on each architecture.</li>
+<li>Taint new architecture pools until the images that will run there have been verified.</li>
+</ul>
+</div>
+
+<div class="playbook">
+<h3 id="c31-pb-config-error">CreateContainerConfigError: missing ConfigMap or Secret key</h3>
+<p><span class="sym">Error: couldn't find key DATABASE_URL in Secret tidewater/payments-db</span></p>
+<h4>What you see</h4>
+<pre class="term"><code>$ kubectl get pods -n tidewater -l app=payments
+NAME                       READY   STATUS                       RESTARTS   AGE
+payments-58c9f7d6b-v6jtd   0/1     CreateContainerConfigError   0          3m12s
+$ kubectl describe pod payments-58c9f7d6b-v6jtd -n tidewater | tail -1
+  Warning  Failed     9s (x15 over 3m12s)  kubelet  Error: couldn't find key DATABASE_URL in Secret tidewater/payments-db
+$ kubectl get secret payments-db -n tidewater -o jsonpath='{.data}' | jq 'keys'
+[
+  "database-url",
+  "password"
+]</code></pre>
+<h4>Diagnose</h4>
+<ol>
+<li>The event names the object and, when the object exists, the missing key. <code>secret "payments-db" not found</code> or <code>configmap "payments-config" not found</code> means the whole object is missing.</li>
+<li>List the keys that do exist, never the values, as above.</li>
+<li>Compare with what the Pod asks for: <code>kubectl get pod payments-58c9f7d6b-v6jtd -n tidewater -o jsonpath='{.spec.containers[*].env[*].valueFrom}'</code> and any <code>envFrom</code>.</li>
+<li>If the Secret is produced by another system, check that system: <code>kubectl get externalsecret -n tidewater</code> for External Secrets Operator, or the SecretProviderClass and its Pods for the Secrets Store CSI driver (<a class="xref" href="#ch-09">Chapter 9</a>).</li>
+</ol>
+<h4>Likely causes</h4>
+<ol>
+<li><strong>A key name mismatch</strong>, as here: the manifest asks for <code>DATABASE_URL</code>, the secret manager sync produces <code>database-url</code>.</li>
+<li><strong>The object is missing in this namespace</strong>: created elsewhere, a failing sync, or the Deployment applied before the Secret.</li>
+<li><strong>A CSI-synced Secret that nothing mounts yet.</strong> The Secrets Store CSI driver only creates its Kubernetes Secret when a Pod mounts the corresponding volume, so a Pod that reads it through <code>env</code> without mounting the volume waits forever.</li>
+<li><strong>A security check that fails before start</strong>: <code>container has runAsNonRoot and image will run as root</code> surfaces as the same status.</li>
+</ol>
+<h4>Fix</h4>
+<ul>
+<li>Correct the key or create the object. The kubelet keeps retrying, so the container starts on its own once the reference resolves; no redeploy is needed.</li>
+<li>Mark a reference <code>optional: true</code> only if the application genuinely works without it.</li>
+</ul>
+<h4>Prevent</h4>
+<ul>
+<li>Order applies so Secrets and ConfigMaps land before workloads (Argo CD sync waves, Flux dependencies, <a class="xref" href="#ch-27">Chapter 27</a>), and test rendered manifests for references that do not resolve.</li>
+</ul>
+</div>
+
+<h2 id="c31-config">Configuration that does not take effect</h2>
+
+<p>The opposite problem is quieter: nothing fails, and the change you made simply does not reach the application. Whether a ConfigMap or Secret change propagates depends entirely on how the Pod consumes it. <a class="xref" href="#c31-fig-config-propagation"></a> shows the mechanism and the table sums it up.</p>
+
+<figure class="fig" id="c31-fig-config-propagation">
+<div class="fig-frame">
+<svg viewBox="0 0 960 400" role="img" aria-label="Left: the kubelet writes the new ConfigMap content into a new timestamped directory and atomically repoints the ..data symlink, so settings.yaml, a symlink through ..data, shows the new content. Right: a subPath mount is a bind mount of the old file made at container start and keeps showing old content; an environment variable is copied at start and never changes.">
+  <rect class="d-zone" x="24" y="24" width="584" height="360" rx="10"/>
+  <text class="t-cap" x="40" y="46">Whole-volume mount: updates</text>
+  <rect class="d-zone" x="632" y="24" width="304" height="360" rx="10"/>
+  <text class="t-cap" x="648" y="46">subPath and env: never update</text>
+
+  <!-- left: kubelet -->
+  <rect class="d-cp" x="56" y="64" width="200" height="52" rx="8"/>
+  <text class="t-b t-mid" x="156" y="87">kubelet</text>
+  <text class="t-sm t-mid" x="156" y="105">resyncs about every minute</text>
+
+  <rect class="d-box" x="56" y="148" width="200" height="44" rx="6"/>
+  <text class="t-mono t-mid" x="156" y="168">settings.yaml</text>
+  <text class="t-xs t-mid" x="156" y="184">symlink</text>
+
+  <rect class="d-box" x="304" y="148" width="168" height="44" rx="6"/>
+  <text class="t-mono t-mid" x="388" y="168">..data</text>
+  <text class="t-xs t-mid" x="388" y="184">symlink</text>
+  <line class="d-ln" x1="256" y1="170" x2="300" y2="170" marker-end="url(#ah)"/>
+
+  <rect class="d-soft" x="288" y="232" width="200" height="48" rx="6"/>
+  <text class="t-sm t-mono t-mid" x="388" y="252">..2026_12_26_09_14_03</text>
+  <text class="t-xs t-mid" x="388" y="270">old: color blue, deleted</text>
+  <line class="d-ln dash thin" x1="388" y1="192" x2="388" y2="228" marker-end="url(#ah)"/>
+  <text class="t-xs" x="396" y="216">before</text>
+
+  <rect class="d-cp" x="288" y="312" width="200" height="48" rx="6"/>
+  <text class="t-sm t-mono t-mid" x="388" y="332">..2026_12_26_09_20_41</text>
+  <text class="t-xs t-mid" x="388" y="350">new: color green</text>
+
+  <path class="d-ln acc" d="M472 170 H528 V336 H492" marker-end="url(#ah-acc)"/>
+  <g class="d-step"><circle cx="528" cy="252" r="10"/><text x="528" y="256">2</text></g>
+  <text class="t-sm t-acc" x="544" y="248">atomic</text>
+  <text class="t-sm t-acc" x="544" y="264">swap</text>
+
+  <path class="d-ln" d="M56 90 H40 V336 H284" marker-end="url(#ah)"/>
+  <g class="d-step"><circle cx="160" cy="336" r="10"/><text x="160" y="340">1</text></g>
+  <text class="t-sm t-mid" x="160" y="364">writes new files</text>
+
+  <!-- right: subPath and env -->
+  <rect class="d-bad" x="656" y="148" width="256" height="44" rx="6"/>
+  <text class="t-mono t-mid" x="784" y="168">settings.yaml</text>
+  <text class="t-xs t-mid" x="784" y="184">subPath: bind mount at start</text>
+
+  <rect class="d-soft" x="656" y="232" width="256" height="48" rx="6"/>
+  <text class="t-b t-mid" x="784" y="252">old file, kept alive</text>
+  <text class="t-xs t-mid" x="784" y="270">color blue, forever</text>
+  <line class="d-ln bad" x1="784" y1="192" x2="784" y2="228" marker-end="url(#ah-bad)"/>
+
+  <rect class="d-box" x="656" y="312" width="256" height="48" rx="6"/>
+  <text class="t-mono t-mid" x="784" y="332">COLOR=blue</text>
+  <text class="t-xs t-mid" x="784" y="350">env var: copied once at start</text>
+</svg>
+</div>
+<figcaption>The kubelet updates a ConfigMap volume by writing a new timestamped directory and repointing one symlink, so whole-volume mounts see the change all at once. A subPath mount and an environment variable are both taken at container start, and neither ever changes.</figcaption>
+</figure>
+
+<div class="tbl-wrap">
+<table>
+<thead><tr><th>How the Pod consumes it</th><th>Does a change arrive?</th><th>How long it takes</th></tr></thead>
+<tbody>
+<tr><td><code>env</code> / <code>envFrom</code></td><td>No</td><td>Only when the container restarts</td></tr>
+<tr><td>Volume (whole ConfigMap or Secret, or a projected volume)</td><td>Yes</td><td>Kubelet sync period plus cache delay, typically about a minute</td></tr>
+<tr><td>Volume with <code>subPath</code></td><td>No</td><td>Only when the container restarts</td></tr>
+<tr><td>Object marked <code>immutable: true</code></td><td>The object cannot change</td><td>Create a new object and point the Pod at it</td></tr>
+<tr><td>Volume, but the app reads the file once</td><td>The file changes; the app does not notice</td><td>Until the app reloads or restarts</td></tr>
+</tbody>
+</table>
+</div>
+
+<div class="playbook">
+<h3 id="c31-pb-config-stale">Configuration change not picked up</h3>
+<p><span class="sym">"I updated the ConfigMap ten minutes ago and the service still uses the old value."</span></p>
+<h4>What you see</h4>
+<pre class="term"><code>$ kubectl get configmap catalog-config -n tidewater -o jsonpath='{.data.settings\.yaml}' | grep page_size
+page_size: 50
+$ kubectl exec catalog-6f7d8b9c4-tx8lp -n tidewater -- grep page_size /etc/catalog/settings.yaml
+page_size: 20
+$ kubectl get deploy catalog -n tidewater -o yaml | grep -B 1 -A 1 subPath
+            mountPath: /etc/catalog/settings.yaml
+            subPath: settings.yaml
+            name: config</code></pre>
+<h4>Diagnose</h4>
+<ol>
+<li>Find how the value is consumed: <code>kubectl get deploy catalog -n tidewater -o yaml | grep -n -E 'configMapRef|configMapKeyRef|secretKeyRef|subPath|configMap:|secret:'</code>.</li>
+<li>Compare the API object with what the container sees, as above. If they match, the file arrived and the application did not reload.</li>
+<li>For a whole-volume mount, <code>ls -la</code> on the mount directory shows the <code>..data</code> symlink and the timestamp of the current directory, which tells you when the kubelet last updated it.</li>
+<li>Check you edited the object the Pod actually uses: the right namespace, and not one a Helm release or GitOps sync has since overwritten.</li>
+</ol>
+<h4>Likely causes</h4>
+<ol>
+<li><strong>Environment variables</strong>, read once at container start.</li>
+<li><strong>A <code>subPath</code> mount</strong>, as here, pinned to the file that existed at start.</li>
+<li><strong>The application reads the file once</strong>, or watches the file's inode, which the symlink swap never touches; it must watch the directory or reread periodically.</li>
+<li><strong>An immutable ConfigMap</strong>, or GitOps reverting a manual edit within minutes.</li>
+</ol>
+<h4>Fix</h4>
+<ul>
+<li>Restart the Pods: <code>kubectl rollout restart deployment/catalog -n tidewater</code>.</li>
+<li>Mount the whole ConfigMap as a directory instead of using <code>subPath</code> when you want live updates, and make the application reload on change.</li>
+</ul>
+<h4>Prevent</h4>
+<ul>
+<li>Version configuration by name: Kustomize's <code>configMapGenerator</code> appends a content hash, and Helm charts commonly put a <code>checksum/config</code> annotation on the Pod template. Either way a change produces a new Pod template, so it rolls out like code and rolls back like code (<a class="xref" href="#ch-09">Chapter 9</a>).</li>
+</ul>
+</div>
+
+<aside class="note lab">
+<p class="note-t">Try it: three mounts, three behaviours</p>
+<p>This Pod reads the same ConfigMap key three ways and prints all three every ten seconds.</p>
+<pre class="code" data-lang="yaml" data-title="config-watch.yaml"><code>apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: demo-config
+  namespace: tidewater
+data:
+  color: blue
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: config-watch
+  namespace: tidewater
+spec:
+  containers:
+    - name: watch
+      image: busybox:1.36
+      command: ["sh", "-c", "while true; do echo \"dir=$(cat /cfg-dir/color) subpath=$(cat /cfg-sub/color) env=$COLOR\"; sleep 10; done"]
+      env:
+        - name: COLOR
+          valueFrom:
+            configMapKeyRef:
+              name: demo-config
+              key: color
+      volumeMounts:
+        - name: cfg
+          mountPath: /cfg-dir
+        - name: cfg
+          mountPath: /cfg-sub/color
+          subPath: color
+  volumes:
+    - name: cfg
+      configMap:
+        name: demo-config</code></pre>
+<pre class="term"><code>$ kubectl apply -f config-watch.yaml
+$ kubectl patch configmap demo-config -n tidewater --type merge -p '{"data":{"color":"green"}}'
+$ kubectl logs -f config-watch -n tidewater
+dir=blue subpath=blue env=blue
+dir=blue subpath=blue env=blue
+dir=green subpath=blue env=blue</code></pre>
+<p>Within a minute or two the directory mount turns green. The other two stay blue until you delete and recreate the Pod.</p>
+</aside>

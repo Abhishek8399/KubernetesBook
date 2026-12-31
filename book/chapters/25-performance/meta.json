@@ -1,0 +1,12 @@
+{
+  "lede": "Your dashboards say CPU is at 30% and every hop is healthy, yet checkout's p99 is two seconds. This chapter finds the hidden milliseconds: throttled CPUs, exhausted ports, pinned connections, slow disks, slow starts and an overloaded API server.",
+  "learn": [
+    "Build a latency budget for a request and explain why the tail, not the average, decides user experience",
+    "Diagnose CFS throttling and make Go, JVM and Node.js runtimes respect container limits",
+    "Use CPU Manager, Topology Manager, Memory Manager and hugepages where they pay off",
+    "Find and fix network latency from conntrack, kube-proxy at scale, cross-zone hops, SNAT exhaustion and gRPC connection pinning",
+    "Break Pod startup into phases and cut each one",
+    "Keep the API server and etcd fast with API Priority and Fairness, informers and etcd hygiene",
+    "Run a repeatable performance investigation with load tests that do not lie"
+  ]
+}

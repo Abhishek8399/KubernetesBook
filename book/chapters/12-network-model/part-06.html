@@ -1,0 +1,224 @@
+<h2 id="c12-ebpf">eBPF: programming the datapath</h2>
+
+<p>Everything so far used the kernel's fixed machinery, and it has a scaling problem. In iptables mode, kube-proxy writes rules for every Service port and endpoint. With 10,000 Services, the first packet of each new connection can walk thousands of rules, and every endpoint change rewrites large parts of the table. eBPF replaces the checklist with a program and an index.</p>
+
+<h3 id="c12-ebpf-what">What eBPF is</h3>
+
+<p><dfn>eBPF</dfn> lets you load small programs into the running Linux kernel and attach them to hooks, without kernel modules or reboots. Before a program loads, the kernel's <dfn>verifier</dfn> proves it is safe: it must finish, and it may touch only memory it is allowed to. A JIT compiler then turns it into native machine code. Programs keep state in <dfn>BPF maps</dfn>, key-value stores inside the kernel (hash tables, arrays, longest-prefix-match tables for CIDRs) that a userspace agent can read and write. A plugin such as Cilium works in two halves: its agent watches the API server and writes Services, endpoints and policy into maps, and its programs read those maps for every packet.</p>
+
+<p>Three kinds of hook matter for networking:</p>
+
+<dl class="kv">
+  <dt>XDP</dt><dd>Runs in the NIC driver before the kernel even builds its packet structure. The fastest hook, used for load balancing in front of nodes and for dropping attack traffic early.</dd>
+  <dt>tc</dt><dd>Traffic-control hooks on the ingress and egress of any interface, including each Pod's veth. A tc program sees the whole packet and can redirect it straight to another interface, skipping the host's routing and netfilter.</dd>
+  <dt>socket and cgroup hooks</dt><dd>Run when an application calls <code>connect()</code> or <code>sendmsg()</code>. A program here can replace a Service VIP with a backend address before the first packet exists, so that connection needs no per-packet NAT at all.</dd>
+</dl>
+
+<figure class="fig" id="c12-fig-ebpf">
+<div class="fig-frame">
+<svg viewBox="0 0 960 448" role="img" aria-label="Left: with iptables, a packet to a Service VIP walks the KUBE-SERVICES rules one by one until it matches, then is DNATed and passes FORWARD and POSTROUTING. Right: with eBPF, a socket hook rewrites the VIP to a backend at connect time, a tc program on the veth checks policy and conntrack in BPF maps, and the packet is redirected straight to the destination Pod's veth.">
+  <rect class="d-soft" x="24" y="24" width="440" height="408" rx="10"/>
+  <rect class="d-soft" x="496" y="24" width="440" height="408" rx="10"/>
+
+  <text class="t-h" x="48" y="56">iptables (kube-proxy)</text>
+  <rect class="d-pod" x="56" y="72" width="376" height="36" rx="6"/>
+  <text class="t-sm t-mono t-mid" x="244" y="95">Pod A sends to 10.96.0.40:80</text>
+  <rect class="d-net" x="56" y="128" width="376" height="120" rx="8"/>
+  <text class="t-b" x="72" y="150">nat PREROUTING → KUBE-SERVICES</text>
+  <text class="t-sm t-mono" x="88" y="174">10.96.0.1:443    no match</text>
+  <text class="t-sm t-mono" x="88" y="194">10.96.0.10:53    no match</text>
+  <text class="t-sm" x="88" y="214">… thousands more rules …</text>
+  <text class="t-sm t-mono t-b t-acc" x="88" y="234">10.96.0.40:80    match</text>
+  <rect class="d-net" x="56" y="268" width="376" height="36" rx="6"/>
+  <text class="t-sm t-mid" x="244" y="291">KUBE-SVC picks a backend, KUBE-SEP DNATs</text>
+  <rect class="d-net" x="56" y="324" width="376" height="36" rx="6"/>
+  <text class="t-sm t-mid" x="244" y="347">routing, FORWARD filter, POSTROUTING</text>
+  <rect class="d-pod" x="56" y="380" width="376" height="36" rx="6"/>
+  <text class="t-sm t-mono t-mid" x="244" y="403">Pod B 10.244.2.3</text>
+  <line class="d-ln acc" x1="244" y1="108" x2="244" y2="124" marker-end="url(#ah-acc)"/>
+  <line class="d-ln acc" x1="244" y1="248" x2="244" y2="264" marker-end="url(#ah-acc)"/>
+  <line class="d-ln acc" x1="244" y1="304" x2="244" y2="320" marker-end="url(#ah-acc)"/>
+  <line class="d-ln acc" x1="244" y1="360" x2="244" y2="376" marker-end="url(#ah-acc)"/>
+
+  <text class="t-h" x="520" y="56">eBPF (Cilium, Dataplane V2)</text>
+  <rect class="d-pod" x="528" y="72" width="248" height="36" rx="6"/>
+  <text class="t-sm t-mid" x="652" y="95">Pod A calls connect()</text>
+  <rect class="d-net" x="528" y="128" width="248" height="56" rx="8"/>
+  <text class="t-b t-mid" x="652" y="150">socket hook</text>
+  <text class="t-sm t-mid" x="652" y="170">VIP becomes 10.244.2.3</text>
+  <rect class="d-net" x="528" y="204" width="248" height="56" rx="8"/>
+  <text class="t-b t-mid" x="652" y="226">tc hook on the veth</text>
+  <text class="t-sm t-mid" x="652" y="246">policy and conntrack check</text>
+  <rect class="d-net" x="528" y="280" width="248" height="56" rx="8"/>
+  <text class="t-b t-mid" x="652" y="302">redirect</text>
+  <text class="t-sm t-mid" x="652" y="322">straight to Pod B's veth</text>
+  <rect class="d-pod" x="528" y="380" width="248" height="36" rx="6"/>
+  <text class="t-sm t-mono t-mid" x="652" y="403">Pod B 10.244.2.3</text>
+  <line class="d-ln acc" x1="652" y1="108" x2="652" y2="124" marker-end="url(#ah-acc)"/>
+  <line class="d-ln acc" x1="652" y1="184" x2="652" y2="200" marker-end="url(#ah-acc)"/>
+  <line class="d-ln acc" x1="652" y1="260" x2="652" y2="276" marker-end="url(#ah-acc)"/>
+  <line class="d-ln acc" x1="652" y1="336" x2="652" y2="376" marker-end="url(#ah-acc)"/>
+
+  <rect class="d-store" x="808" y="128" width="112" height="208" rx="8"/>
+  <text class="t-b t-mid" x="864" y="152">BPF maps</text>
+  <text class="t-sm t-mid" x="864" y="184">services</text>
+  <text class="t-sm t-mid" x="864" y="208">backends</text>
+  <text class="t-sm t-mid" x="864" y="232">policy</text>
+  <text class="t-sm t-mid" x="864" y="256">conntrack</text>
+  <text class="t-sm t-mid" x="864" y="280">identities</text>
+  <line class="d-ln dot" x1="776" y1="156" x2="808" y2="156"/>
+  <line class="d-ln dot" x1="776" y1="232" x2="808" y2="232"/>
+  <line class="d-ln dot" x1="776" y1="308" x2="808" y2="308"/>
+  <text class="t-sm t-mid" x="864" y="360">hash lookups</text>
+</svg>
+</div>
+<figcaption>kube-proxy's iptables mode matches a new connection against Service rules one after another, so the cost grows with the number of Services. An eBPF datapath finds the backend with one map lookup, often at connect() time, and can hand the packet directly to the destination veth.</figcaption>
+</figure>
+
+<p>Three practical changes follow. Service load balancing becomes a hash lookup whose cost does not grow with the number of Services, and an endpoint change updates one map entry instead of a rules table, so Cilium and GKE Dataplane V2 replace kube-proxy entirely. Policy can be enforced by workload identity instead of by IP lists. And because programs see every flow, the plugin can export flow logs with Pod names and verdicts; Cilium's Hubble shows them with <code>hubble observe --namespace tidewater</code>.</p>
+
+<p>The costs are real too. eBPF needs a reasonably modern kernel, which managed node images provide but old distributions may not. And your iptables instincts stop working: <code>iptables-save</code> on a Cilium node shows almost nothing about Services, because the truth lives in maps you read with <code>kubectl -n kube-system exec ds/cilium -- cilium-dbg service list</code> or <code>bpftool</code>. Learn those tools before the first incident, not during it.</p>
+
+<aside class="note deep">
+<p class="note-t">Under the hood: identity instead of IP</p>
+<p>Cilium gives every distinct set of Pod labels a numeric security identity, the same on every node. A map called the ipcache ties each Pod IP to its identity, and in tunnel mode the sending node writes the source identity into the VXLAN header itself, so the receiver does not even need the lookup. A policy decision becomes one map lookup on (source identity, destination port). When <code>checkout</code> scales from 4 to 40 Pods, no policy rule changes; only ipcache entries are added. iptables-based enforcement, by contrast, must add every new Pod IP to every rule that selects it.</p>
+</aside>
+
+<h2 id="c12-plugins">CNI plugins compared</h2>
+
+<p>Each plugin trades simplicity, performance, features and cloud integration differently.</p>
+
+<p><strong>Flannel</strong> does one job, connectivity: VXLAN by default, or <code>host-gw</code> routes when nodes share a layer-2 segment. It enforces no NetworkPolicy. It is the default in k3s and suits labs and small edge clusters.</p>
+
+<p><strong>Calico</strong> uses the routed model, crosses nodes with BGP, IP-in-IP or VXLAN, and runs on iptables, nftables or eBPF. It adds ordered, cluster-wide policies to Kubernetes NetworkPolicy (<a class="xref" href="#ch-16">Chapter 16</a>). It is the usual choice on premises, especially with BGP peering, and many managed clusters use it purely as a policy engine.</p>
+
+<p><strong>Cilium</strong> is built on eBPF. It runs VXLAN (the default), Geneve or native routing, replaces kube-proxy, enforces identity-based policy up to layer 7, and ships Hubble for flow visibility; it also implements Gateway API and a service mesh (<a class="xref" href="#ch-15">Chapters 15</a> and <a class="xref" href="#ch-17">17</a>). It is a CNCF graduated project and the engine behind GKE Dataplane V2 and Azure CNI Powered by Cilium.</p>
+
+<h3 id="c12-azure-cni">The Azure CNI family</h3>
+
+<p>AKS separates two decisions: the IP address management mode, which decides where Pod addresses come from, and the dataplane, which decides how packets and policy are processed. <a class="xref" href="#c12-fig-azure-cni"></a> compares the address modes.</p>
+
+<figure class="fig" id="c12-fig-azure-cni">
+<div class="fig-frame">
+<svg viewBox="0 0 960 392" role="img" aria-label="Three Azure CNI modes. Node Subnet: each node reserves its maximum Pod count of VNet addresses in the node subnet. Pod Subnet: nodes sit in one subnet and Pods take addresses from a separate pod subnet, handed out 16 at a time. Overlay: only nodes use VNet addresses; Pods use a private range outside the VNet with a fixed /24 per node.">
+  <text class="t-b" x="24" y="44">Node Subnet (legacy)</text>
+  <rect class="d-zone" x="24" y="60" width="288" height="256" rx="10"/>
+  <text class="t-cap" x="40" y="80">VNet</text>
+  <rect class="d-soft" x="40" y="92" width="256" height="208" rx="8"/>
+  <text class="t-sm" x="56" y="114">node subnet 10.240.0.0/22</text>
+  <rect class="d-box" x="56" y="128" width="224" height="36" rx="6"/>
+  <text class="t-sm t-mid" x="168" y="151">node 10.240.0.4</text>
+  <rect class="d-pod" x="56" y="184" width="20" height="16" rx="3"/>
+  <rect class="d-pod" x="84" y="184" width="20" height="16" rx="3"/>
+  <rect class="d-pod" x="112" y="184" width="20" height="16" rx="3"/>
+  <rect class="d-pod" x="140" y="184" width="20" height="16" rx="3"/>
+  <rect class="d-pod" x="168" y="184" width="20" height="16" rx="3"/>
+  <rect class="d-pod" x="196" y="184" width="20" height="16" rx="3"/>
+  <rect class="d-pod" x="224" y="184" width="20" height="16" rx="3"/>
+  <rect class="d-pod" x="252" y="184" width="20" height="16" rx="3"/>
+  <rect class="d-pod" x="56" y="208" width="20" height="16" rx="3"/>
+  <rect class="d-pod" x="84" y="208" width="20" height="16" rx="3"/>
+  <rect class="d-pod" x="112" y="208" width="20" height="16" rx="3"/>
+  <rect class="d-pod" x="140" y="208" width="20" height="16" rx="3"/>
+  <rect class="d-pod" x="168" y="208" width="20" height="16" rx="3"/>
+  <rect class="d-pod" x="196" y="208" width="20" height="16" rx="3"/>
+  <rect class="d-pod" x="224" y="208" width="20" height="16" rx="3"/>
+  <rect class="d-pod" x="252" y="208" width="20" height="16" rx="3"/>
+  <text class="t-sm" x="56" y="248">30 IPs reserved per node</text>
+  <text class="t-sm" x="56" y="268">at creation, used or not</text>
+  <text class="t-sm" x="56" y="288">each new node: 31 more</text>
+
+  <text class="t-b" x="336" y="44">Pod Subnet</text>
+  <rect class="d-zone" x="336" y="60" width="288" height="256" rx="10"/>
+  <text class="t-cap" x="352" y="80">VNet</text>
+  <rect class="d-soft" x="352" y="92" width="256" height="76" rx="8"/>
+  <text class="t-sm" x="368" y="112">node subnet</text>
+  <rect class="d-box" x="368" y="122" width="224" height="36" rx="6"/>
+  <text class="t-sm t-mid" x="480" y="145">node 10.240.0.4</text>
+  <rect class="d-soft" x="352" y="184" width="256" height="116" rx="8"/>
+  <text class="t-sm" x="368" y="204">pod subnet 10.241.0.0/16</text>
+  <rect class="d-pod" x="368" y="216" width="20" height="16" rx="3"/>
+  <rect class="d-pod" x="396" y="216" width="20" height="16" rx="3"/>
+  <rect class="d-pod" x="424" y="216" width="20" height="16" rx="3"/>
+  <rect class="d-pod" x="452" y="216" width="20" height="16" rx="3"/>
+  <rect class="d-pod" x="480" y="216" width="20" height="16" rx="3"/>
+  <rect class="d-pod" x="508" y="216" width="20" height="16" rx="3"/>
+  <rect class="d-pod" x="536" y="216" width="20" height="16" rx="3"/>
+  <rect class="d-pod" x="564" y="216" width="20" height="16" rx="3"/>
+  <rect class="d-pod" x="368" y="240" width="20" height="16" rx="3"/>
+  <rect class="d-pod" x="396" y="240" width="20" height="16" rx="3"/>
+  <rect class="d-pod" x="424" y="240" width="20" height="16" rx="3"/>
+  <rect class="d-pod" x="452" y="240" width="20" height="16" rx="3"/>
+  <rect class="d-pod" x="480" y="240" width="20" height="16" rx="3"/>
+  <rect class="d-pod" x="508" y="240" width="20" height="16" rx="3"/>
+  <rect class="d-pod" x="536" y="240" width="20" height="16" rx="3"/>
+  <rect class="d-pod" x="564" y="240" width="20" height="16" rx="3"/>
+  <text class="t-sm" x="368" y="280">handed to nodes 16 at a time</text>
+
+  <text class="t-b" x="648" y="44">Overlay</text>
+  <rect class="d-zone" x="648" y="60" width="288" height="128" rx="10"/>
+  <text class="t-cap" x="664" y="80">VNet</text>
+  <rect class="d-soft" x="664" y="92" width="256" height="80" rx="8"/>
+  <text class="t-sm" x="680" y="112">node subnet</text>
+  <rect class="d-box" x="680" y="124" width="224" height="36" rx="6"/>
+  <text class="t-sm t-mid" x="792" y="147">node 10.240.0.4</text>
+  <rect class="d-net" x="664" y="220" width="256" height="96" rx="8"/>
+  <text class="t-b t-mid" x="792" y="246">pod CIDR, outside VNet</text>
+  <text class="t-sm t-mono t-mid" x="792" y="270">10.244.0.0/16</text>
+  <text class="t-sm t-mid" x="792" y="294">a fixed /24 per node</text>
+  <line class="d-ln dot" x1="792" y1="160" x2="792" y2="216"/>
+  <text class="t-xs" x="800" y="204">owns one /24</text>
+
+  <text class="t-sm" x="24" y="344">Pod IPs routable in VNet: yes</text>
+  <text class="t-sm" x="24" y="368">VNet IPs: maxPods + 1 per node</text>
+  <text class="t-sm" x="336" y="344">Pod IPs routable in VNet: yes</text>
+  <text class="t-sm" x="336" y="368">VNet IPs: per Pod, in blocks of 16</text>
+  <text class="t-sm" x="648" y="344">Pod IPs routable in VNet: no (SNAT)</text>
+  <text class="t-sm" x="648" y="368">VNet IPs: one per node</text>
+</svg>
+</div>
+<figcaption>The three Azure CNI address modes differ in one thing that dominates planning: how many VNet addresses each node consumes. Node Subnet reserves them up front, Pod Subnet takes them as Pods need them, and Overlay takes one per node.</figcaption>
+</figure>
+
+<dl class="kv">
+  <dt>Azure CNI Overlay</dt><dd>The default when you create a cluster without naming a plugin, and the recommended mode for most clusters. Pods get addresses from a private range (default <code>10.244.0.0/16</code>), each node gets a fixed <code>/24</code>, and a node runs up to 250 Pods. It supports up to 5,000 nodes. Traffic leaving the Pod range is translated to the node's address, so outsiders cannot reach Pods directly.</dd>
+  <dt>Azure CNI Pod Subnet</dt><dd>The recommended flat mode. Pods get real VNet addresses from a separate subnet. In dynamic allocation, nodes take addresses 16 at a time and ask for 16 more when fewer than 8 remain free; in static block allocation, nodes hold <code>/28</code> blocks for their lifetime, which scales to very large clusters. Separate subnets let you give Pods their own NSG rules or NAT gateway.</dd>
+  <dt>Azure CNI Node Subnet (legacy)</dt><dd>Pods get VNet addresses from the node's own subnet, and each node reserves its maximum Pod count (30 by default) plus one for itself the moment it is created. Simple, but it exhausts subnets quickly; see the incident file in <a class="xref" href="#c12-ip-planning"></a>.</dd>
+  <dt>kubenet (legacy)</dt><dd>A basic overlay-addressing mode that uses a bridge, <code>host-local</code> IPAM and one Azure route table entry per node's Pod range, which caps clusters at 400 nodes. AKS retires kubenet on 31 March 2028; migrate to Azure CNI Overlay before then.</dd>
+</dl>
+
+<p>The dataplane choice is independent. The Azure dataplane uses iptables and pairs with Calico for policy. <dfn>Azure CNI Powered by Cilium</dfn> (<code>--network-dataplane cilium</code>) runs Cilium's eBPF datapath with Overlay, Pod Subnet or Node Subnet addressing, replaces kube-proxy and enforces NetworkPolicy. Microsoft now recommends it for policy, and its older Azure Network Policy Manager is being retired. Check what a cluster runs with one query:</p>
+
+<pre class="term"><code>$ az aks show -g rg-tidewater-prod -n aks-tidewater-prod-weu --query "networkProfile.{plugin:networkPlugin,mode:networkPluginMode,dataplane:networkDataplane,podCidr:podCidr,serviceCidr:serviceCidr,outbound:outboundType}" -o json
+{
+  "dataplane": "cilium",
+  "mode": "overlay",
+  "outbound": "userAssignedNATGateway",
+  "plugin": "azure",
+  "podCidr": "100.64.0.0/14",
+  "serviceCidr": "172.20.0.0/16"
+}</code></pre>
+
+<aside class="note cloud">
+<p class="note-t">On AKS, EKS and GKE</p>
+<p>On AKS, choose Azure CNI Overlay with the Cilium dataplane for new clusters, and Pod Subnet only when something outside the cluster must reach Pods by IP. On EKS, the <strong>AWS VPC CNI</strong> is VPC-native: an <code>ipamd</code> agent on each node attaches network interfaces and secondary IPs, so Pods per node are capped by the instance type (ENIs × (IPs per ENI − 1) + 2 with secondary IPs, for example 29 on an <code>m5.large</code>). Prefix delegation assigns <code>/28</code> prefixes instead of single IPs to raise that limit, and custom networking moves Pods into a separate secondary CIDR when the VPC runs short. On GKE, VPC-native clusters give each node an alias range (a <code>/24</code> for the default 110 Pods), and <strong>GKE Dataplane V2</strong>, built on Cilium, replaces kube-proxy, enforces policy with built-in policy logging, and is the default for new Autopilot clusters.</p>
+</aside>
+
+<div class="tbl-wrap">
+<table>
+<thead><tr><th>Plugin</th><th>Pod wiring</th><th>Between nodes</th><th>NetworkPolicy</th><th>Best fit</th></tr></thead>
+<tbody>
+<tr><td>Flannel</td><td>Bridge (<code>cni0</code>)</td><td>VXLAN, or <code>host-gw</code> routes</td><td>No</td><td>Labs, edge, k3s</td></tr>
+<tr><td>Calico</td><td>Routed, <code>/32</code> plus proxy ARP</td><td>BGP, IP-in-IP or VXLAN</td><td>Yes, plus cluster-wide ordered policy</td><td>On premises, BGP fabrics, policy engine</td></tr>
+<tr><td>Cilium</td><td>Routed, eBPF on the veth</td><td>VXLAN, Geneve or native</td><td>Yes, identity-based, L3 to L7</td><td>Large clusters, kube-proxy replacement, visibility</td></tr>
+<tr><td>Azure CNI</td><td>Routed</td><td>Azure fabric, no encapsulation</td><td>With the Cilium dataplane or Calico</td><td>AKS</td></tr>
+<tr><td>AWS VPC CNI</td><td>Routed, policy routing</td><td>VPC fabric</td><td>Yes, when enabled</td><td>EKS</td></tr>
+<tr><td>GKE Dataplane V2</td><td>eBPF (Cilium)</td><td>VPC alias ranges</td><td>Yes, with logging</td><td>GKE</td></tr>
+</tbody>
+</table>
+</div>
+
+<aside class="note prod">
+<p class="note-t">In production: the plugin is a one-way door</p>
+<p>Changing the plugin or address mode of a live cluster touches every node and Pod, and address changes ripple into firewalls, peering and DNS. AKS can migrate kubenet and Node Subnet clusters to Overlay in place, but that reimages every node, so treat it like a major upgrade. Otherwise the safe path is a new cluster and a traffic migration. Decide plugin, dataplane and ranges before the first production workload lands.</p>
+</aside>

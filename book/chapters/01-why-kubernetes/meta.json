@@ -1,0 +1,8 @@
+{
+  "lede": "At 9:02 a machine disappears. By 9:03 someone has to decide what should be running, where to run it, and how customers will find it. That decision is the heart of Kubernetes.",
+  "learn": [
+    "Explain a cluster in one minute",
+    "Predict what happens after a failure",
+    "Decide when a simpler service is enough"
+  ]
+}

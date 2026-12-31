@@ -1,0 +1,8 @@
+{
+  "lede": "You changed a setting at noon. One replica changed behavior at 12:02 and another never did. Follow how the value entered each process.",
+  "learn": [
+    "Choose environment or file delivery",
+    "Rotate sensitive data safely",
+    "Prove which configuration is active"
+  ]
+}

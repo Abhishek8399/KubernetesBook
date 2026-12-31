@@ -1,0 +1,197 @@
+<h2 id="c12-host-networking">hostNetwork and hostPort</h2>
+
+<p>Two Pod settings bend the model on purpose. They exist for node-level infrastructure, and using them for ordinary applications causes most of the trouble associated with them.</p>
+
+<h3 id="c12-hostnetwork">hostNetwork</h3>
+
+<p>With <code>hostNetwork: true</code>, a Pod skips its own network namespace and joins the node's. There is no veth and no Pod IP: <code>status.podIP</code> is the node's address, and the Pod sees every host interface. The legitimate users are components that manage the node's network or must see it as it is: the plugin's own agents (<code>calico-node</code>, <code>cilium</code>, <code>kube-flannel</code>), kube-proxy, node metric exporters, and on bare metal sometimes an ingress controller that binds ports 80 and 443 directly.</p>
+
+<p>The costs follow from sharing the node's stack. Two Pods that bind the same port cannot run on the same node, so declared ports become a scheduling constraint. The Pod can reach services that listen only on the node's loopback interface. Most plugins do not apply NetworkPolicy to host-network Pods, and the Kubernetes documentation leaves that behaviour undefined. The Pod Security baseline profile forbids host namespaces for exactly these reasons (<a class="xref" href="#ch-20">Chapter 20</a>).</p>
+
+<pre class="code" data-lang="yaml" data-title="netdiag-hostnet.yaml"><code>apiVersion: v1
+kind: Pod
+metadata:
+  name: netdiag
+  namespace: kube-system
+spec:
+  nodeName: codex-worker
+  hostNetwork: true                    # share the node's network namespace
+  dnsPolicy: ClusterFirstWithHostNet   # still resolve cluster names via CoreDNS
+  containers:
+    - name: shell
+      image: nicolaka/netshoot
+      command: ["sleep", "infinity"]</code></pre>
+
+<aside class="note gotcha">
+<p class="note-t">Gotcha: host-network Pods cannot find Services by name</p>
+<p>A Pod with <code>hostNetwork: true</code> and the default <code>dnsPolicy: ClusterFirst</code> silently falls back to the node's own <code>/etc/resolv.conf</code>, so <code>payments.tidewater.svc.cluster.local</code> does not resolve. Set <code>dnsPolicy: ClusterFirstWithHostNet</code>, as in the manifest above. <a class="xref" href="#ch-14">Chapter 14</a> covers every DNS policy.</p>
+</aside>
+
+<h3 id="c12-hostport">hostPort</h3>
+
+<p>A <code>hostPort</code> keeps the Pod in its own namespace but exposes one container port on the node's address. The <code>portmap</code> chained plugin from <a class="xref" href="#c12-cni"></a> installs a DNAT rule so that <code>nodeIP:hostPort</code> is rewritten to <code>podIP:containerPort</code>; some eBPF plugins implement the same thing without iptables. The scheduler's NodePorts filter refuses to place two Pods that claim the same host port, protocol and host IP on one node, and reports it as <code>node(s) didn't have free ports for the requested pod ports</code>.</p>
+
+<p>Do not use <code>hostPort</code> to expose applications; that is what Services are for. Its one good use is a per-node endpoint for a node agent. Tidewater's <code>log-agent</code> accepts logs on port 24224 of every node, and applications send to their own node's agent by reading the node address through the downward API:</p>
+
+<pre class="code" data-lang="yaml" data-title="log-agent-daemonset.yaml" data-hl="22-24"><code>apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: log-agent
+  namespace: monitoring
+spec:
+  selector:
+    matchLabels:
+      app: log-agent
+  template:
+    metadata:
+      labels:
+        app: log-agent
+    spec:
+      containers:
+        - name: fluent-bit
+          image: ghcr.io/tidewater/log-agent:3.2.1
+          resources:
+            requests: { cpu: 50m, memory: 64Mi }
+            limits: { memory: 128Mi }
+          ports:
+            - name: forward
+              containerPort: 24224
+              hostPort: 24224          # reachable at &lt;node IP&gt;:24224</code></pre>
+
+<pre class="code" data-lang="yaml" data-title="checkout container env (excerpt)"><code>env:
+  - name: LOG_AGENT_HOST
+    valueFrom:
+      fieldRef:
+        fieldPath: status.hostIP       # the IP of the node this Pod runs on</code></pre>
+
+<h2 id="c12-egress">Egress: how Pods reach the outside world</h2>
+
+<p>Rule 2 covers traffic between Pods. Traffic leaving the cluster plays by different rules. With an overlay or Azure CNI Overlay, Pod addresses mean nothing outside the cluster, and even VPC-native Pod addresses are private, so the internet cannot reply to them. Egress therefore passes through one or two stages of <dfn>SNAT</dfn> (source NAT): the node rewrites the source to its own address, and a cloud NAT device often rewrites it again to a public address.</p>
+
+<h3 id="c12-masquerade">Masquerade on the node</h3>
+
+<p>The node stage uses the <code>MASQUERADE</code> target in the nat table's POSTROUTING chain (or the eBPF equivalent). Masquerade is SNAT to "whatever address the outgoing interface has". conntrack records each translation, so replies are mapped back to the right Pod automatically. Plugins masquerade traffic whose destination is outside the Pod range; traffic between Pods is never translated.</p>
+
+<p>Which destinations count as outside is configurable. The <code>ip-masq-agent</code> add-on maintains the rule from a ConfigMap listing destinations that must <em>not</em> be masqueraded, for example so that on-premises systems behind a VPN see real Pod addresses in a routed cluster:</p>
+
+<pre class="code" data-lang="yaml" data-title="ip-masq-agent.yaml"><code>apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ip-masq-agent
+  namespace: kube-system
+data:
+  config: |
+    nonMasqueradeCIDRs:
+      - 100.64.0.0/14        # Pod-to-Pod traffic keeps its source
+      - 10.0.0.0/12          # on-premises sees real Pod IPs
+    masqLinkLocal: false
+    resyncInterval: 60s</code></pre>
+
+<p>On AKS the plugin handles this for you: Azure CNI Overlay translates anything outside the Pod CIDR to the node's address, while Pod Subnet keeps the Pod address as the source everywhere inside the VNet and peered networks.</p>
+
+<h3 id="c12-cloud-nat">Cloud NAT and SNAT ports</h3>
+
+<p>To reach the internet, traffic needs a public source address, which the cloud provides at its edge. <a class="xref" href="#c12-fig-egress"></a> follows Tidewater's <code>payments</code> service calling its payment service provider (PSP).</p>
+
+<figure class="fig" id="c12-fig-egress">
+<div class="fig-frame">
+<svg viewBox="0 0 960 304" role="img" aria-label="A packet from the payments Pod at 10.244.1.9 is masqueraded on the node to the node address 10.240.0.5, then a NAT gateway translates it to the public address 203.0.113.25 with a new source port before it reaches the PSP API.">
+  <rect class="d-zone" x="24" y="24" width="392" height="176" rx="10"/>
+  <text class="t-cap" x="40" y="46">AKS node · 10.240.0.5</text>
+  <rect class="d-pod" x="48" y="72" width="144" height="64" rx="8"/>
+  <text class="t-b t-mid" x="120" y="98">payments</text>
+  <text class="t-sm t-mono t-mid" x="120" y="118">10.244.1.9</text>
+  <rect class="d-net" x="248" y="72" width="144" height="64" rx="8"/>
+  <text class="t-b t-mid" x="320" y="98">masquerade</text>
+  <text class="t-sm t-mid" x="320" y="118">source → node IP</text>
+  <rect class="d-net" x="496" y="72" width="160" height="64" rx="8"/>
+  <text class="t-b t-mid" x="576" y="98">NAT gateway</text>
+  <text class="t-sm t-mid" x="576" y="118">source → public IP</text>
+  <rect class="d-box" x="776" y="72" width="160" height="64" rx="8"/>
+  <text class="t-b t-mid" x="856" y="98">PSP API</text>
+  <text class="t-sm t-mid" x="856" y="118">allowlists one IP</text>
+
+  <line class="d-ln acc" x1="192" y1="104" x2="244" y2="104" marker-end="url(#ah-acc)"/>
+  <line class="d-ln acc" x1="392" y1="104" x2="492" y2="104" marker-end="url(#ah-acc)"/>
+  <line class="d-ln acc" x1="656" y1="104" x2="772" y2="104" marker-end="url(#ah-acc)"/>
+
+  <text class="t-xs t-mid" x="320" y="164">conntrack keeps the mapping</text>
+  <text class="t-xs t-mid" x="576" y="164">64,512 ports per public IP</text>
+
+  <line class="d-ln dot" x1="220" y1="112" x2="220" y2="244"/>
+  <line class="d-ln dot" x1="444" y1="112" x2="444" y2="244"/>
+  <line class="d-ln dot" x1="716" y1="112" x2="716" y2="244"/>
+  <rect class="d-soft" x="128" y="248" width="184" height="40" rx="6"/>
+  <text class="t-sm t-mono t-mid" x="220" y="273">src 10.244.1.9:43122</text>
+  <rect class="d-soft" x="352" y="248" width="184" height="40" rx="6"/>
+  <text class="t-sm t-mono t-mid" x="444" y="273">src 10.240.0.5:43122</text>
+  <rect class="d-soft" x="624" y="248" width="184" height="40" rx="6"/>
+  <text class="t-sm t-mono t-mid" x="716" y="273">src 203.0.113.25:1047</text>
+</svg>
+</div>
+<figcaption>The source address changes twice on the way out: to the node's address, then to a public address and port chosen by the NAT gateway. Each NAT keeps a table so replies are translated back in reverse order, and each public port can carry only one connection to a given destination at a time.</figcaption>
+</figure>
+
+<p>AKS calls the choice of egress path the <dfn>outbound type</dfn>:</p>
+
+<div class="tbl-wrap">
+<table>
+<thead><tr><th>Outbound type</th><th>How egress works</th><th>Use it when</th></tr></thead>
+<tbody>
+<tr><td><code>loadBalancer</code> (default)</td><td>Outbound rules on the cluster's Standard Load Balancer; each node gets a fixed share of SNAT ports from the frontend public IPs</td><td>Small and medium clusters with modest outbound traffic</td></tr>
+<tr><td><code>managedNATGateway</code> / <code>userAssignedNATGateway</code></td><td>Azure NAT Gateway on the subnet; 64,512 SNAT ports per public IP, up to 16 IPs, handed out on demand</td><td>Heavy egress, many connections to few destinations, stable egress IPs</td></tr>
+<tr><td><code>userDefinedRouting</code></td><td>A route table sends <code>0.0.0.0/0</code> to a firewall or appliance you run</td><td>Central inspection with Azure Firewall (<a class="xref" href="#ch-16">Chapter 16</a>)</td></tr>
+<tr><td><code>none</code> / <code>block</code></td><td>No internet egress path</td><td>Network-isolated clusters</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>The limit that bites is <dfn>SNAT ports</dfn>. A NAT device tells connections apart by the source port it assigns, so each concurrent connection from one public address to one destination address and port needs its own port. Each public IP offers about 64,000. With the load balancer outbound type, those ports are divided among nodes in advance; by default AKS lets Azure size each node's share from the pool size, and Microsoft recommends setting an explicit allocation for production. If <code>payments</code> opens a new TLS connection per request to the PSP's single endpoint, a node with 1,024 ports runs dry at 1,024 open or recently closed connections. New connections then time out while calls to other destinations work fine. <a class="xref" href="#ch-32">Chapter 32</a> has the full playbook; the first fixes are connection pooling with keep-alive in the application, then a NAT gateway or more outbound IPs.</p>
+
+<aside class="note prod">
+<p class="note-t">In production: give egress a stable, documented address</p>
+<p>Payment providers, partner APIs and SaaS vendors often allowlist source IPs. Put the cluster behind a NAT gateway with a static public IP or prefix, record it in the service catalogue, and alert on SNAT port usage. If only some workloads may leave through a given address, use Azure CNI Pod Subnet with a separate subnet and NAT gateway for that node pool, or a plugin egress gateway (<a class="xref" href="#ch-16">Chapter 16</a>). Changing the outbound type later changes the egress IP and drops existing connections, so decide it up front.</p>
+</aside>
+
+<div class="recap">
+<p class="note-t">Chapter recap</p>
+<ul>
+<li>Networking is four problems: container to container (the Pod), Pod to Pod (the CNI plugin), Pod to Service (kube-proxy or eBPF) and external to Service (load balancers, Ingress, Gateway). Name the broken one first.</li>
+<li>The model's three rules: a unique IP per Pod, Pod-to-Pod traffic without NAT, and node agents that reach local Pods. Isolation, encryption and egress are out of scope.</li>
+<li>A Pod's network is a namespace joined to the node by a veth pair; bridges, ARP, routes, netfilter and conntrack do the rest.</li>
+<li>Bridged plugins switch frames between Pods by MAC; routed plugins give each Pod a <code>/32</code> route and make the host a router.</li>
+<li>Crossing nodes needs a route to each remote Pod range and an underlay that carries Pod addresses: overlay, native routing or VPC-native.</li>
+<li>The runtime runs CNI plugins: <code>ADD</code> at sandbox creation, <code>DEL</code> at teardown, configuration from the first file in <code>/etc/cni/net.d</code>, binaries from <code>/opt/cni/bin</code>.</li>
+<li>conntrack fixes NAT on a flow's first packet, so live connections survive rule changes and a full table drops new connections.</li>
+<li>VXLAN costs 50 bytes per packet; a wrong MTU plus blocked ICMP makes small requests work and large ones hang.</li>
+<li>eBPF swaps linear iptables chains for map lookups, enabling kube-proxy replacement, identity-based policy and flow visibility.</li>
+<li>On AKS, start with Azure CNI Overlay and the Cilium dataplane. Node Subnet reserves maxPods + 1 VNet addresses per node, and kubenet retires on 31 March 2028.</li>
+<li>Size node, Pod and Service ranges for the autoscaler maximum plus surge nodes, and never overlap anything you route to.</li>
+<li>hostNetwork is for node infrastructure and needs <code>ClusterFirstWithHostNet</code>; hostPort is only for per-node agent endpoints.</li>
+<li>Egress is translated at the node and again at the cloud edge. SNAT ports per destination are finite, so pool connections and use a NAT gateway for heavy or allowlisted egress.</li>
+</ul>
+</div>
+
+<div class="quiz">
+<p class="note-t">Check yourself</p>
+<details><summary>Pods reach Pods on their own node, but connections to Pods on other nodes time out. Every node is Ready. Where do you look?</summary><p>At the cross-node path. Capture on the sender's <code>eth0</code>, then on the receiver's. Nothing leaving means a broken route or plugin agent on the sender. Packets that leave but never arrive mean the underlay drops them: a security group blocking the tunnel port, blocked BGP or IP-in-IP, or cloud anti-spoofing. Packets that arrive without a reply point at the receiver's firewall, <code>rp_filter</code> or a NetworkPolicy.</p></details>
+<details><summary>Why does Kubernetes insist that Pods talk to each other without NAT?</summary><p>So the address a Pod sees on its own interface is the address everyone else uses. Software that advertises its own address (Kafka brokers, database replicas) works unchanged, any Pod can use any port, and policies and logs see real sources.</p></details>
+<details><summary>A cluster on Azure CNI Node Subnet has a /23 node subnet and the default 30 Pods per node. How many nodes fit, and what is wrong with filling it?</summary><p>A /23 has 507 usable addresses and each node takes 31, so 16 nodes fit with 11 addresses left: not enough for a single surge node during an upgrade or an autoscaler scale-out. Plan for the autoscaler maximum plus surge, or move to Overlay, where a node needs one VNet address.</p></details>
+<details><summary>Calls from Pods to an on-premises API over a VPN work for small requests but hang for large uploads, and some TLS handshakes stall. What is happening and how do you prove it?</summary><p>An MTU black hole: the VPN path is smaller than the Pod MTU and the ICMP "fragmentation needed" replies are dropped. Prove it with <code>ping -M do -s &lt;size&gt;</code> at rising sizes and <code>tracepath</code>. Fix it with MSS clamping or a correct plugin MTU, and let ICMP type 3 code 4 through.</p></details>
+<details><summary>A node has both <code>05-cilium.conflist</code> and <code>10-calico.conflist</code> in <code>/etc/cni/net.d</code>, but the cluster now runs only Calico. What happens to new Pods there?</summary><p>The runtime uses the first file by name, so new Pods go to Cilium, whose agent is gone, and stick in <code>ContainerCreating</code> with <code>FailedCreatePodSandBox</code>. Delete the stale file.</p></details>
+<details><summary>Why does an eBPF datapath scale better than kube-proxy's iptables mode with 10,000 Services?</summary><p>iptables evaluates Service rules one after another for each new connection and rewrites large rule sets on every change. eBPF finds the Service in a hash map, so the cost stays flat, and an endpoint change updates one map entry.</p></details>
+<details><summary>The PSP accepts calls from one fixed source IP, and <code>payments</code> makes thousands of short connections to it. How do you design egress on AKS?</summary><p>Use a NAT gateway with a static public IP (or a Pod Subnet node pool with its own NAT gateway if only payments may use that address), register the IP with the PSP, make <code>payments</code> reuse connections with keep-alive so it does not burn SNAT ports, and alert on SNAT port usage.</p></details>
+<details><summary>Your cluster CIDR is <code>10.244.0.0/20</code> with the default <code>/24</code> per node. The autoscaler adds a seventeenth node. What happens?</summary><p>A /20 holds only 16 /24 blocks, so the new node gets no Pod range, kube-controller-manager records <code>CIDRNotAvailable</code>, and Pods scheduled there cannot get addresses. Plan the cluster CIDR for the maximum node count from the start.</p></details>
+</div>
+
+<div class="deeper">
+<p class="note-t">Go deeper</p>
+<ul>
+<li><a href="https://kubernetes.io/docs/concepts/services-networking/">Kubernetes docs: Services, Load Balancing, and Networking (the network model)</a></li>
+<li><a href="https://kubernetes.io/docs/concepts/cluster-administration/networking/">Kubernetes docs: Cluster Networking</a></li>
+<li><a href="https://www.cni.dev/docs/spec/">The CNI specification</a></li>
+<li><a href="https://kubernetes.io/docs/concepts/services-networking/dual-stack/">Kubernetes docs: IPv4/IPv6 dual-stack</a></li>
+<li><a href="https://learn.microsoft.com/en-us/azure/aks/concepts-network-cni-overview">Microsoft Learn: CNI networking concepts in AKS</a></li>
+<li><a href="https://ebpf.io/what-is-ebpf/">ebpf.io: What is eBPF?</a></li>
+</ul>
+</div>

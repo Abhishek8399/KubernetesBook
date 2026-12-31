@@ -1,0 +1,161 @@
+<h2 id="c12-cni">The Container Network Interface</h2>
+
+<p>Kubernetes contains no code that wires up a Pod's network. It delegates the whole job through one narrow interface, and understanding that interface tells you exactly what a network plugin can and cannot do, and where to look when Pod creation fails.</p>
+
+<h3 id="c12-cni-what">What CNI is</h3>
+
+<p>CNI is a CNCF specification plus a small Go library. A CNI plugin is simply an executable file on the node. For each operation the runtime runs it once, passes parameters in environment variables and the network configuration as JSON on standard input, and reads a JSON result from standard output. There is no daemon, no API and no long-running connection in the specification itself. The current version of the spec is 1.1.0.</p>
+
+<p>Since dockershim was removed in v1.24, the kubelet never runs CNI plugins itself. The kubelet asks containerd or CRI-O to create a Pod sandbox, and the runtime calls CNI. Real plugins pair the per-Pod executable with an agent DaemonSet that does the cluster-wide work: exchanging routes, managing tunnel peers, enforcing policy, handing out address pools. The executable wires up one Pod; the agent keeps the whole node correct.</p>
+
+<h3 id="c12-cni-protocol">The protocol: ADD, DEL and friends</h3>
+
+<p>The spec defines a handful of operations. The runtime picks one by setting <code>CNI_COMMAND</code>.</p>
+
+<div class="tbl-wrap">
+<table>
+<thead><tr><th>Operation</th><th>When the runtime calls it</th><th>What the plugin does</th></tr></thead>
+<tbody>
+<tr><td><code>ADD</code></td><td>A Pod sandbox starts</td><td>Creates the interface named by <code>CNI_IFNAME</code> in the namespace at <code>CNI_NETNS</code>, assigns addresses and routes, returns the result</td></tr>
+<tr><td><code>DEL</code></td><td>A Pod sandbox is torn down</td><td>Releases the IP and removes what <code>ADD</code> created. Must succeed even if things are already gone, because the runtime may call it more than once</td></tr>
+<tr><td><code>CHECK</code></td><td>Runtime wants to verify a live Pod</td><td>Confirms the interface and addresses still match the earlier <code>ADD</code> result</td></tr>
+<tr><td><code>STATUS</code></td><td>Runtime asks whether the network is ready</td><td>Reports whether the plugin can serve <code>ADD</code> right now (spec 1.1)</td></tr>
+<tr><td><code>GC</code></td><td>Periodic cleanup</td><td>Frees resources (such as leaked IPs) for attachments the runtime no longer knows (spec 1.1)</td></tr>
+<tr><td><code>VERSION</code></td><td>Discovery</td><td>Prints the spec versions it supports</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>The parameters arrive as environment variables: <code>CNI_CONTAINERID</code> (the sandbox ID), <code>CNI_NETNS</code> (a path such as <code>/var/run/netns/cni-a81c…</code>), <code>CNI_IFNAME</code> (almost always <code>eth0</code>), <code>CNI_PATH</code> (where to find other plugin binaries) and <code>CNI_ARGS</code>. Kubernetes runtimes put the Pod's identity in <code>CNI_ARGS</code> as <code>K8S_POD_NAMESPACE</code>, <code>K8S_POD_NAME</code> and <code>K8S_POD_UID</code>; that is how Calico and Cilium find the Pod's labels to apply policy. <a class="xref" href="#c12-fig-cni-add"></a> shows a complete <code>ADD</code>.</p>
+
+<figure class="fig" id="c12-fig-cni-add">
+<div class="fig-frame">
+<svg viewBox="0 0 960 500" role="img" aria-label="Sequence: kubelet asks containerd to run a Pod sandbox; containerd creates the network namespace and pause container, reads the CNI configuration, and executes the CNI plugin with CNI_COMMAND=ADD; the plugin executes the IPAM plugin, which returns an IP; the plugin creates the veth pair, address and routes in the namespace and returns a JSON result; containerd reports the Pod IP to the kubelet.">
+  <rect class="d-cp" x="16" y="24" width="160" height="48" rx="8"/>
+  <text class="t-b t-mid" x="96" y="44">kubelet</text>
+  <text class="t-sm t-mid" x="96" y="62">node agent</text>
+  <rect class="d-box" x="208" y="24" width="160" height="48" rx="8"/>
+  <text class="t-b t-mid" x="288" y="44">containerd</text>
+  <text class="t-sm t-mid" x="288" y="62">CRI runtime</text>
+  <rect class="d-net" x="400" y="24" width="160" height="48" rx="8"/>
+  <text class="t-b t-mid" x="480" y="44">CNI plugin</text>
+  <text class="t-sm t-mid" x="480" y="62">e.g. bridge, ptp</text>
+  <rect class="d-net" x="592" y="24" width="160" height="48" rx="8"/>
+  <text class="t-b t-mid" x="672" y="44">IPAM plugin</text>
+  <text class="t-sm t-mid" x="672" y="62">e.g. host-local</text>
+  <rect class="d-pod" x="784" y="24" width="160" height="48" rx="8"/>
+  <text class="t-b t-mid" x="864" y="44">Pod sandbox</text>
+  <text class="t-sm t-mid" x="864" y="62">new netns</text>
+
+  <line class="d-ln thin dash" x1="96" y1="72" x2="96" y2="484"/>
+  <line class="d-ln thin dash" x1="288" y1="72" x2="288" y2="484"/>
+  <line class="d-ln thin dash" x1="480" y1="72" x2="480" y2="484"/>
+  <line class="d-ln thin dash" x1="672" y1="72" x2="672" y2="484"/>
+  <line class="d-ln thin dash" x1="864" y1="72" x2="864" y2="484"/>
+
+  <line class="d-ln" x1="96" y1="112" x2="284" y2="112" marker-end="url(#ah)"/>
+  <text class="t-sm" x="104" y="104">RunPodSandbox (gRPC)</text>
+
+  <line class="d-ln" x1="288" y1="156" x2="860" y2="156" marker-end="url(#ah)"/>
+  <text class="t-sm" x="296" y="148">create netns, start pause</text>
+
+  <rect class="d-soft" x="200" y="180" width="176" height="32" rx="6"/>
+  <text class="t-sm t-mono t-mid" x="288" y="200">reads /etc/cni/net.d</text>
+
+  <line class="d-ln acc" x1="288" y1="248" x2="476" y2="248" marker-end="url(#ah-acc)"/>
+  <text class="t-sm t-mono" x="296" y="240">CNI_COMMAND=ADD</text>
+  <text class="t-sm" x="296" y="268">config JSON on stdin</text>
+
+  <line class="d-ln acc" x1="480" y1="300" x2="668" y2="300" marker-end="url(#ah-acc)"/>
+  <text class="t-sm" x="488" y="292">IPAM ADD</text>
+
+  <line class="d-ln dash" x1="672" y1="344" x2="484" y2="344" marker-end="url(#ah)"/>
+  <text class="t-sm t-mono" x="488" y="336">10.244.1.6/24</text>
+
+  <line class="d-ln acc" x1="480" y1="388" x2="860" y2="388" marker-end="url(#ah-acc)"/>
+  <text class="t-sm" x="488" y="380">veth, IP, routes</text>
+
+  <line class="d-ln dash" x1="480" y1="428" x2="292" y2="428" marker-end="url(#ah)"/>
+  <text class="t-sm" x="296" y="420">result JSON: ips</text>
+
+  <line class="d-ln dash" x1="288" y1="468" x2="100" y2="468" marker-end="url(#ah)"/>
+  <text class="t-sm" x="104" y="460">Pod IP to status</text>
+</svg>
+</div>
+<figcaption>The kubelet never touches the network. The runtime creates the namespace first, then executes the plugin binaries, which do all the wiring and return a JSON result. Chained plugins (such as portmap) would run next, each receiving the previous result.</figcaption>
+</figure>
+
+<p>The plugin's answer is a small JSON document. The runtime takes the Pod IP from <code>ips</code>, and the kubelet copies it into <code>status.podIPs</code>:</p>
+
+<pre class="code" data-lang="json" data-title="ADD result (stdout)"><code>{
+  "cniVersion": "1.1.0",
+  "interfaces": [
+    { "name": "veth4c1e7a2b", "mac": "9e:21:4a:0f:6d:c3" },
+    { "name": "eth0", "mac": "d6:e1:9c:3a:21:b7",
+      "sandbox": "/var/run/netns/cni-a81c0f47-2d36-9e5b-7a41-0c3e8f2b6d95" }
+  ],
+  "ips": [
+    { "address": "10.244.1.6/24", "gateway": "10.244.1.1", "interface": 1 }
+  ],
+  "routes": [
+    { "dst": "0.0.0.0/0", "gw": "10.244.1.1" }
+  ]
+}</code></pre>
+
+<h3 id="c12-cni-config">Configuration files and plugin chaining</h3>
+
+<p>Two directories on every node define the plugin. <code>/etc/cni/net.d</code> holds the network configuration, and the runtime uses the file that sorts first by name among the <code>.conf</code>, <code>.conflist</code> and <code>.json</code> files there. <code>/opt/cni/bin</code> holds the plugin executables; each plugin's <code>type</code> is the name of a binary in that directory. Both paths are defaults set in the runtime's configuration. A plugin's agent DaemonSet usually copies its config and binaries onto the node when it starts, which is why a node turns <code>Ready</code> a few seconds after the agent Pod runs.</p>
+
+<p>Here is the configuration in your kind lab, written by the kindnet agent:</p>
+
+<pre class="code" data-lang="json" data-title="/etc/cni/net.d/10-kindnet.conflist (codex-worker)"><code>{
+  "cniVersion": "0.3.1",
+  "name": "kindnet",
+  "plugins": [
+    {
+      "type": "ptp",
+      "ipMasq": false,
+      "ipam": {
+        "type": "host-local",
+        "dataDir": "/run/cni-ipam-state",
+        "routes": [ { "dst": "0.0.0.0/0" } ],
+        "ranges": [ [ { "subnet": "10.244.1.0/24" } ] ]
+      },
+      "mtu": 1500
+    },
+    {
+      "type": "portmap",
+      "capabilities": { "portMappings": true }
+    }
+  ]
+}</code></pre>
+
+<p>Read it as a pipeline. The <code>ptp</code> plugin creates the point-to-point veth pair and routes you saw in <a class="xref" href="#c12-packet-walk"></a>, and delegates address choice to the <code>host-local</code> IPAM plugin, which hands out addresses from this node's <code>/24</code>. The second entry, <code>portmap</code>, is a chained plugin. In a <dfn>plugin chain</dfn>, the runtime runs every plugin in the <code>plugins</code> list in order on <code>ADD</code>, passing each one the previous plugin's result as <code>prevResult</code>, and runs them in reverse order on <code>DEL</code>. <code>portmap</code> implements <code>hostPort</code> (<a class="xref" href="#c12-host-networking"></a>). Other common links in the chain are <code>bandwidth</code> (traffic shaping), <code>tuning</code> (per-Pod sysctls), the Istio CNI plugin that sets up mesh redirection (<a class="xref" href="#ch-17">Chapter 17</a>), and Cilium running in chaining mode on top of a cloud plugin. <dfn>Multus</dfn> is a different idea: a meta-plugin that calls several networks for one Pod, giving it extra interfaces, which telecom and storage workloads use.</p>
+
+<aside class="note gotcha">
+<p class="note-t">Gotcha: the leftover config file</p>
+<p>Because the runtime uses the first file by name, a stale file from a previous plugin silently wins. A team that trialled Cilium and went back to Calico removed the Cilium DaemonSet but not the <code>05-cilium.conflist</code> it had written. On the nodes that kept it, that file sorted before <code>10-calico.conflist</code>, so new Pods were handed to a plugin whose agent no longer existed and stuck in <code>ContainerCreating</code>. When Pods on one node behave differently from the rest, run <code>ls /etc/cni/net.d</code> on that node first.</p>
+</aside>
+
+<h3 id="c12-ipam">IPAM: who hands out Pod addresses</h3>
+
+<p><dfn>IPAM</dfn> (IP address management) decides which address each Pod gets and guarantees none is handed out twice. Kubernetes offers one built-in mechanism. When kube-controller-manager runs with <code>--allocate-node-cidrs=true</code> and <code>--cluster-cidr</code>, it carves the cluster range into per-node blocks (<code>/24</code> by default for IPv4, set by <code>--node-cidr-mask-size</code>) and writes each node's block into <code>spec.podCIDR</code>. Simple IPAM plugins such as <code>host-local</code> allocate inside that block:</p>
+
+<pre class="term"><code>$ kubectl get nodes -o custom-columns=NAME:.metadata.name,PODCIDR:.spec.podCIDR
+NAME                  PODCIDR
+codex-control-plane   10.244.0.0/24
+codex-worker          10.244.1.0/24
+codex-worker2         10.244.2.0/24
+codex-worker3         10.244.3.0/24</code></pre>
+
+<p>Many plugins ignore that field and run their own address pools. Calico hands nodes <code>/26</code> blocks of 64 addresses on demand and can give a busy node several. Cilium's default cluster-pool mode allocates per-node ranges through its own custom resources. Azure CNI's node service (CNS) and AWS VPC CNI's <code>ipamd</code> request addresses from the cloud. With these plugins <code>spec.podCIDR</code> may be empty or unrelated to the addresses Pods actually get, so check the plugin's own view: <code>calicoctl ipam show --show-blocks</code>, or <code>kubectl get ciliumnodes</code>.</p>
+
+<p><code>host-local</code> keeps its state as one file per allocated address, named after the IP and containing the owning sandbox ID, under <code>/var/lib/cni/networks/&lt;network-name&gt;/</code> by default. kindnet points it at <code>/run/cni-ipam-state</code>, which a reboot wipes. Those files matter when they leak:</p>
+
+<pre class="term"><code>$ kubectl -n tidewater describe pod catalog-5f8d9c7b6-x2lkp | grep FailedCreatePodSandBox
+  Warning  FailedCreatePodSandBox  14s (x9 over 2m10s)  kubelet  Failed to create pod sandbox: rpc error: code = Unknown desc = failed to setup network for sandbox "7c1e04b9...": plugin type="flannel" failed (add): failed to delegate add: failed to allocate for range 0: no IP addresses available in range set: 10.244.1.1-10.244.1.254</code></pre>
+
+<aside class="note debug">
+<p class="note-t">Debug it: Pods stuck in ContainerCreating</p>
+<p><strong>Symptom:</strong> new Pods on one node never leave <code>ContainerCreating</code>, and <code>kubectl describe pod</code> shows <code>FailedCreatePodSandBox</code>. The text after <code>plugin type=</code> names the failing plugin, and the rest is that plugin's own error. <strong>Check:</strong> if it says the plugin is not initialized or a socket is missing, the agent on that node is down: <code>kubectl -n kube-system get pods -o wide --field-selector spec.nodeName=&lt;node&gt;</code>. If it says no addresses are available, compare reservations with reality on the node: <code>ls /var/lib/cni/networks/cbr0 | wc -l</code> against <code>crictl pods -q | wc -l</code>. <strong>Interpret:</strong> a node allows 110 Pods by default but its <code>/24</code> holds 254 addresses, so a full range almost always means leaked reservations, typically after a runtime crash skipped <code>DEL</code>. Delete the files whose sandbox IDs no longer exist (or drain and reboot the node), and upgrade to a runtime and plugin that support CNI <code>GC</code>, which exists to clean up exactly this.</p>
+</aside>

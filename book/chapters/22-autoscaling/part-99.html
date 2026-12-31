@@ -1,0 +1,23 @@
+<h2 id="c22-events">Scale a queue consumer</h2>
+
+<p>KEDA watches an event source, such as a queue, through a ScaledObject. For a typical Deployment it can activate a workload from zero and manage an HPA for scaling above zero. Check trigger authentication, metric availability, activation and cooldown separately. Avoid a second HPA writing the same scale target.</p>
+
+<p>Suppose each worker sustains five messages per second, ten new messages arrive per second and 600 wait. Clearing the backlog in 60 seconds requires another ten per second. Four workers meet that average with no slack. Measure the oldest message age, unavailable workers, retries and downstream limits. A queue depth target alone cannot guarantee a deadline.</p>
+
+<h2 id="c22-timeline">Draw the time to useful capacity</h2>
+
+<p>At second 0 demand doubles. At 20 the signal becomes visible. At 35 new Pods are requested. At 45 they are found unschedulable. At 165 the node is ready. At 195 images are present. At 225 the first new replica passes readiness. These are example observations, not default intervals.</p>
+
+<p>At a shortfall of 80 requests per second, 225 seconds adds 18,000 waiting requests if the queue can hold them. A ten-second deadline means many callers will already have given up. Pre-scale predictable peaks or keep hot capacity. Low-priority placeholder Pods can reserve space if preemption is permitted. Test whether the displaced placeholders trigger the intended node expansion.</p>
+
+<h2 id="c22-capacity-cost">Count useful capacity, even during loss</h2>
+
+<p>Run essential replicas on stable capacity spread across failure domains. Use interruptible nodes for restartable work with checkpoints. Price failed attempts, idle headroom and time waiting alongside the VM bill. Consolidation saves money only if moving work costs less than leaving it alone.</p>
+
+<aside class="note lab"><p class="note-t">Try it</p><p>Compare a traffic spike lasting 90 seconds with the example timeline. Decide whether faster startup alone can help. A brand-new node ready at second 165 already misses the spike.</p></aside>
+
+<div class="recap"><p class="note-t">Keep this in mind</p><p>Measure time to a ready backend. Compare it with how long users or queued work can wait.</p></div>
+
+<div class="quiz"><p class="note-t">Check your reasoning</p><details><summary>Why might more workers make the queue older?</summary><p>The database may saturate and retries may grow faster than completions. Measure successful completions per second and dependency wait time.</p></details></div>
+
+<p class="deeper"><a href="https://keda.sh/docs/latest/concepts/scaling-deployments/">Go deeper · Autoscaling</a></p>

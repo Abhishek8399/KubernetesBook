@@ -1,0 +1,35 @@
+<h2 id="c24-signals">Four windows on one order</h2>
+
+<p>At 14:02 a dashboard shows a jump in slow orders. A metric aggregates measurements over time. A trace follows a single operation through spans, each a timed unit of work. A log records a specific occurrence. A Kubernetes Event reports an observation about a cluster object and may expire or be aggregated.</p>
+
+<figure class="fig" id="c24-fig-2"><div class="fig-frame"><svg viewBox="0 0 618 108" role="img" aria-label="A correlated example points toward waiting for a connection. Check database health before expanding the pool."><rect class="d-cp" x="10" y="16" width="176" height="76" rx="10"/><text x="98" y="49" text-anchor="middle" class="t-h">Metric</text><text x="98" y="70" text-anchor="middle" class="t-sm">Slow orders rise</text><path class="d-ln" d="M188 54h29" marker-end="url(#ah)"/><rect class="d-store" x="221" y="16" width="176" height="76" rx="10"/><text x="309" y="49" text-anchor="middle" class="t-h">Trace</text><text x="309" y="70" text-anchor="middle" class="t-sm">Pool wait 820 ms</text><path class="d-ln" d="M399 54h29" marker-end="url(#ah)"/><rect class="d-pod" x="432" y="16" width="176" height="76" rx="10"/><text x="520" y="49" text-anchor="middle" class="t-h">Log</text><text x="520" y="70" text-anchor="middle" class="t-sm">Pool exhausted</text></svg></div><figcaption>A correlated example points toward waiting for a connection. Check database health before expanding the pool.</figcaption></figure>
+
+<p>Propagate trace context across HTTP and messages. Write structured logs with timestamp, service, version, trace ID, outcome and duration. Leave payment details and credentials out. Use bounded labels such as route template and status class for metrics. A unique order number per label creates an expensive time series for every order.</p>
+
+<h2 id="c24-percentile">What p99 actually says</h2>
+
+<p>Sort 100 request times. The nearest-rank p99 is the 99th value. It can be terrible while the median looks fine. Averaging the p99 from a quiet Pod and a busy Pod does not produce the fleet percentile. Aggregate compatible histogram bucket rates before estimating the quantile.</p>
+
+<pre class="code" data-lang="text"><code>histogram_quantile(0.99,
+  sum by (le, route) (
+    rate(http_request_duration_seconds_bucket{job="checkout"}[5m])
+  )
+)</code></pre>
+
+<p>This PromQL example assumes a classic Prometheus histogram with those labels. The estimate depends on bucket boundaries. Put a bucket at the service deadline to count requests meeting it directly. A missing series is different from a measured zero. Track scrape and collector health.</p>
+
+<h2 id="c24-inspect">Get evidence before it disappears</h2>
+
+<pre class="code" data-lang="bash"><code>kubectl -n shop get events --sort-by=.metadata.creationTimestamp
+kubectl -n shop logs POD -c web --previous --since=15m --timestamps
+kubectl -n shop top pods --containers</code></pre>
+
+<p>The previous log exists only when an earlier container instance is available. Top needs the metrics API and gives a recent view. Centralize logs and metrics for historical comparisons. Limit collection and access to avoid exposing sensitive data. Preserve slow and failed traces deliberately because random sampling can miss rare errors.</p>
+
+<aside class="note lab"><p class="note-t">Try it</p><p>Draw a dashboard with request rate, errors and duration on top, saturation and queue age below, plus deployments and node changes on the same time axis. Hide the cause label. Ask a colleague which observation would disprove your theory.</p></aside>
+
+<div class="recap"><p class="note-t">Keep this in mind</p><p>Correlate by time, version and request. Check that telemetry is arriving before celebrating a flat graph.</p></div>
+
+<div class="quiz"><p class="note-t">Check your reasoning</p><details><summary>A trace lasts 900 ms but its child spans sum to 1,200 ms. Is it corrupt?</summary><p>Parallel spans can overlap. Follow the longest dependent path and inspect time missing between spans.</p></details></div>
+
+<p class="deeper"><a href="https://kubernetes.io/docs/concepts/cluster-administration/observability/">Go deeper · Observability: Logs, Metrics, Traces and Events</a></p>

@@ -1,0 +1,23 @@
+<h2 id="c15-grpc-proxies">Why a healthy route can still break gRPC</h2>
+
+<p>A gRPC stream needs HTTP/2 support along the intended path. Check listener negotiation, the backend protocol, method match and stream timeout separately. A short unary request can succeed while a long stream dies at exactly sixty seconds. Compare the duration with each intermediary’s idle deadline. Distinguish an HTTP 200 from a successful gRPC status in trailers.</p>
+
+<p>When a proxy terminates TLS it becomes the client of the next hop. Decide where encryption resumes, which identities are trusted and which proxy can set forwarded headers. Strip untrusted incoming identity headers. A successful external certificate check says little about backend authentication.</p>
+
+<h2 id="c15-clouds">Trace a provider load balancer</h2>
+
+<p>On AKS, EKS or GKE, identify the implementation that owns the GatewayClass or Service. Record its provisioned address, public or private scope, subnet, firewall path, health probe and target mode. Provider defaults vary. In a node-target design with local traffic policy, a node without a local endpoint may correctly fail a health check.</p>
+
+<pre class="code" data-lang="bash"><code>kubectl get gatewayclass
+kubectl -n shop get gateway,httproute
+kubectl -n shop describe httproute storefront</code></pre>
+
+<p>These commands require Gateway API resources. For each parent compare Accepted, ResolvedRefs and the observed generation. Then verify the Gateway is programmed and probe the intended hostname through the candidate address before any DNS move.</p>
+
+<aside class="note lab"><p class="note-t">Try it</p><p>Make a two-column cutover sheet. Put old and new addresses side by side. Test certificate name, redirects, a real path, a missing path and a long connection. Keep the old listener until cached clients have drained.</p></aside>
+
+<div class="recap"><p class="note-t">Keep this in mind</p><p>Validate route acceptance, actual programming, backend health and a real protocol exchange separately.</p></div>
+
+<div class="quiz"><p class="note-t">Check your reasoning</p><details><summary>A route is accepted but ResolvedRefs is false. Where do you look?</summary><p>Read the condition reason, then check the referenced name, port and any required cross-namespace ReferenceGrant.</p></details></div>
+
+<p class="deeper"><a href="https://gateway-api.sigs.k8s.io/concepts/api-overview/">Go deeper · Ingress, Gateway API and Traffic In</a></p>

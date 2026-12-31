@@ -1,0 +1,35 @@
+<h2 id="c21-pipeline">Trust the path to the registry</h2>
+
+<p>Build from a reviewed source revision in an isolated runner. Lock dependencies, restrict who can publish and pass build credentials through temporary secret mounts. Deleting a copied credential in a later image layer can leave it in an earlier layer.</p>
+
+<p>Generate a software bill of materials, the component inventory. Scan it for known weaknesses. Record provenance linking the artifact to its source and builder. Verify signed evidence against the expected identity and repository at admission. A digest fixes the bytes. A signature from an untrusted builder proves little about their origin. Rescan deployed digests as new advisories appear.</p>
+
+<h2 id="c21-harden">Give the process a small room</h2>
+
+<pre class="code" data-lang="yaml"><code>securityContext:
+  runAsNonRoot: true
+  runAsUser: 10001
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop: ["ALL"]
+  seccompProfile:
+    type: RuntimeDefault</code></pre>
+
+<p>This is a Linux container fragment for an image built for UID 10001. It asks for a non-root user, removes extra Linux capabilities, blocks gaining privileges through execution and limits system calls through the runtime profile. A read-only root filesystem needs explicit writable mounts for real scratch paths. Use bounded emptyDir space where appropriate. Avoid host sockets and broad host mounts.</p>
+
+<h2 id="c21-policy">Roll out restrictions without guessing</h2>
+
+<p>Pod Security Admission evaluates namespace policy at privileged, baseline or restricted levels. Use warning and audit to learn what would fail under a pinned version. Test an isolated namespace before enforcement. A successful admission still needs runtime verification. If a process fails writing a cache, identify the exact directory and owner instead of granting root.</p>
+
+<h2 id="c21-respond">If a deployed image becomes suspect</h2>
+
+<p>Record digest, affected workload identities and deployment times. Preserve investigation evidence with the incident team. Contain exposure using approved isolation, revoke affected access and replace the workload from a known build. Check whether the identity could reach other systems and whether those systems recorded unusual access.</p>
+
+<aside class="note lab"><p class="note-t">Try it</p><p>Threat-model checkout. Name one control that stops an unapproved image, one that limits what an approved but vulnerable image can read and one signal that would reveal unexpected activity.</p></aside>
+
+<div class="recap"><p class="note-t">Keep this in mind</p><p>Verify the builder, limit the runtime and plan for compromise. Each control handles a different failure.</p></div>
+
+<div class="quiz"><p class="note-t">Check your reasoning</p><details><summary>Why can readOnlyRootFilesystem coexist with writable files?</summary><p>Separately mounted volumes can remain writable. Inspect mounts and permissions as well as the root filesystem.</p></details></div>
+
+<p class="deeper"><a href="https://kubernetes.io/docs/concepts/security/application-security-checklist/">Go deeper · Securing Workloads and the Supply Chain</a></p>

@@ -1,0 +1,222 @@
+<h2 id="c03-addons">Add-ons: what every cluster needs but Kubernetes does not ship</h2>
+
+<p>An <dfn>add-on</dfn> is a component a working cluster needs that is not one of the core Kubernetes binaries. Add-ons run as ordinary Pods, usually Deployments or DaemonSets in <code>kube-system</code>, and every distribution or cloud picks its own. Three are nearly universal.</p>
+
+<dl class="kv">
+<dt>CoreDNS</dt><dd>The cluster's DNS server, run as a Deployment (two replicas by default) behind a Service named <code>kube-dns</code> with a fixed ClusterIP, <code>10.96.0.10</code> in a default kubeadm cluster. The kubelet writes that address into every Pod's <code>/etc/resolv.conf</code>. CoreDNS watches Services and EndpointSlices and answers names such as <code>checkout.tidewater.svc.cluster.local</code>. <a class="xref" href="#ch-14">Chapter 14</a>.</dd>
+<dt>The CNI plugin</dt><dd>Gives every Pod an IP address and connectivity to every other Pod. It usually installs as a DaemonSet that drops binaries into <code>/opt/cni/bin</code> and a config file into <code>/etc/cni/net.d</code> on each node, plus an agent that manages routes or eBPF programs. kind uses kindnet; AKS uses Azure CNI (optionally powered by Cilium); EKS uses the Amazon VPC CNI; GKE uses Dataplane V2. <a class="xref" href="#ch-12">Chapter 12</a>.</dd>
+<dt>metrics-server</dt><dd>Scrapes CPU and memory usage from every kubelet (every 15 seconds by default) and serves it through the <code>metrics.k8s.io</code> API. <code>kubectl top</code> and the Horizontal Pod Autoscaler depend on it; without it, <code>kubectl top pods</code> fails with <code>error: Metrics API not available</code>. It keeps no history and is not a monitoring system. <a class="xref" href="#ch-22">Chapter 22</a> and <a class="xref" href="#ch-24">Chapter 24</a>.</dd>
+</dl>
+
+<p>Most production clusters add more: an ingress controller or Gateway API implementation for inbound traffic (<a class="xref" href="#ch-15">Chapter 15</a>), CSI drivers for cloud disks (<a class="xref" href="#ch-18">Chapter 18</a>), a node autoscaler (<a class="xref" href="#ch-22">Chapter 22</a>), cert-manager, and log and metrics agents. Each one is just another client of the API server, built from the same list-and-watch machinery.</p>
+
+<aside class="note gotcha">
+<p class="note-t">Gotcha: a brand-new cluster with every node NotReady</p>
+<p>A freshly built kubeadm cluster has no network plugin, and the kubelet refuses to report <code>Ready</code> until one exists. <code>kubectl describe node</code> says <code>container runtime network not ready: NetworkReady=false reason:NetworkPluginNotReady message:Network plugin returns error: cni plugin not initialized</code>, and CoreDNS sits in <code>Pending</code>. Nothing is broken; install the CNI plugin and the nodes turn <code>Ready</code> within a minute. The same message on a node that used to work means the CNI agent Pod on that node has crashed.</p>
+</aside>
+
+<h2 id="c03-apply-trace">One kubectl apply, end to end</h2>
+
+<p>Every piece is now on the table. This section follows one apply of the <code>checkout</code> Deployment and its Service, from your terminal to the moment a request can reach a new Pod. The manifest is ordinary; what happens behind it is the point.</p>
+
+<pre class="code" data-lang="yaml" data-title="checkout.yaml"><code>apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: checkout
+  namespace: tidewater
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: checkout
+  template:
+    metadata:
+      labels:
+        app: checkout
+    spec:
+      containers:
+        - name: checkout
+          image: ghcr.io/tidewater/checkout:1.8.2
+          ports:
+            - name: http
+              containerPort: 8080
+          readinessProbe:
+            httpGet:
+              path: /healthz/ready
+              port: http
+            periodSeconds: 5
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: checkout
+  namespace: tidewater
+spec:
+  selector:
+    app: checkout
+  ports:
+    - name: http
+      port: 80
+      targetPort: http</code></pre>
+
+<figure class="fig" id="c03-fig-apply-sequence">
+<div class="fig-frame">
+<svg viewBox="0 0 960 632" role="img" aria-label="Sequence of fourteen steps: kubectl sends the Deployment to the API server, which persists it in etcd; controllers see it and create a ReplicaSet and Pods; the scheduler sees an unbound Pod and writes a binding; the kubelet sees its Pod, asks the runtime for a sandbox, which calls CNI, then pulls and starts the container; the kubelet reports Ready; the EndpointSlice controller adds the endpoint; kube-proxy sees it and programs rules.">
+  <!-- headers -->
+  <rect class="d-box" x="18" y="24" width="108" height="36" rx="6"/>
+  <text class="t-b t-mid" x="72" y="47">kubectl</text>
+  <rect class="d-cp" x="134" y="24" width="108" height="36" rx="6"/>
+  <text class="t-b t-mid" x="188" y="47">API server</text>
+  <rect class="d-store" x="250" y="24" width="108" height="36" rx="6"/>
+  <text class="t-b t-mid" x="304" y="47">etcd</text>
+  <rect class="d-cp" x="366" y="24" width="108" height="36" rx="6"/>
+  <text class="t-b t-mid" x="420" y="47">controllers</text>
+  <rect class="d-cp" x="482" y="24" width="108" height="36" rx="6"/>
+  <text class="t-b t-mid" x="536" y="47">scheduler</text>
+  <rect class="d-box" x="598" y="24" width="108" height="36" rx="6"/>
+  <text class="t-b t-mid" x="652" y="47">kubelet</text>
+  <rect class="d-box" x="714" y="24" width="108" height="36" rx="6"/>
+  <text class="t-b t-mid" x="768" y="47">runtime</text>
+  <rect class="d-net" x="830" y="24" width="108" height="36" rx="6"/>
+  <text class="t-b t-mid" x="884" y="47">kube-proxy</text>
+
+  <!-- lifelines -->
+  <line class="d-ln thin dash" x1="72" y1="60" x2="72" y2="616"/>
+  <line class="d-ln thin dash" x1="188" y1="60" x2="188" y2="616"/>
+  <line class="d-ln thin dash" x1="304" y1="60" x2="304" y2="616"/>
+  <line class="d-ln thin dash" x1="420" y1="60" x2="420" y2="616"/>
+  <line class="d-ln thin dash" x1="536" y1="60" x2="536" y2="616"/>
+  <line class="d-ln thin dash" x1="652" y1="60" x2="652" y2="616"/>
+  <line class="d-ln thin dash" x1="768" y1="60" x2="768" y2="616"/>
+  <line class="d-ln thin dash" x1="884" y1="60" x2="884" y2="616"/>
+
+  <!-- 1 apply -->
+  <line class="d-ln acc" x1="72" y1="96" x2="184" y2="96" marker-end="url(#ah-acc)"/>
+  <g class="d-step"><circle cx="96" cy="96" r="10"/><text class="t-sm t-inv" x="96" y="100">1</text></g>
+  <text class="t-sm" x="112" y="88">apply</text>
+  <!-- 2 persist -->
+  <line class="d-ln acc" x1="188" y1="132" x2="300" y2="132" marker-end="url(#ah-acc)"/>
+  <g class="d-step"><circle cx="212" cy="132" r="10"/><text class="t-sm t-inv" x="212" y="136">2</text></g>
+  <text class="t-sm" x="228" y="124">persist</text>
+  <!-- 3 watch deployment -->
+  <line class="d-ln acc" x1="188" y1="168" x2="416" y2="168" marker-end="url(#ah-acc)"/>
+  <g class="d-step"><circle cx="212" cy="168" r="10"/><text class="t-sm t-inv" x="212" y="172">3</text></g>
+  <text class="t-sm t-end" x="412" y="160">new Deployment</text>
+  <!-- 4 create rs and pods -->
+  <line class="d-ln acc" x1="420" y1="204" x2="192" y2="204" marker-end="url(#ah-acc)"/>
+  <g class="d-step"><circle cx="396" cy="204" r="10"/><text class="t-sm t-inv" x="396" y="208">4</text></g>
+  <text class="t-sm t-end" x="380" y="196">RS + Pods</text>
+  <!-- 5 unbound pod -->
+  <line class="d-ln acc" x1="188" y1="240" x2="532" y2="240" marker-end="url(#ah-acc)"/>
+  <g class="d-step"><circle cx="212" cy="240" r="10"/><text class="t-sm t-inv" x="212" y="244">5</text></g>
+  <text class="t-sm t-end" x="528" y="232">unbound Pod</text>
+  <!-- 6 binding -->
+  <line class="d-ln acc" x1="536" y1="276" x2="192" y2="276" marker-end="url(#ah-acc)"/>
+  <g class="d-step"><circle cx="512" cy="276" r="10"/><text class="t-sm t-inv" x="512" y="280">6</text></g>
+  <text class="t-sm t-end" x="496" y="268">binding</text>
+  <!-- 7 pod for me -->
+  <line class="d-ln sig" x1="188" y1="312" x2="648" y2="312" marker-end="url(#ah-sig)"/>
+  <g class="d-step sig"><circle cx="212" cy="312" r="10"/><text class="t-sm t-inv" x="212" y="316">7</text></g>
+  <text class="t-sm t-end" x="644" y="304">Pod for me</text>
+  <!-- 8 sandbox + cni -->
+  <line class="d-ln sig" x1="652" y1="348" x2="764" y2="348" marker-end="url(#ah-sig)"/>
+  <g class="d-step sig"><circle cx="676" cy="348" r="10"/><text class="t-sm t-inv" x="676" y="352">8</text></g>
+  <text class="t-sm" x="692" y="340">sandbox</text>
+  <path class="d-ln plum" d="M768 364 H800 V384 H772" marker-end="url(#ah-plum)"/>
+  <text class="t-sm t-plum" x="808" y="378">CNI: IP</text>
+  <!-- 9 pull start -->
+  <line class="d-ln sig" x1="652" y1="408" x2="764" y2="408" marker-end="url(#ah-sig)"/>
+  <g class="d-step sig"><circle cx="672" cy="408" r="10"/><text class="t-sm t-inv" x="672" y="412">9</text></g>
+  <text class="t-sm" x="688" y="400">pull, start</text>
+  <!-- 10 ready -->
+  <line class="d-ln sig" x1="652" y1="444" x2="192" y2="444" marker-end="url(#ah-sig)"/>
+  <g class="d-step sig"><circle cx="628" cy="444" r="10"/><text class="t-sm t-inv" x="628" y="448">10</text></g>
+  <text class="t-sm t-end" x="612" y="436">Ready</text>
+  <!-- 11 pod ready to controllers -->
+  <line class="d-ln plum" x1="188" y1="480" x2="416" y2="480" marker-end="url(#ah-plum)"/>
+  <g class="d-step"><circle cx="212" cy="480" r="10"/><text class="t-sm t-inv" x="212" y="484">11</text></g>
+  <text class="t-sm t-end" x="412" y="472">Pod Ready</text>
+  <!-- 12 endpoint -->
+  <line class="d-ln plum" x1="420" y1="516" x2="192" y2="516" marker-end="url(#ah-plum)"/>
+  <g class="d-step"><circle cx="396" cy="516" r="10"/><text class="t-sm t-inv" x="396" y="520">12</text></g>
+  <text class="t-sm t-end" x="380" y="508">endpoint</text>
+  <!-- 13 to kube-proxy -->
+  <line class="d-ln plum" x1="188" y1="552" x2="880" y2="552" marker-end="url(#ah-plum)"/>
+  <g class="d-step"><circle cx="212" cy="552" r="10"/><text class="t-sm t-inv" x="212" y="556">13</text></g>
+  <text class="t-sm t-end" x="876" y="544">new endpoint</text>
+  <!-- 14 rules -->
+  <path class="d-ln plum" d="M884 580 H916 V600 H888" marker-end="url(#ah-plum)"/>
+  <g class="d-step"><circle cx="860" cy="590" r="10"/><text class="t-sm t-inv" x="860" y="594">14</text></g>
+  <text class="t-sm t-end" x="844" y="594">rules set</text>
+</svg>
+</div>
+<figcaption>Fourteen hops, and the API server is on one end of nearly every arrow. No component hands work to another directly; each one notices a change through a watch, acts, and writes a new change for the next one to notice.</figcaption>
+</figure>
+
+<ol class="steps">
+<li><strong>kubectl sends the objects.</strong> It reads your kubeconfig, uses cached API discovery to learn that <code>Deployment</code> lives in <code>apps/v1</code>, finds no existing object, and POSTs it. The request passes authentication, APF, RBAC, admission and validation (<a class="xref" href="#c03-write-path"></a>).</li>
+<li><strong>The API server persists it.</strong> It writes <code>/registry/deployments/tidewater/checkout</code>; etcd commits through Raft and assigns a revision. kubectl prints <code>deployment.apps/checkout created</code>. Nothing is running yet. The Service takes the same path.</li>
+<li><strong>The Deployment controller hears about it.</strong> The watch cache streams an <code>ADDED</code> event to the controller manager's Deployment informer, which queues <code>tidewater/checkout</code>.</li>
+<li><strong>Controllers create the ReplicaSet, then the Pods.</strong> The Deployment controller creates ReplicaSet <code>checkout-6c9b7d5f4</code> (the suffix is a hash of the Pod template). The ReplicaSet controller sees it, counts zero Pods, and creates three. Each Pod create passes admission on its own, which is where quotas, Pod Security and webhooks can reject Pods even though the Deployment was accepted. The Pods have no node yet.</li>
+<li><strong>The scheduler sees unbound Pods.</strong> They enter its queue; it filters and scores the nodes.</li>
+<li><strong>The scheduler writes a binding.</strong> <code>checkout-6c9b7d5f4-7d9fq</code> is bound to <code>codex-worker2</code>. The Pod now has <code>spec.nodeName</code> and the condition <code>PodScheduled=True</code>.</li>
+<li><strong>The kubelet on that node sees its Pod.</strong> Its watch on "Pods with my node name" delivers it. The kubelet admits it, creates its cgroup and mounts its volumes, including the ServiceAccount token.</li>
+<li><strong>The runtime builds the sandbox.</strong> The kubelet calls <code>RunPodSandbox</code>. containerd creates the pause container and a new network namespace and runs the CNI plugin, which creates a veth pair and assigns a Pod IP, say <code>10.244.2.7</code>.</li>
+<li><strong>The runtime pulls and starts the container.</strong> Image pull if not cached, then <code>CreateContainer</code> and <code>StartContainer</code>. The process starts and the kubelet begins probing.</li>
+<li><strong>The kubelet reports Ready.</strong> When the readiness probe passes, the kubelet writes the Pod's status: IP, container states, <code>ContainersReady=True</code>, <code>Ready=True</code>.</li>
+<li><strong>The EndpointSlice controller notices.</strong> It watches Pods and Services, and this Pod now matches the <code>checkout</code> Service's selector and is ready.</li>
+<li><strong>It updates the EndpointSlice.</strong> The slice for <code>checkout</code> gains <code>10.244.2.7:8080</code> with <code>ready: true</code>.</li>
+<li><strong>kube-proxy on every node notices.</strong> Each one's EndpointSlice watch delivers the change.</li>
+<li><strong>kube-proxy programs the kernel.</strong> Within about a second, new connections to the Service's ClusterIP on any node can be rewritten to <code>10.244.2.7:8080</code>. The Pod is serving.</li>
+</ol>
+
+<h3 id="c03-apply-timing">Where the seconds go</h3>
+
+<p>On a healthy cluster, the control plane part of this trace (steps 1 to 7) takes well under a second. Almost all of the time is spent on the node and in your application:</p>
+
+<div class="tbl-wrap">
+<table>
+<thead><tr><th>Hops</th><th>Typical time</th><th>What makes it slow</th></tr></thead>
+<tbody>
+<tr><td>1–2: API write and etcd commit</td><td>5–50 ms</td><td>Slow etcd disks; admission webhooks, each allowed up to its timeout</td></tr>
+<tr><td>3–6: controllers and scheduling</td><td>Tens of milliseconds</td><td>Thousands of pending Pods; client throttling in a busy controller manager</td></tr>
+<tr><td>7–8: kubelet, sandbox, CNI</td><td>0.5–3 s</td><td>Pod IP exhaustion, a slow CNI agent, slow volume mounts</td></tr>
+<tr><td>9: image pull</td><td>0 s cached; seconds to minutes otherwise</td><td>Image size, registry throttling, cross-region pulls</td></tr>
+<tr><td>9–10: start until Ready</td><td>Under 1 s for Go; 10–40 s for a JVM</td><td>Application start-up, probe period and thresholds</td></tr>
+<tr><td>11–14: endpoints and rules</td><td>About 1 s</td><td>Many Services or endpoints on iptables-mode kube-proxy</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>You can measure your own: every Pod records when each condition last changed.</p>
+
+<pre class="term"><code>$ kubectl get pod checkout-6c9b7d5f4-7d9fq -n tidewater \
+    -o jsonpath='{range .status.conditions[*]}{.type}{"\t"}{.lastTransitionTime}{"\n"}{end}'
+PodReadyToStartContainers	2026-12-26T10:15:04Z
+Initialized	2026-12-26T10:15:02Z
+Ready	2026-12-26T10:15:11Z
+ContainersReady	2026-12-26T10:15:11Z
+PodScheduled	2026-12-26T10:15:02Z</code></pre>
+
+<p>Read it as a stopwatch. The Pod was scheduled at :02, its sandbox and network were ready at :04, and it became Ready at :11. Seven seconds between network and readiness is image pull plus application start plus at least one probe period. <a class="xref" href="#ch-25">Chapter 25</a> shows how to shrink each part.</p>
+
+<h3 id="c03-apply-breaks">When the chain breaks</h3>
+
+<p>Because work passes from loop to loop through objects, a broken link leaves a recognizable trail: everything before it exists, nothing after it does. Find the last object that was written and you have found the broken component.</p>
+
+<div class="tbl-wrap">
+<table>
+<thead><tr><th>What you see</th><th>Stuck at</th><th>First command</th></tr></thead>
+<tbody>
+<tr><td>kubectl prints an error</td><td>1: a gate in the API server</td><td>Read the error: 401, 403, 422 or "admission webhook ... denied"</td></tr>
+<tr><td>Deployment exists, no ReplicaSet</td><td>3–4: controller manager</td><td><code>kubectl get lease kube-controller-manager -n kube-system</code></td></tr>
+<tr><td>ReplicaSet exists, no Pods</td><td>4: Pod admission</td><td><code>kubectl describe rs -n tidewater</code> (look for <code>FailedCreate</code>)</td></tr>
+<tr><td>Pods <code>Pending</code> with <code>FailedScheduling</code></td><td>5: no node fits</td><td>Read the event message (<a class="xref" href="#ch-11">Chapter 11</a>)</td></tr>
+<tr><td>Pods <code>Pending</code>, no events</td><td>5: no scheduler</td><td>The debug box at the end of <a class="xref" href="#c03-deciders"></a></td></tr>
+<tr><td>Long <code>ContainerCreating</code></td><td>7–8: volumes, sandbox, CNI</td><td><code>kubectl describe pod</code> (look for <code>FailedMount</code>, <code>FailedCreatePodSandBox</code>)</td></tr>
+<tr><td><code>ImagePullBackOff</code></td><td>9: registry</td><td><code>kubectl describe pod</code> (<a class="xref" href="#ch-31">Chapter 31</a>)</td></tr>
+<tr><td><code>Running</code> but <code>0/1</code> ready</td><td>10: readiness probe</td><td><code>kubectl describe pod</code> (look for <code>Unhealthy</code>)</td></tr>
+<tr><td>Ready, but the Service gets no traffic</td><td>11–14: endpoints</td><td><code>kubectl get endpointslices -n tidewater -l kubernetes.io/service-name=checkout</code></td></tr>
+</tbody>
+</table>
+</div>

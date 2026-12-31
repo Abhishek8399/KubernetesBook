@@ -1,0 +1,99 @@
+<h2 id="c05-guard">Know where your command will land</h2>
+
+<p>Use a Bash terminal on macOS or in WSL on Windows, a running Docker engine with Linux containers, kind and kubectl. The phone edition works without any of them. Read through the predictions first. On a managed work laptop, use an approved local runtime. Save the configuration from the preface as <code>codex-cluster.yaml</code> in a new directory. If you already made the codex cluster, skip creation.</p>
+
+<pre class="code" data-lang="bash"><code>kind version
+kubectl version --client
+kind get clusters</code></pre>
+
+<p>For a new lab, keep the cluster credentials in their own local file outside source control. Use a fresh directory. Never overwrite an existing kubeconfig. The image bundled with your kind release determines the Kubernetes version. A four-node lab may need more memory than Docker currently has.</p>
+
+<pre class="code" data-lang="bash"><code>export KUBECONFIG="$PWD/codex.config"
+kind create cluster --config codex-cluster.yaml --kubeconfig "$KUBECONFIG"</code></pre>
+
+<p>For an existing lab, use <code>kind export kubeconfig --name codex --kubeconfig "$PWD/codex.config"</code> in that fresh directory, then export KUBECONFIG as above. In each new terminal repeat the export and check the context. Stop if it differs from <code>kind-codex</code> or the nodes are unfamiliar.</p>
+
+<pre class="code" data-lang="bash"><code>kubectl config current-context
+kubectl --context kind-codex get nodes -o wide</code></pre>
+
+<h2 id="c05-deploy">A small stand-in for checkout</h2>
+
+<p>This lab uses the public NGINX web server. It returns a web page and handles no real payments. The example tag is for a disposable exercise. For a release, pin the approved image digest. Save the following as <code>shop.yaml</code>.</p>
+
+<pre class="code" data-lang="yaml"><code>apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: checkout
+  namespace: shop
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: checkout
+  template:
+    metadata:
+      labels:
+        app: checkout
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - name: web
+          image: nginx:1.30-alpine
+          ports:
+            - name: http
+              containerPort: 80
+          readinessProbe:
+            httpGet:
+              path: /
+              port: http
+            periodSeconds: 3
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: checkout
+  namespace: shop
+spec:
+  selector:
+    app: checkout
+  ports:
+    - port: 80
+      targetPort: http</code></pre>
+
+<p>Check that the registry is reachable and your runtime supports the selected platform. The Deployment owns the desired count. Both selectors look for <code>app: checkout</code>. The name <code>http</code> connects the Service to port 80. Run each line separately and read its result. Create the namespace only once.</p>
+
+<pre class="code" data-lang="bash"><code>kubectl --context kind-codex create namespace shop
+kubectl --context kind-codex apply --dry-run=server -f shop.yaml
+kubectl --context kind-codex apply -f shop.yaml
+kubectl --context kind-codex -n shop rollout status deploy/checkout --timeout=120s</code></pre>
+
+<h2 id="c05-prove">Prove three different things</h2>
+
+<pre class="code" data-lang="bash"><code>kubectl -n shop get deploy,rs,pods -o wide
+kubectl -n shop get endpointslices -l kubernetes.io/service-name=checkout
+kubectl -n shop port-forward service/checkout 8088:80</code></pre>
+
+<p>Look for two ready replicas, two matching addresses and a local forwarding message. Leave that terminal open. Visit <code>http://127.0.0.1:8088/</code> on the same machine or run <code>curl -i http://127.0.0.1:8088/</code> in another terminal. Expect an HTTP 200 response. Press Ctrl+C to stop the forward. This path selects a Pod and tunnels to it. It bypasses normal Service forwarding and DNS.</p>
+
+<h2 id="c05-recover">Replace one copy</h2>
+
+<aside class="note lab"><p class="note-t">Try it</p><p>Write down both Pod names and the ReplicaSet name. In a separate lab terminal watch with <code>kubectl -n shop get pods -w</code>. Choose one exact Pod name. Substitute it for POD below only after checking that both are Ready and the context is the lab.</p></aside>
+
+<pre class="code" data-lang="bash"><code>kubectl --context kind-codex -n shop delete pod POD
+kubectl --context kind-codex -n shop get deploy,rs,pods</code></pre>
+
+<p>Expect a new name under the same ReplicaSet. Wait for two ready copies, start a fresh forward and repeat the request. A watch can briefly show three rows while an old Pod terminates. If a new Pod stays Pending, read its events. If it is Running with 0/1 ready, inspect the probe. A failed pull takes you back to Chapter 2.</p>
+
+<h2 id="c05-clean">Leave a clean lab</h2>
+
+<p>Keep the lab for later chapters or remove only these objects with <code>kubectl --context kind-codex delete -f shop.yaml</code>. When you are done with all exercises, <code>kind delete cluster --name codex</code> destroys the entire local cluster including its local data. First confirm it contains nothing you need. Close terminals using its configuration.</p>
+
+<div class="recap"><p class="note-t">Keep this in mind</p><p>Use a separate context. Check the API, the endpoints and a real response independently.</p></div>
+
+<div class="quiz"><p class="note-t">Check your reasoning</p><details><summary>Why did the new Pod get a new name?</summary><p>The ReplicaSet created another object from the template. It did not revive the deleted object.</p></details><details><summary>Why did my port-forward stop when the Pod went away?</summary><p>It selected one Pod. Start it again to select a live one. Service traffic in the cluster takes a different path.</p></details></div>
+
+<p class="deeper"><a href="https://kind.sigs.k8s.io/docs/user/quick-start/">Go deeper · kubectl Mastery and Your Lab</a></p>

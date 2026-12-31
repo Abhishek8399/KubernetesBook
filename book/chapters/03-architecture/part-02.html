@@ -1,0 +1,153 @@
+<h2 id="c03-apiserver">kube-apiserver: the front door</h2>
+
+<p>The <dfn>kube-apiserver</dfn> is a web server that exposes the Kubernetes API as a set of REST resources over HTTPS. Everything that happens in a cluster starts as a request to it: create, read, update, delete or watch an object. It is the only component that reads or writes etcd. Everything else, including the components that ship with Kubernetes, is a client of the API server.</p>
+
+<p>It has three jobs. It is the <strong>gatekeeper</strong> that decides who you are, what you may do and whether your object is acceptable. It is the <strong>storage front end</strong> that turns objects into etcd keys and protects them from conflicting writes. And it is the <strong>notification hub</strong> that streams every change to every component that asked to hear about it. <a class="xref" href="#ch-04">Chapter 4</a> covers the API itself; this section covers the server.</p>
+
+<figure class="fig" id="c03-fig-apiserver-pipeline">
+<div class="fig-frame">
+<svg viewBox="0 0 960 440" role="img" aria-label="Inside the API server a write passes authentication, priority and fairness, authorization, mutating admission, schema validation and validating admission, each able to reject it; the storage layer then writes it to etcd, and etcd's watch stream feeds the watch cache, which fans the change out to controllers, the scheduler and kubelets.">
+  <rect class="d-zone" x="152" y="24" width="784" height="304" rx="10"/>
+  <text class="t-cap" x="168" y="46">kube-apiserver</text>
+
+  <!-- client -->
+  <rect class="d-box" x="24" y="64" width="104" height="56" rx="8"/>
+  <text class="t-b t-mid" x="76" y="88">kubectl</text>
+  <text class="t-sm t-mid" x="76" y="106">POST</text>
+
+  <!-- row 1 -->
+  <rect class="d-cp" x="176" y="64" width="208" height="56" rx="8"/>
+  <text class="t-b t-mid" x="280" y="88">Authentication</text>
+  <text class="t-sm t-mid" x="280" y="106">who is calling?</text>
+  <rect class="d-cp" x="440" y="64" width="208" height="56" rx="8"/>
+  <text class="t-b t-mid" x="544" y="88">Priority &amp; fairness</text>
+  <text class="t-sm t-mid" x="544" y="106">queue or shed load</text>
+  <rect class="d-cp" x="704" y="64" width="208" height="56" rx="8"/>
+  <text class="t-b t-mid" x="808" y="88">Authorization</text>
+  <text class="t-sm t-mid" x="808" y="106">is this allowed?</text>
+  <line class="d-ln acc" x1="128" y1="92" x2="172" y2="92" marker-end="url(#ah-acc)"/>
+  <line class="d-ln acc" x1="384" y1="92" x2="436" y2="92" marker-end="url(#ah-acc)"/>
+  <line class="d-ln acc" x1="648" y1="92" x2="700" y2="92" marker-end="url(#ah-acc)"/>
+  <text class="t-xs t-bad t-mid" x="280" y="140">reject: 401 Unauthorized</text>
+  <text class="t-xs t-bad t-mid" x="544" y="140">reject: 429 Too Many Requests</text>
+  <text class="t-xs t-bad t-mid" x="792" y="140">reject: 403 Forbidden</text>
+  <line class="d-ln acc" x1="880" y1="120" x2="880" y2="156" marker-end="url(#ah-acc)"/>
+
+  <!-- row 2 (right to left) -->
+  <rect class="d-cp" x="704" y="160" width="208" height="56" rx="8"/>
+  <text class="t-b t-mid" x="808" y="184">Mutating admission</text>
+  <text class="t-sm t-mid" x="808" y="202">may change the object</text>
+  <rect class="d-cp" x="440" y="160" width="208" height="56" rx="8"/>
+  <text class="t-b t-mid" x="544" y="184">Schema validation</text>
+  <text class="t-sm t-mid" x="544" y="202">is it well formed?</text>
+  <rect class="d-cp" x="176" y="160" width="208" height="56" rx="8"/>
+  <text class="t-b t-mid" x="280" y="184">Validating admission</text>
+  <text class="t-sm t-mid" x="280" y="202">accept or reject only</text>
+  <line class="d-ln acc" x1="704" y1="188" x2="652" y2="188" marker-end="url(#ah-acc)"/>
+  <line class="d-ln acc" x1="440" y1="188" x2="388" y2="188" marker-end="url(#ah-acc)"/>
+  <text class="t-xs t-bad t-mid" x="808" y="236">reject: denied</text>
+  <text class="t-xs t-bad t-mid" x="544" y="236">reject: 422 Invalid</text>
+  <text class="t-xs t-bad t-mid" x="296" y="236">reject: denied</text>
+  <line class="d-ln acc" x1="200" y1="216" x2="200" y2="252" marker-end="url(#ah-acc)"/>
+
+  <!-- row 3 -->
+  <rect class="d-cp" x="176" y="256" width="208" height="56" rx="8"/>
+  <text class="t-b t-mid" x="280" y="280">Storage layer</text>
+  <text class="t-sm t-mid" x="280" y="298">encode, encrypt, write</text>
+  <rect class="d-cp" x="704" y="256" width="208" height="56" rx="8"/>
+  <text class="t-b t-mid" x="808" y="280">Watch cache</text>
+  <text class="t-sm t-mid" x="808" y="298">fans out every change</text>
+
+  <!-- etcd -->
+  <line class="d-ln acc" x1="280" y1="312" x2="280" y2="364" marker-end="url(#ah-acc)"/>
+  <text class="t-sm" x="288" y="350">txn</text>
+  <rect class="d-store" x="176" y="368" width="208" height="56" rx="8"/>
+  <text class="t-b t-mid" x="280" y="392">etcd</text>
+  <text class="t-sm t-mid" x="280" y="410">commit, new revision</text>
+
+  <!-- watch path -->
+  <path class="d-ln sig" d="M384 396 H424 V284 H700" marker-end="url(#ah-sig)"/>
+  <text class="t-sm t-sig t-mid" x="560" y="274">watch stream</text>
+  <path class="d-ln sig" d="M808 312 V344"/>
+  <path class="d-ln sig" d="M560 344 H848"/>
+  <path class="d-ln sig" d="M560 344 V364" marker-end="url(#ah-sig)"/>
+  <path class="d-ln sig" d="M704 344 V364" marker-end="url(#ah-sig)"/>
+  <path class="d-ln sig" d="M848 344 V364" marker-end="url(#ah-sig)"/>
+  <rect class="d-box" x="496" y="368" width="128" height="56" rx="8"/>
+  <text class="t-b t-mid" x="560" y="401">controllers</text>
+  <rect class="d-box" x="640" y="368" width="128" height="56" rx="8"/>
+  <text class="t-b t-mid" x="704" y="401">scheduler</text>
+  <rect class="d-box" x="784" y="368" width="128" height="56" rx="8"/>
+  <text class="t-b t-mid" x="848" y="401">kubelets</text>
+</svg>
+</div>
+<figcaption>A write passes six gates in a fixed order, and each gate can reject it with its own answer. Only then does it reach etcd. The committed change comes back through the watch cache, which streams it to every component that is watching.</figcaption>
+</figure>
+
+<h3 id="c03-write-path">The path of a write</h3>
+
+<p>Follow a <code>kubectl apply</code> of the <code>checkout</code> Deployment through <a class="xref" href="#c03-fig-apiserver-pipeline"></a>. Each gate has its own chapter; here you only need to know what each one does and how its rejection looks.</p>
+
+<ol class="steps">
+<li><strong>Authentication.</strong> The server works out who is calling from a client certificate, a bearer token or an OIDC token. Kubernetes has no user database; identity comes from whatever the credential asserts. A request no authenticator accepts gets <code>401 Unauthorized</code>. Details in <a class="xref" href="#ch-19">Chapter 19</a>.</li>
+<li><strong>API Priority and Fairness.</strong> <dfn>API Priority and Fairness</dfn> (APF, stable since <span class="ver">v1.29+</span>) sorts every request into a priority level and a queue, so one runaway client cannot starve the kubelets and controllers. When a queue is full, the request gets <code>429 Too Many Requests</code> and well-behaved clients retry. Tuning APF is part of <a class="xref" href="#ch-25">Chapter 25</a>.</li>
+<li><strong>Authorization.</strong> Usually RBAC decides whether this identity may perform this verb on this resource in this namespace. A "no" is <code>403 Forbidden</code>.</li>
+<li><strong>Mutating admission.</strong> <dfn>Admission</dfn> is the last set of checks before storage. Mutating admission plugins and webhooks may change the object, for example to fill in defaults or inject a sidecar container. <a class="xref" href="#ch-20">Chapter 20</a> owns admission.</li>
+<li><strong>Schema validation.</strong> The object must match the schema of its kind and version: required fields present, types right, selectors consistent. Failures return <code>422</code> with a message that names the field.</li>
+<li><strong>Validating admission.</strong> Policies and webhooks may now accept or reject the final object, but no longer change it.</li>
+<li><strong>Storage.</strong> The storage layer encodes the object, encrypts it if encryption at rest is configured, and writes it to etcd in a transaction that fails if someone else changed the object first. The response carries the stored object, including its new <code>resourceVersion</code>.</li>
+</ol>
+
+<p>Reads take a shorter path: authentication, APF and authorization, then storage. They skip admission because nothing is being changed. Two rejections you will meet weekly look like this:</p>
+
+<pre class="term"><code>$ kubectl delete deployment checkout -n tidewater
+Error from server (Forbidden): deployments.apps "checkout" is forbidden: User "sam@tidewater.example" cannot delete resource "deployments" in API group "apps" in the namespace "tidewater"
+$ kubectl apply -f checkout-deployment.yaml
+The Deployment "checkout" is invalid: spec.template.metadata.labels: Invalid value: map[string]string{"app":"checkout-v2"}: `selector` does not match template `labels`</code></pre>
+
+<p>The first was stopped at authorization; the user is authenticated but has no permission. The second passed authorization and failed schema validation: the Pod template's labels no longer match the Deployment's selector. Knowing which gate said no tells you which team, file or policy to look at.</p>
+
+<h3 id="c03-apiserver-scale">Stateless, so you can run many</h3>
+
+<p>The API server keeps no durable state of its own. Everything that must survive a restart is in etcd. That one property makes it simple to scale and to make highly available: you run two, three or more identical copies behind a load balancer, and any copy can serve any request. There is no leader among API servers and no election. If a copy dies, clients reconnect through the load balancer to another one, and their watches resume from the last <code>resourceVersion</code> they saw.</p>
+
+<p>Each copy does rebuild soft state on start, chiefly its watch cache, and is ready only after loading it. That is why load balancers must check its readiness endpoint, not just its TCP port (<a class="xref" href="#c03-ha"></a>).</p>
+
+<h3 id="c03-watch-cache">The watch cache: one etcd watch, thousands of watchers</h3>
+
+<p>A <dfn>watch</dfn> is a long-lived HTTP request in which the API server streams change events (<code>ADDED</code>, <code>MODIFIED</code>, <code>DELETED</code>) for a type of object as they happen. Every controller, every kubelet and every kube-proxy holds several watches open at all times. In a 1,000-node cluster that is thousands of open streams.</p>
+
+<p>If each of those streams were an etcd watch, etcd would collapse. Instead, each API server opens one watch per resource type against etcd and keeps recent objects and events in memory. This in-memory copy is the <dfn>watch cache</dfn>. Client watches are served from it. A change written once to etcd is read once by each API server and then fanned out from memory to every interested client, which is the bottom row of <a class="xref" href="#c03-fig-apiserver-pipeline"></a>.</p>
+
+<p>Large LIST requests are the other side of this. Listing every Pod in a 50,000-Pod cluster makes the API server build a response of hundreds of megabytes. Controllers list once and then watch (<a class="xref" href="#c03-control-loops"></a>); scripts that run <code>kubectl get pods -A</code> every few seconds are a common cause of API server memory spikes.</p>
+
+<aside class="note deep">
+<p class="note-t">Under the hood: consistent reads from the cache</p>
+<p>A normal LIST asks for the latest data. The API server used to send such requests straight to etcd, because its cache might be a few milliseconds behind. Since <span class="ver">v1.31+</span> (beta, on by default) it does something cheaper: it asks etcd only for the current revision number, waits until its watch cache has caught up to that revision, and then serves the response from memory. You get the same consistency guarantee, and etcd no longer has to read and ship every object for every LIST.</p>
+</aside>
+
+<h3 id="c03-apiserver-health">Health endpoints</h3>
+
+<p>The API server exposes two health endpoints with different meanings. <code>/livez</code> answers "is this process alive, or should it be restarted?". <code>/readyz</code> answers "can this copy serve traffic right now?", which includes being connected to etcd and having its caches synced. Kubelets use <code>/livez</code> for the API server's liveness probe in kubeadm clusters. Load balancers should use <code>/readyz</code>. The older <code>/healthz</code> still answers but is deprecated. Add <code>?verbose</code> to see every individual check:</p>
+
+<pre class="term"><code>$ kubectl get --raw='/readyz?verbose'
+[+]ping ok
+[+]log ok
+[+]etcd ok
+[+]informer-sync ok
+[+]poststarthook/start-apiserver-admission-initializer ok
+[+]poststarthook/generic-apiserver-start-informers ok
+[+]poststarthook/priority-and-fairness-config-consumer ok
+# (more post-start hooks trimmed)
+[+]shutdown ok
+readyz check passed</code></pre>
+
+<aside class="note gotcha">
+<p class="note-t">Gotcha: componentstatuses lies by omission</p>
+<p>Old guides tell you to run <code>kubectl get componentstatuses</code> (<code>kubectl get cs</code>) to check the control plane. It has been deprecated since v1.19 and prints a warning saying so. It checks only one fixed address for each component, so it reports a healthy scheduler while the real one is down on a different node, and it cannot see an HA control plane at all. Use <code>/readyz?verbose</code> for the API server and etcd, and the Lease objects shown in <a class="xref" href="#c03-leader-election"></a> for the scheduler and controller manager.</p>
+</aside>
+
+<aside class="note debug">
+<p class="note-t">Debug it: every kubectl command is slow or times out</p>
+<p><strong>Symptom:</strong> <code>kubectl get pods</code> takes ten seconds or fails with a timeout, across all namespaces. <strong>Check:</strong> <code>kubectl get --raw='/readyz?verbose'</code>, then time a trivial request with <code>time kubectl get --raw /version</code>. <strong>Interpret:</strong> if <code>/version</code> is fast but listing is slow, the API server is healthy but overloaded: look for 429 responses, huge LISTs or a chatty controller (<a class="xref" href="#ch-25">Chapter 25</a>). If the readiness output contains <code>[-]etcd failed: reason withheld</code> (kubectl wraps it in an <code>InternalServerError</code> message, because a failing <code>/readyz</code> returns HTTP 500), the problem is behind the API server: etcd is slow, out of quorum or full. Continue with <a class="xref" href="#c03-etcd-needs"></a>, or on a managed cluster, with the provider's health page.</p>
+</aside>

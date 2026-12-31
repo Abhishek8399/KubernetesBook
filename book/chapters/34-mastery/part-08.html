@@ -1,0 +1,127 @@
+<h2 id="c34-learning-plan">A 30/60/90-day learning plan</h2>
+
+<p>Reading this book once gives you the map. Mastery comes from doing: building, breaking and fixing things until the mechanisms are reflexes. The plan below assumes about an hour a day on weekdays plus a longer session at the weekend, all on the kind cluster <code>codex</code> from <a class="xref" href="#ch-05">Chapter 5</a>. Each phase ends with a milestone you can demonstrate, not a chapter you have read.</p>
+
+<div class="tbl-wrap">
+<table>
+<thead><tr><th>Days</th><th>Chapters</th><th>Labs and practice</th><th>Milestone</th></tr></thead>
+<tbody>
+<tr><td>1–10</td><td>1–5</td><td>Build <code>codex</code>; inspect namespaces with <code>nsenter</code>; read etcd keys; trace one <code>kubectl apply</code> through events and logs</td><td>Explain the control plane on a whiteboard without notes</td></tr>
+<tr><td>11–30</td><td>6–10</td><td>Deploy all Tidewater services; break probes on purpose; watch CrashLoopBackOff timing; OOM-kill a container; produce CPU throttling and graph it</td><td>Tidewater running with requests, probes and config from Secrets</td></tr>
+<tr><td>31–45</td><td>11–17</td><td>Taints, spread and preemption experiments; <code>tcpdump</code> a cross-node packet; walk the iptables or nftables chain for a Service; reproduce the ndots amplification; default-deny Tidewater</td><td>Trace a request packet by packet and explain every rewrite</td></tr>
+<tr><td>46–60</td><td>18–21</td><td>PVC lifecycle and a snapshot restore; least-privilege RBAC for a CI identity; PSA restricted on every namespace; sign an image and block an unsigned one</td><td>Book the CKA; Tidewater passes the security checklist</td></tr>
+<tr><td>61–75</td><td>22–25</td><td>HPA and KEDA under a load test; Prometheus and Grafana in the lab; an SLO with burn-rate alerts; a p99 investigation</td><td>Take the CKA; dashboards that answer "is checkout healthy"</td></tr>
+<tr><td>76–90</td><td>26–34</td><td>kubeadm cluster build and upgrade on VMs; Argo CD managing Tidewater from Git; write a tiny controller; run the field-manual playbooks as drills; a full game day</td><td>Rebuild the whole lab from Git in under an hour; run a readiness review of your own work</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Three habits make the plan work. <strong>Break things deliberately</strong>: for every concept, cause its failure and read the exact error, because recognising error text is half of debugging. <strong>Write it down</strong>: keep a personal runbook of every command that taught you something, organised by symptom. <strong>Teach it</strong>: explain one mechanism a week to a colleague or in a short write-up; the gaps in your explanation are the gaps in your understanding. After day 90, take the CKAD and CKS in whichever order your job needs, and start reading KEPs for the areas you run.</p>
+
+<h2 id="c34-staying-current">Staying current</h2>
+
+<p>Kubernetes ships three minor releases a year, each after a cycle of roughly fifteen weeks. The project maintains the three most recent minor releases, giving each about fourteen months of patch support. This book's baseline, v1.36, shipped on 22 April 2026; by the time you read this, newer releases exist. Keeping up is therefore part of the job, and it is much easier with a method than by reading everything.</p>
+
+<h3 id="c34-feature-lifecycle">How a feature is born: KEPs, feature gates and maturity</h3>
+
+<p>Every significant change starts as a <dfn>Kubernetes Enhancement Proposal</dfn> (KEP): a design document in the <code>kubernetes/enhancements</code> repository, owned by a Special Interest Group, or <dfn>SIG</dfn>, the team that owns an area of the codebase, such as SIG Node or SIG Network. Once a KEP is accepted, the code lands behind a <dfn>feature gate</dfn>: a named on/off switch, set with the <code>--feature-gates</code> flag on each component, that lets the feature ship without being forced on anyone. The feature then climbs through three maturity stages, shown in <a class="xref" href="#c34-fig-feature-lifecycle"></a>.</p>
+
+<figure class="fig" id="c34-fig-feature-lifecycle">
+<div class="fig-frame">
+<svg viewBox="0 0 960 352" role="img" aria-label="A feature moves from KEP to alpha, beta and GA. Alpha is off by default and can be dropped without deprecation. Beta features are on by default but new beta APIs are off. GA locks the gate on. A deprecated beta API stays served for at least three releases or nine months before it is no longer served.">
+  <rect class="d-soft" x="52" y="56" width="184" height="104" rx="8"/>
+  <text class="t-b t-mid" x="144" y="84">KEP</text>
+  <text class="t-sm t-mid" x="144" y="106">design, owned by a SIG</text>
+  <text class="t-sm t-mid" x="144" y="124">PRR before graduating</text>
+  <text class="t-sm t-b t-mid" x="144" y="148">read it</text>
+
+  <rect class="d-bad" x="276" y="56" width="184" height="104" rx="8"/>
+  <text class="t-b t-mid" x="368" y="84">Alpha</text>
+  <text class="t-sm t-mid" x="368" y="106">gate off by default</text>
+  <text class="t-sm t-mid" x="368" y="124">may change or vanish</text>
+  <text class="t-sm t-b t-mid" x="368" y="148">lab only</text>
+
+  <rect class="d-store" x="500" y="56" width="184" height="104" rx="8"/>
+  <text class="t-b t-mid" x="592" y="84">Beta</text>
+  <text class="t-sm t-mid" x="592" y="106">features on by default</text>
+  <text class="t-sm t-mid" x="592" y="124">new beta APIs off</text>
+  <text class="t-sm t-b t-mid" x="592" y="148">staging first</text>
+
+  <rect class="d-cp" x="724" y="56" width="184" height="104" rx="8"/>
+  <text class="t-b t-mid" x="816" y="84">GA (stable)</text>
+  <text class="t-sm t-mid" x="816" y="106">gate locked on</text>
+  <text class="t-sm t-mid" x="816" y="124">gate removed later</text>
+  <text class="t-sm t-b t-mid" x="816" y="148">production</text>
+
+  <line class="d-ln" x1="236" y1="108" x2="272" y2="108" marker-end="url(#ah)"/>
+  <line class="d-ln" x1="460" y1="108" x2="496" y2="108" marker-end="url(#ah)"/>
+  <line class="d-ln acc" x1="684" y1="108" x2="720" y2="108" marker-end="url(#ah-acc)"/>
+
+  <!-- alpha dropped -->
+  <line class="d-ln bad dash" x1="368" y1="160" x2="368" y2="228" marker-end="url(#ah-bad)"/>
+  <text class="t-sm t-bad" x="376" y="196">no deprecation needed</text>
+  <rect class="d-bad" x="276" y="232" width="184" height="48" rx="8"/>
+  <text class="t-b t-mid" x="368" y="261">dropped</text>
+
+  <!-- beta API deprecation -->
+  <line class="d-ln brass" x1="592" y1="160" x2="592" y2="228" marker-end="url(#ah-brass)"/>
+  <text class="t-sm t-brass" x="600" y="196">API superseded</text>
+  <rect class="d-store" x="500" y="232" width="184" height="48" rx="8"/>
+  <text class="t-b t-mid" x="592" y="252">deprecated</text>
+  <text class="t-sm t-mid" x="592" y="270">served with warnings</text>
+  <line class="d-ln bad" x1="684" y1="256" x2="720" y2="256" marker-end="url(#ah-bad)"/>
+  <rect class="d-bad" x="724" y="232" width="184" height="48" rx="8"/>
+  <text class="t-b t-mid" x="816" y="252">no longer served</text>
+  <text class="t-sm t-mid" x="816" y="270">≥ 3 releases or 9 months</text>
+
+  <text class="t-sm t-mid" x="480" y="324">Example: user namespaces, alpha in v1.25, beta in v1.30, stable in v1.36</text>
+</svg>
+</div>
+<figcaption>Maturity tells you what the project promises. Alpha promises nothing, beta promises a migration path, and GA promises the API will not be removed within Kubernetes v1.</figcaption>
+</figure>
+
+<dl class="kv">
+  <dt>Alpha</dt><dd>Disabled by default. The API or behaviour can change incompatibly or disappear in any release without a deprecation period. Most managed clusters do not let you enable alpha gates; use them in kind to learn.</dd>
+  <dt>Beta</dt><dd>Well tested, and beta features are usually enabled by default. Since v1.24, new beta <em>APIs</em> are not served by default, so a beta API group may need enabling. Beta APIs can still change, but only with a deprecation and a migration path.</dd>
+  <dt>GA</dt><dd>Stable. The gate is locked on and later removed from the code. GA API versions may be deprecated but are not removed within Kubernetes v1.</dd>
+</dl>
+
+<p>The <dfn>deprecation policy</dfn> turns those promises into rules for APIs. A deprecated beta API version must keep being served for at least nine months or three releases after its deprecation, whichever is longer. The API server returns a warning header on every request to a deprecated version, which <code>kubectl</code> prints, and counts those requests in the metric <code>apiserver_requested_deprecated_apis</code>, labelled with the group, version, resource and the release in which it will be removed. That metric is the cheapest upgrade-readiness check there is: if it is non-zero for an API removed in your target release, something will break. <a class="xref" href="#ch-04">Chapter 4</a> covers migration and <a class="xref" href="#ch-26">Chapter 26</a> covers scanning manifests before an upgrade.</p>
+
+<p>The v1.36 release shows the lifecycle in action. Eighteen enhancements graduated to stable, among them user namespaces in Pods, which first appeared as alpha in v1.25, and MutatingAdmissionPolicy. The <code>externalIPs</code> field of a Service was deprecated, with removal planned for v1.43, because it has been a known security risk for years. And the <code>gitRepo</code> volume plugin, deprecated since v1.11, was permanently disabled. A team that reads only the headlines learns about new features; a team that reads the deprecations avoids outages.</p>
+
+<aside class="note debug">
+<p class="note-t">Debug it: is this feature actually on in my cluster?</p>
+<p><strong>Symptom:</strong> you apply a manifest using a field from the docs and it is silently missing when you read the object back. <strong>Check:</strong> components expose the state of every gate as a metric.</p>
+<pre class="term"><code>$ kubectl get --raw /metrics | grep kubernetes_feature_enabled | grep UserNamespaces
+kubernetes_feature_enabled{name="UserNamespacesSupport",stage=""} 1</code></pre>
+<p><strong>Interpretation:</strong> the value is 1 for enabled and 0 for disabled; the <code>stage</code> label says <code>ALPHA</code>, <code>BETA</code> or empty for GA. A disabled gate explains a dropped field: the API server strips fields that belong to disabled features. Confirm with <code>kubectl apply --dry-run=server -o yaml</code> and look for the field in the response. This reads the API server's gates; the kubelet has its own, so node features can differ, and on managed clusters reading <code>/metrics</code> requires a role that allows that non-resource URL.</p>
+</aside>
+
+<aside class="note deep">
+<p class="note-t">Under the hood: what a feature gate is in the code</p>
+<p>In the Kubernetes source, each gate is an entry in a table that records, per release, its default and its stage, and for GA whether it is locked to its default. Code paths check the gate before acting. The API server's per-resource strategies contain "drop disabled fields" logic: when a gate is off, new values of fields that belong to it are cleared on create, unless the existing object already uses the field, so turning a gate off does not destroy data on objects created while it was on. That is why a disabled field vanishes silently instead of failing validation.</p>
+</aside>
+
+<h3 id="c34-sources">Where to look, and how often</h3>
+
+<div class="tbl-wrap">
+<table>
+<thead><tr><th>Source</th><th>What it gives you</th><th>Cadence</th></tr></thead>
+<tbody>
+<tr><td>Kubernetes blog: the pre-release deprecations post and the release announcement</td><td>What is removed, what graduates, what breaks</td><td>Every release</td></tr>
+<tr><td>Release notes and changelog</td><td>Every user-facing change, including "urgent upgrade notes"</td><td>Before each upgrade</td></tr>
+<tr><td>Deprecated API migration guide</td><td>Every removed API version and its replacement</td><td>Before each upgrade</td></tr>
+<tr><td>Feature gates reference</td><td>Default and stage of every gate, per release</td><td>When a feature matters to you</td></tr>
+<tr><td>KEPs in <code>kubernetes/enhancements</code></td><td>Design, risks and PRR answers for one feature</td><td>For features you plan to adopt</td></tr>
+<tr><td>Official CVE feed</td><td>Security issues with fixed versions</td><td>Subscribe; act on each</td></tr>
+<tr><td>Your provider's release notes (AKS releases on GitHub)</td><td>When versions, node images and add-ons change in your cloud</td><td>Weekly skim</td></tr>
+<tr><td>SIG meetings, KubeCon talks</td><td>Where the project is heading and why</td><td>A few talks per quarter</td></tr>
+</tbody>
+</table>
+</div>
+
+<aside class="note prod">
+<p class="note-t">In production</p>
+<p>Make keeping current a scheduled task, not a hobby. Tidewater's platform team spends one hour per Kubernetes release reading the deprecations post and release notes against a list of the APIs and features it uses, files tickets for anything affected, and runs a removed-API scan in CI. Upgrades stopped being projects and became routine maintenance.</p>
+</aside>

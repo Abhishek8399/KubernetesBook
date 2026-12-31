@@ -1,0 +1,36 @@
+<h2 id="c11-rules">Express the difference between must and prefer</h2>
+
+<p>Tidewater wants checkout on ordinary Linux nodes and near its cache. Linux is a requirement. Proximity is a preference because a distant cache is better than a stopped shop. A nodeSelector requires all its labels. Required node affinity can express alternatives across terms. Expressions within a term must all match. Preferred rules add weight to feasible choices. IgnoredDuringExecution means a later label change alone does not remove a running Pod.</p>
+
+<p>A taint repels Pods. A matching toleration removes that obstacle but gives no preference for the node. For a dedicated pool, combine a taint with required placement and admission rules controlling who can request it. NoSchedule blocks new placements. NoExecute can also remove existing Pods that lack a suitable toleration.</p>
+
+<h2 id="c11-spread">Six copies across three zones</h2>
+
+<pre class="code" data-lang="yaml"><code>topologySpreadConstraints:
+  - maxSkew: 1
+    topologyKey: topology.kubernetes.io/zone
+    whenUnsatisfiable: DoNotSchedule
+    labelSelector:
+      matchLabels: {app: checkout}</code></pre>
+
+<p>Insert this under the Pod spec on nodes with zone labels. With counts 2, 2, 1 across three eligible zones, a sixth copy placed in the first zone would give 3, 2, 1. Its skew from the minimum would be two. The third zone gives 2, 2, 2. If it has no free capacity a hard rule can keep the Pod waiting. Test loss of a zone, especially with minDomains. A local kind lab may lack zone labels. Use <code>kubernetes.io/hostname</code> to practice spreading by node.</p>
+
+<p>Pod affinity compares matching Pods in a topology domain. Hard anti-affinity by hostname can enforce one checkout copy per node, including during rollout. With three nodes and three old copies, a surge Pod now needs a fourth node.</p>
+
+<h2 id="c11-priority">Priority cannot change geography</h2>
+
+<p>A high-priority Pod may preempt lower-priority work if removal would make a node feasible. It cannot move a zonal volume or create a missing label. The scheduler tries to respect disruption budgets during preemption but cannot guarantee them. Reserve priority classes for agreed service tiers. Limit who can use them. A non-preempting class changes queue preference without displacing running work.</p>
+
+<h2 id="c11-descheduler">What happens after the cluster changes?</h2>
+
+<p>The scheduler usually acts on unbound Pods. Adding a node does not redistribute healthy copies automatically. A separately installed descheduler can request evictions under policy. Test one rule on a small scope with disruption limits and enough spare capacity. Inspect the replacement placement before increasing the rate.</p>
+
+<p>A custom scheduler profile selected by schedulerName can change filters or scoring. Compare pending time, skew and an entire node-loss rehearsal before changing default behavior. Packing nodes can lower cost and increase the impact of losing one.</p>
+
+<aside class="note lab"><p class="note-t">Try it</p><p>Read one FailedScheduling event. Cross out nodes with the wrong labels first. Subtract requests on the survivors. Finally check taints and volume placement. Reasons can overlap, so do not sum the rejection counts as unique machines.</p></aside>
+
+<div class="recap"><p class="note-t">Keep this in mind</p><p>Filter impossible choices first. Optimize among the remaining choices. Check that a rollout can still fit.</p></div>
+
+<div class="quiz"><p class="note-t">Check your reasoning</p><details><summary>A tolerated GPU node stays empty. Is that a scheduler failure?</summary><p>No. Toleration permits placement. Check required affinity, resource requests and the score of other feasible nodes.</p></details></div>
+
+<p class="deeper"><a href="https://kubernetes.io/docs/concepts/scheduling-eviction/assign-pod-node/">Go deeper · The Scheduler and Workload Placement</a></p>

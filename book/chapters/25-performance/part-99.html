@@ -1,0 +1,21 @@
+<h2 id="c25-disk">Split startup time into phases</h2>
+
+<p>Compare creation, scheduling, image pull, container start and first Ready transition. A long creation-to-scheduling interval calls for scheduler evidence. A long gap after placement can be registry transfer, volume attach or permission changes. A slow gap after start belongs to initialization or probe timing. Events are best-effort. Instrument the application’s first successful request as well.</p>
+
+<p>Storage queues can dominate the tail even at modest throughput. Compare operation latency with queue depth, request size and flush frequency. A slow synchronous commit can delay every caller holding a connection. Measure the database wait before increasing pools and making contention worse.</p>
+
+<h2 id="c25-api">Protect the control plane</h2>
+
+<p>API Priority and Fairness classifies eligible requests into flows and shares constrained execution capacity. If a controller receives 429 responses, compare client-side throttling, server queue metrics, rejection reasons and audit records. Repeated whole-cluster lists can crowd out useful work. Use shared informers, narrow watches and bounded retries with jitter. A slow etcd commit often calls for a disk-latency and quorum-network investigation.</p>
+
+<h2 id="c25-experiment">Avoid lying to yourself with a load test</h2>
+
+<p>A closed-loop client waits for each answer before sending more. When the server slows, offered load falls and long waits can be underrepresented. For a steady arrival experiment, schedule arrivals independently and record missed starts, timeouts and queue time. Protect shared dependencies by using a bounded isolated environment.</p>
+
+<aside class="note lab"><p class="note-t">Try it</p><p>Run equal-length baseline and candidate trials with the same data, offered rate and warm-up. Record achieved throughput, good orders, p50, p99, errors and cost. Repeat in reverse order. Reject a faster p99 if it came from dropping the hardest requests.</p></aside>
+
+<div class="recap"><p class="note-t">Keep this in mind</p><p>Keep the arrival rate and success definition visible beside latency. Measure the critical path across service and infrastructure boundaries.</p></div>
+
+<div class="quiz"><p class="note-t">Check your reasoning</p><details><summary>The cold trial is slow and the warm trial is fast. What next?</summary><p>Separate image cache, application warm-up, connection pools and storage caches. Change one at a time and rerun the same workload.</p></details></div>
+
+<p class="deeper"><a href="https://kubernetes.io/docs/concepts/cluster-administration/flow-control/">Go deeper · Performance and Latency Engineering</a></p>

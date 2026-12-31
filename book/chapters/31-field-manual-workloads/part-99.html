@@ -1,0 +1,68 @@
+<h2 id="c31-rollout">Controllers that cannot finish</h2>
+
+<pre class="code" data-lang="bash"><code>kubectl -n shop get deployment,replicaset,job,cronjob,hpa,pdb
+kubectl -n shop describe deploy checkout
+kubectl -n shop get events --sort-by=.metadata.creationTimestamp</code></pre>
+
+<h3 id="c31-pb-rollout-stuck">ProgressDeadlineExceeded</h3>
+
+<p>Compare desired, updated, available and unavailable counts. Follow the newest ReplicaSet. Zero created with FailedCreate suggests quota or admission. Created but unavailable suggests a scheduling, startup or readiness problem. Correct the earliest failing condition or restore a compatible template. Confirm old copies retire and a real request succeeds.</p>
+
+<h3 id="c31-pb-immutable-selector">Field is immutable</h3>
+
+<p>Compare the live selector with the rendered manifest. A chart may have placed a changing version label in the selector. Restore the stable selector. For a genuine identity change create a separately named controller with distinct labels and verify it before switching traffic. Avoid deleting the serving controller to make a diff disappear.</p>
+
+<h3 id="c31-pb-job-backoff">BackoffLimitExceeded</h3>
+
+<p>Inspect failed Pods owned by the Job and their termination messages. A repeatable input error will consume every retry. Identify completed side effects before authorizing a replay. Verify one completion per intended business key.</p>
+
+<h3 id="c31-pb-cronjob">A scheduled run is missing</h3>
+
+<p>Compare lastScheduleTime, active Jobs, suspend, time zone, deadline and concurrency policy. With Forbid, yesterday’s unfinished run can explain today’s gap. Verify output for the business date before arranging a catch-up.</p>
+
+<h2 id="c31-shortage">Demand without capacity</h2>
+
+<h3 id="c31-pb-hpa">HPA shows unknown or refuses to grow</h3>
+
+<p>Read <code>kubectl -n shop describe hpa NAME</code> and inspect AbleToScale, ScalingActive and ScalingLimited. Missing resource metrics call for a metrics API check. Missing CPU requests can prevent utilization calculation. If already capped, confirm downstream headroom before raising the maximum.</p>
+
+<h3 id="c31-pb-cluster-autoscaler">Pending without scale-up</h3>
+
+<p>Inspect FailedScheduling and NotTriggerScaleUp events where available. Check whether any configured node shape can fit the Pod after agent overhead, labels, taints and volume zones. Then check pool maximum, provider quota, subnet space and provisioning backoff. New nodes cannot help an impossible placement.</p>
+
+<h2 id="c31-node">Node and eviction failures</h2>
+
+<pre class="code" data-lang="bash"><code>kubectl get nodes
+kubectl describe node NODE
+kubectl -n kube-node-lease get lease NODE
+kubectl get pods -A --field-selector spec.nodeName=NODE</code></pre>
+
+<h3 id="c31-pb-node-notready">Node NotReady</h3>
+
+<p>Compare Ready=False with Unknown and inspect the last Lease renewal. A stale heartbeat can mean a partition. Check provider health, kubelet, runtime and network independently. Do not assume a disconnected node has stopped writing data. Verify replacement capacity and fencing before recovery.</p>
+
+<h3 id="c31-pb-eviction">Evicted</h3>
+
+<p>Read the Pod reason and node pressure conditions. Distinguish memory, local storage and inode pressure. Compare usage to requests and identify growth from logs, writable layers and scratch volumes. Bound growth and verify the pressure condition clears without moving the problem.</p>
+
+<h3 id="c31-pb-pid">Cannot fork</h3>
+
+<p>PIDPressure and resource temporarily unavailable can indicate exhausted process slots. Check host and cgroup process counts, thread growth and unreaped children with the node owner. Limit fan-out and fix child reaping. Raising limits alone can move the failure to the whole machine.</p>
+
+<h3 id="c31-pb-noisy-neighbour">Only one node is slow</h3>
+
+<p>Group request latency by node and workload version. Compare CPU pressure, disk queue time, throttling and network drops with a healthy peer. A controlled placement comparison can separate contention from a release regression. Verify neighboring workloads after adjusting resource isolation.</p>
+
+<h3 id="c31-pb-drain-pdb">Eviction would violate a disruption budget</h3>
+
+<p>Inspect all matching budgets and ready replicas. Repair unavailable copies or add eligible capacity first. Check that a replacement becomes ready and disruptionsAllowed recovers before another eviction. Treat an application with a single writer as a failover procedure.</p>
+
+<h3 id="c31-pb-terminating">Terminating for too long</h3>
+
+<p>Inspect deletionTimestamp, grace period, finalizers, preStop duration, node reachability and volume state. Identify who owns pending cleanup. A force deletion can remove the API object while the process survives. Confirm termination or fencing before allowing another writer.</p>
+
+<div class="recap"><p class="note-t">Keep this in mind</p><p>Start at the owner of the first missing transition. Record what proves recovery for both the object and the user.</p></div>
+
+<div class="quiz"><p class="note-t">Check your reasoning</p><details><summary>Which two objects explain a blocked drain most quickly?</summary><p>The matching disruption budget and the workload’s actual ready Pods. Then inspect why replacements cannot become ready.</p></details></div>
+
+<p class="deeper"><a href="https://kubernetes.io/docs/tasks/debug/debug-application/debug-pods/">Go deeper · Field Manual I: Workloads, Scheduling and Nodes</a></p>

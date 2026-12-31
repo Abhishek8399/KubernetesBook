@@ -1,0 +1,36 @@
+<h2 id="c18-local-pv">What exactly can move?</h2>
+
+<p>A local persistent volume ties data to a particular node through node affinity. A zonal cloud disk can usually follow a replacement within its zone. Some regional products replicate across zones. Check the actual storage class, driver and redundancy option. A StatefulSet gives you stable identities. Replication, elections and safe failover belong to the database or storage system.</p>
+
+<p>WaitForFirstConsumer lets provisioning take the scheduler’s topology decision into account. A Pending claim without a consumer may be healthy. If a Pod requires zone B but its existing disk lives in zone A, adding machines only in B changes nothing.</p>
+
+<h2 id="c18-fsgroup">When a mount looks like a slow start</h2>
+
+<p>A filesystem with millions of files can spend minutes changing ownership before startup. Compare attach events with mount completion and container start time. On supported volumes <code>fsGroupChangePolicy: OnRootMismatch</code> can avoid repeated tree walks when the root already matches. Drivers implementing group handling themselves may bypass this behavior. Test nested permissions with the actual application UID.</p>
+
+<h2 id="c18-troubleshooting">Find the slowest boundary</h2>
+
+<pre class="code" data-lang="bash"><code>kubectl -n shop get pvc
+kubectl -n shop describe pvc DATA
+kubectl get volumeattachments
+kubectl -n shop describe pod POD</code></pre>
+
+<p>Replace DATA and POD. An unbound claim points to provisioning, topology, class or quota. A bound claim with FailedAttachVolume points toward the attachment controller or provider. FailedMount moves the investigation toward the node, driver, filesystem and mount permissions.</p>
+
+<p>Separate operations per second from bytes per second. At 3,000 operations per second and 4 KiB per operation, the payload is about 11.7 MiB/s. A 100 MiB/s headline cannot help small synchronous writes hitting the operation ceiling. Check VM limits, disk limits, queue depth, latency and burst balance under a sustained test using disposable data.</p>
+
+<h2 id="c18-stuck-detach">Stop before a second writer</h2>
+
+<p>A partitioned node might still be writing. Before any forced recovery, have the storage owner establish fencing, meaning the old writer can no longer reach the volume. Confirm provider attachment state and the database role. Deleting a Kubernetes record alone cannot prove either fact.</p>
+
+<h2 id="c18-velero">Rehearse recovery</h2>
+
+<p>Inventory the Kubernetes objects, volume data, encryption access and dependencies required for a restore. With Velero check which volumes use snapshots and which use data movement or filesystem backup. A snapshot kept in the failed account may be unreachable. Keep a separately protected recovery copy and use application-aware backup procedures for databases.</p>
+
+<aside class="note lab"><p class="note-t">Try it</p><p>Restore to an isolated target with outbound notifications disabled. Verify the newest known transaction, row counts, integrity checks and a synthetic order. Measure lost time from the newest recovered write to the incident, and elapsed time from declaration to usable service. Compare both against promises.</p></aside>
+
+<div class="recap"><p class="note-t">Keep this in mind</p><p>A bound claim proves a relationship. A successful application restore proves recoverability for the scenario you tested.</p></div>
+
+<div class="quiz"><p class="note-t">Check your reasoning</p><details><summary>Why could a backup job succeed and still lose orders?</summary><p>It may capture only object metadata, omit a volume, or contain a crash-consistent snapshot that cannot meet the database recovery point.</p></details></div>
+
+<p class="deeper"><a href="https://kubernetes.io/docs/concepts/storage/persistent-volumes/">Go deeper · Storage: Volumes, PVs and CSI</a></p>

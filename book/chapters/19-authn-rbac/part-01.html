@@ -1,0 +1,51 @@
+<h2 id="c19-who">Identify the caller</h2>
+
+<p>Authentication answers who made a request. Examples include an engineer using a short-lived identity from a login provider or a workload using a projected ServiceAccount token. Authorization asks whether that identity may perform a particular verb against a resource in a scope. Admission can then inspect a proposed change.</p>
+
+<figure class="fig" id="c19-fig-2"><div class="fig-frame"><svg viewBox="0 0 618 108" role="img" aria-label="An authenticated write can pass the permission check and still violate policy."><rect class="d-cp" x="10" y="16" width="176" height="76" rx="10"/><text x="98" y="49" text-anchor="middle" class="t-h">Authentication</text><text x="98" y="70" text-anchor="middle" class="t-sm">Who called?</text><path class="d-ln" d="M188 54h29" marker-end="url(#ah)"/><rect class="d-store" x="221" y="16" width="176" height="76" rx="10"/><text x="309" y="49" text-anchor="middle" class="t-h">Authorization</text><text x="309" y="70" text-anchor="middle" class="t-sm">May they do it?</text><path class="d-ln" d="M399 54h29" marker-end="url(#ah)"/><rect class="d-pod" x="432" y="16" width="176" height="76" rx="10"/><text x="520" y="49" text-anchor="middle" class="t-h">Admission</text><text x="520" y="70" text-anchor="middle" class="t-sm">Is the change safe?</text></svg></div><figcaption>An authenticated write can pass the permission check and still violate policy.</figcaption></figure>
+
+<p>A Kubernetes ServiceAccount and a cloud identity are distinct. Workload federation can let an approved namespace and ServiceAccount exchange proof of identity for cloud access. Check issuer, subject, audience and cloud permissions separately. Disable automatic API credential mounting where the workload needs no Kubernetes access.</p>
+
+<h2 id="c19-rules">Make a narrow permission</h2>
+
+<pre class="code" data-lang="yaml"><code>apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: {name: log-reader, namespace: shop}
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list"]
+  - apiGroups: [""]
+    resources: ["pods/log"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: support-logs, namespace: shop}
+subjects:
+  - kind: Group
+    name: shop-support
+    apiGroup: rbac.authorization.k8s.io
+roleRef:
+  kind: Role
+  name: log-reader
+  apiGroup: rbac.authorization.k8s.io</code></pre>
+
+<p>Read this example before considering any grant. The Role lists permitted actions. The binding gives them to an authenticated group in shop. A RoleBinding can also refer to a reusable ClusterRole while retaining namespace scope. A ClusterRoleBinding grants across the cluster. RBAC permissions add together. A small Role cannot cancel a wider grant.</p>
+
+<h2 id="c19-audit">Test the boundary</h2>
+
+<pre class="code" data-lang="bash"><code>kubectl auth whoami
+kubectl auth can-i get pods --subresource=log -n shop
+kubectl auth can-i create pods --subresource=exec -n shop
+kubectl auth can-i list secrets -n shop</code></pre>
+
+<p>For a support-only identity expect yes, no, no on the final three checks. Run as the intended identity. Testing from an administrator shell answers the wrong question. Logs can contain sensitive information. Limit access, redact at source and retain access records.</p>
+
+<aside class="note lab"><p class="note-t">Try it</p><p>Explain why permission to create workloads, bind roles or impersonate people can be more powerful than it looks. Review who controls Pod serviceAccountName, mounted data and privileged settings before approving a workload author.</p></aside>
+
+<div class="recap"><p class="note-t">Keep this in mind</p><p>Write down the identity, verb, API group, resource, subresource and namespace. Test one intended action and one boundary.</p></div>
+
+<div class="quiz"><p class="note-t">Check your reasoning</p><details><summary>A Pod can read a cloud object but receives Forbidden from Kubernetes. Is this inconsistent?</summary><p>No. The two services have separate authorization systems.</p></details></div>
+
+<p class="deeper"><a href="https://kubernetes.io/docs/reference/access-authn-authz/rbac/">Go deeper · Identity, Authentication and RBAC</a></p>

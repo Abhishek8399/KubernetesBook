@@ -1,0 +1,293 @@
+<h2 id="c31-crashloop">Crash loops and probe kills</h2>
+
+<p><code>CrashLoopBackOff</code> is not a cause. It is the kubelet's waiting room. When a container exits and the Pod's <code>restartPolicy</code> allows a restart, the kubelet restarts it after a back-off delay that starts at 10 seconds and doubles on each crash (20, 40, 80, 160) up to a cap of 300 seconds. The delay resets once a container has run for 10 minutes without crashing. Cluster operators can lower the cap per node with the kubelet setting <code>crashLoopBackOff.maxContainerRestartPeriod</code> <span class="ver">v1.35+</span> (beta, enabled by default), but most clusters keep the defaults, so a container that has crashed six times waits five minutes between attempts. That is why a fixed ConfigMap sometimes seems to "take a while": the next attempt simply has not happened yet.</p>
+
+<p>The question that matters is who ended the container. There are three answers, and Last State plus the events tell you which in under a minute.</p>
+
+<div class="tbl-wrap">
+<table>
+<thead><tr><th>Last State reason and exit code</th><th>Events you also see</th><th>Who ended it</th><th>Playbook</th></tr></thead>
+<tbody>
+<tr><td><code>Error</code>, an application exit code such as 1 or 2</td><td><code>BackOff</code> only</td><td>The process exited by itself</td><td><a class="xref" href="#c31-pb-crash-config">Configuration errors</a></td></tr>
+<tr><td><code>Completed</code>, exit code 0</td><td><code>BackOff</code></td><td>The process finished; <code>restartPolicy: Always</code> starts it again</td><td><a class="xref" href="#c31-pb-crash-config">Configuration errors</a></td></tr>
+<tr><td><code>StartError</code>, exit code 128</td><td><code>Failed</code> with an OCI runtime message</td><td>The runtime could not start the process at all</td><td><a class="xref" href="#c31-pb-crash-config">Configuration errors</a></td></tr>
+<tr><td><code>Error</code>, usually 143 (SIGTERM) or 137 (SIGKILL after the grace period)</td><td><code>Unhealthy</code> (liveness) and <code>Killing</code></td><td>The kubelet, because the liveness probe failed</td><td><a class="xref" href="#c31-pb-liveness-load">Liveness under load</a></td></tr>
+<tr><td><code>OOMKilled</code>, exit code 137</td><td>Often none on the Pod</td><td>The kernel, because the cgroup hit its memory limit</td><td><a class="xref" href="#c31-pb-oomkilled">OOMKilled loop</a></td></tr>
+</tbody>
+</table>
+</div>
+
+<div class="playbook">
+<h3 id="c31-pb-crash-config">CrashLoopBackOff from application configuration errors</h3>
+<p><span class="sym">Back-off restarting failed container checkout in pod checkout-7b8f9c6d5-q4xzt_tidewater(5f0c2e1a-93d4-4b7e-a1f6-0d8e2c4b9a17)</span></p>
+<h4>What you see</h4>
+<pre class="term"><code>$ kubectl get pods -n tidewater -l app=checkout
+NAME                       READY   STATUS             RESTARTS      AGE
+checkout-7b8f9c6d5-q4xzt   0/1     CrashLoopBackOff   5 (78s ago)   4m31s
+$ kubectl logs checkout-7b8f9c6d5-q4xzt -n tidewater --previous
+{"level":"info","ts":"2026-12-26T09:14:02Z","msg":"starting checkout","version":"1.9.0"}
+{"level":"fatal","ts":"2026-12-26T09:14:02Z","msg":"invalid configuration","error":"PAYMENTS_TIMEOUT: time: missing unit in duration \"30\""}
+$ kubectl describe pod checkout-7b8f9c6d5-q4xzt -n tidewater | grep -A 5 "Last State"
+    Last State:     Terminated
+      Reason:       Error
+      Exit Code:    1
+      Started:      Sat, 26 Dec 2026 09:14:02 +0000
+      Finished:     Sat, 26 Dec 2026 09:14:02 +0000</code></pre>
+<h4>Diagnose</h4>
+<ol>
+<li>Read the log of the instance that died with <code>--previous</code>. The current instance is usually sleeping in back-off and has printed nothing.</li>
+<li>Read the exit code. 1 or another small number: the application chose to exit, so its log should say why. 0: the process finished normally and the Pod restarts it, which means the command runs a one-shot task. 128 with <code>StartError</code>: the runtime could not start the binary (wrong path, missing file), and the event message names it.</li>
+<li>Find what changed: <code>kubectl rollout history deployment/checkout -n tidewater</code>, then <code>kubectl get deploy checkout -n tidewater -o jsonpath='{.spec.template.spec.containers[0].env}'</code> and the referenced ConfigMaps. A crash that started with a deploy is almost always the deploy.</li>
+<li>If the log is empty, start a copy of the Pod with the entrypoint replaced so you can look around: <code>kubectl debug checkout-7b8f9c6d5-q4xzt -n tidewater -it --copy-to=checkout-debug --container=checkout -- sh</code>, then run the real entrypoint by hand. For images without a shell, add <code>--image=busybox:1.36</code> on an ephemeral container instead (<a class="xref" href="#ch-30">Chapter 30</a>).</li>
+</ol>
+<h4>Likely causes</h4>
+<ol>
+<li><strong>A configuration value the application rejects</strong>: a missing unit, a malformed URL, a required variable left out in one environment.</li>
+<li><strong>A dependency unreachable at startup</strong>, and the application exits instead of retrying: the database DNS name, a migration lock, a secret manager endpoint.</li>
+<li><strong>A filesystem the process cannot write</strong>: <code>readOnlyRootFilesystem: true</code> or a non-root user, and the application writes to <code>/tmp</code> or its own directory without an <code>emptyDir</code> mounted there. The log says <code>read-only file system</code> or <code>permission denied</code>.</li>
+<li><strong>The wrong command or arguments</strong>, including a Dockerfile <code>ENTRYPOINT</code> that the manifest's <code>command</code> silently replaces.</li>
+<li><strong>A one-shot process in a Deployment</strong>, which exits 0 and loops forever. It belongs in a Job.</li>
+</ol>
+<h4>Fix</h4>
+<ul>
+<li>If a rollout caused it, roll back first and debug second: <code>kubectl rollout undo deployment/checkout -n tidewater</code>.</li>
+<li>Correct the value, ConfigMap or Secret, then restart the Pods if the value arrives through environment variables (they are read once, at container start).</li>
+<li>Make startup dependencies a retry with back-off inside the application, not a crash.</li>
+</ul>
+<h4>Prevent</h4>
+<ul>
+<li>Validate configuration in CI against a schema, and log a redacted summary of the effective configuration as the first line at startup.</li>
+<li>Use a readiness probe and <code>maxUnavailable: 0</code>, so a crashing version stalls the rollout instead of replacing healthy Pods, and gate pipelines on <code>kubectl rollout status</code>.</li>
+</ul>
+</div>
+
+<aside class="note debug">
+<p class="note-t">Debug it: <code>logs --previous</code> prints nothing</p>
+<p><strong>Symptom:</strong> the container dies within a second and both <code>kubectl logs</code> and <code>kubectl logs --previous</code> are empty. <strong>Check:</strong> <code>kubectl get pod checkout-7b8f9c6d5-q4xzt -n tidewater -o jsonpath='{.status.containerStatuses[0].lastState.terminated}'</code>. <strong>Interpretation:</strong> if <code>reason</code> is <code>StartError</code>, the process never ran and <code>message</code> holds the runtime's error, such as <code>exec: "/app/checkout": stat /app/checkout: no such file or directory</code>. If the process ran but logs to a file, set <code>terminationMessagePolicy: FallbackToLogsOnError</code> on the container; when it fails with an empty termination message file, the kubelet copies the last 80 lines or 2,048 bytes of its log into <code>message</code>, which survives even after the log is gone.</p>
+</aside>
+
+<div class="playbook">
+<h3 id="c31-pb-liveness-load">CrashLoopBackOff from liveness probes failing under load</h3>
+<p><span class="sym">Liveness probe failed: Get "http://10.244.2.14:8080/healthz": context deadline exceeded (Client.Timeout exceeded while awaiting headers)</span></p>
+<h4>What you see</h4>
+<pre class="term"><code>$ kubectl get pods -n tidewater-prod -l app=checkout
+NAME                       READY   STATUS             RESTARTS       AGE
+checkout-7b8f9c6d5-4tqzc   0/1     CrashLoopBackOff   4 (2m10s ago)  3d
+checkout-7b8f9c6d5-9wxlm   1/1     Running            3 (40s ago)    3d
+checkout-7b8f9c6d5-k2fhp   0/1     Running            5 (12s ago)    3d
+$ kubectl describe pod checkout-7b8f9c6d5-k2fhp -n tidewater-prod | tail -5
+  Type     Reason     Age                  From     Message
+  ----     ------     ----                 ----     -------
+  Warning  Unhealthy  95s (x9 over 18m)    kubelet  Liveness probe failed: Get "http://10.244.2.14:8080/healthz": context deadline exceeded (Client.Timeout exceeded while awaiting headers)
+  Normal   Killing    75s (x3 over 17m)    kubelet  Container checkout failed liveness probe, will be restarted
+  Warning  BackOff    20s (x6 over 12m)    kubelet  Back-off restarting failed container checkout in pod checkout-7b8f9c6d5-k2fhp_tidewater-prod(c71e0a4f-2b6d-4f18-9e3c-5a7d1b2e8f40)</code></pre>
+<p>The tell is the pattern: restarts on every replica at once, clustered at the traffic peak, with no OOM and nothing wrong in the application log. <a class="xref" href="#c31-fig-liveness-cascade"></a> shows why it gets worse by itself.</p>
+<figure class="fig" id="c31-fig-liveness-cascade">
+<div class="fig-frame">
+<svg viewBox="0 24 960 376" role="img" aria-label="A loop: a traffic peak makes request queues grow, the liveness request waits in the queue and times out three times, the kubelet kills and restarts the container, the Pod leaves the endpoints, the remaining Pods take more load, and their queues grow further. Below, three ways to break the loop.">
+  <!-- row A -->
+  <rect class="d-box" x="24" y="48" width="176" height="64" rx="8"/>
+  <text class="t-b t-mid" x="112" y="76">Traffic peak</text>
+  <text class="t-sm t-mid" x="112" y="96">twice normal RPS</text>
+
+  <rect class="d-pod" x="248" y="48" width="200" height="64" rx="8"/>
+  <text class="t-b t-mid" x="348" y="76">Queues grow</text>
+  <text class="t-sm t-mid" x="348" y="96">per-Pod latency rises</text>
+
+  <rect class="d-pod" x="496" y="48" width="208" height="64" rx="8"/>
+  <text class="t-b t-mid" x="600" y="76">Liveness call queues</text>
+  <text class="t-sm t-mid" x="600" y="96">behind real requests</text>
+
+  <rect class="d-bad" x="752" y="48" width="184" height="64" rx="8"/>
+  <text class="t-b t-mid" x="844" y="76">Probe times out</text>
+  <text class="t-sm t-mid" x="844" y="96">1 s timeout, 3 in a row</text>
+
+  <!-- row B -->
+  <rect class="d-bad" x="752" y="208" width="184" height="64" rx="8"/>
+  <text class="t-b t-mid" x="844" y="236">Kubelet restarts it</text>
+  <text class="t-sm t-mid" x="844" y="256">cold cache, JIT warm-up</text>
+
+  <rect class="d-net" x="496" y="208" width="208" height="64" rx="8"/>
+  <text class="t-b t-mid" x="600" y="236">Pod leaves endpoints</text>
+  <text class="t-sm t-mid" x="600" y="256">not Ready while restarting</text>
+
+  <rect class="d-pod" x="248" y="208" width="200" height="64" rx="8"/>
+  <text class="t-b t-mid" x="348" y="236">Others take its load</text>
+  <text class="t-sm t-mid" x="348" y="256">per-Pod load rises</text>
+
+  <!-- arrows -->
+  <line class="d-ln" x1="200" y1="80" x2="244" y2="80" marker-end="url(#ah)"/>
+  <line class="d-ln bad" x1="448" y1="80" x2="492" y2="80" marker-end="url(#ah-bad)"/>
+  <line class="d-ln bad" x1="704" y1="80" x2="748" y2="80" marker-end="url(#ah-bad)"/>
+  <line class="d-ln bad" x1="844" y1="112" x2="844" y2="204" marker-end="url(#ah-bad)"/>
+  <text class="t-sm t-end" x="832" y="164">kubelet kills</text>
+  <line class="d-ln bad" x1="752" y1="240" x2="708" y2="240" marker-end="url(#ah-bad)"/>
+  <line class="d-ln bad" x1="496" y1="240" x2="452" y2="240" marker-end="url(#ah-bad)"/>
+  <line class="d-ln bad" x1="348" y1="208" x2="348" y2="116" marker-end="url(#ah-bad)"/>
+  <text class="t-sm t-bad" x="360" y="164">the loop closes</text>
+
+  <!-- fixes -->
+  <text class="t-cap" x="24" y="316">Break the loop</text>
+  <rect class="d-cp" x="24" y="328" width="288" height="56" rx="8"/>
+  <text class="t-b t-mid" x="168" y="352">Cheap, local liveness</text>
+  <text class="t-sm t-mid" x="168" y="370">own listener, no dependencies</text>
+  <rect class="d-cp" x="336" y="328" width="288" height="56" rx="8"/>
+  <text class="t-b t-mid" x="480" y="352">Tolerant thresholds</text>
+  <text class="t-sm t-mid" x="480" y="370">timeoutSeconds 5, failureThreshold 6</text>
+  <rect class="d-cp" x="648" y="328" width="288" height="56" rx="8"/>
+  <text class="t-b t-mid" x="792" y="352">Scale out, do not restart</text>
+  <text class="t-sm t-mid" x="792" y="370">readiness sheds, HPA adds Pods</text>
+</svg>
+</div>
+<figcaption>A liveness probe that shares the request path fails on every replica at the same moment. Each restart removes capacity and pushes load onto the survivors, so the kubelet turns a slowdown into an outage.</figcaption>
+</figure>
+<h4>Diagnose</h4>
+<ol>
+<li>Confirm the killer: <code>Unhealthy</code> events that say <code>Liveness probe failed</code>, followed by <code>Killing</code> with <code>failed liveness probe, will be restarted</code>. If Last State says <code>OOMKilled</code>, go to the memory playbooks instead.</li>
+<li>Read the probe: <code>kubectl get deploy checkout -n tidewater-prod -o jsonpath='{.spec.template.spec.containers[0].livenessProbe}'</code>. Unset fields take defaults: <code>timeoutSeconds: 1</code>, <code>periodSeconds: 10</code>, <code>failureThreshold: 3</code>. With defaults, about 30 seconds of slow responses is enough for a restart.</li>
+<li>Time the endpoint from inside the Pod's network namespace while it is busy: <code>kubectl debug -it checkout-7b8f9c6d5-9wxlm -n tidewater-prod --image=nicolaka/netshoot:v0.13 --target=checkout -- curl -s -o /dev/null -w '%{time_total}\n' localhost:8080/healthz</code>.</li>
+<li>Line up restarts with load and CPU throttling: <code>rate(container_cpu_cfs_throttled_periods_total{pod=~"checkout-.*"}[5m]) / rate(container_cpu_cfs_periods_total{pod=~"checkout-.*"}[5m])</code>. A throttled container answers its probe late even when the code is fast.</li>
+<li>Read what <code>/healthz</code> does. If it pings the database or calls another service, every replica fails together when that dependency is slow.</li>
+</ol>
+<h4>Likely causes</h4>
+<ol>
+<li><strong>The probe waits in the same queue as customer requests</strong>: same port, same worker pool, same event loop. Under load it takes longer than one second.</li>
+<li><strong>The liveness endpoint checks dependencies.</strong> A slow database restarts every checkout replica, which cannot fix the database.</li>
+<li><strong>CPU limits throttle the container</strong> during the peak, delaying the probe handler (<a class="xref" href="#ch-10">Chapter 10</a>).</li>
+<li><strong>Stop-the-world garbage collection</strong> longer than the timeout in a JVM or .NET service.</li>
+<li><strong>No startup probe</strong>, so a Pod restarted during the peak is killed again before it has warmed up.</li>
+</ol>
+<h4>Fix</h4>
+<p>Give liveness a cheap, local check on its own listener, tolerate a minute of failure before restarting, put the "can I serve right now" question in readiness, and cover slow starts with a startup probe:</p>
+<pre class="code" data-lang="yaml" data-title="checkout-probes.yaml" data-hl="24-30"><code>apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: checkout
+  namespace: tidewater-prod
+spec:
+  replicas: 6
+  selector:
+    matchLabels:
+      app: checkout
+  template:
+    metadata:
+      labels:
+        app: checkout
+    spec:
+      containers:
+        - name: checkout
+          image: ghcr.io/tidewater/checkout:1.9.1
+          ports:
+            - name: http
+              containerPort: 8080
+            - name: admin
+              containerPort: 9090
+          livenessProbe:
+            httpGet:
+              path: /livez          # "the process is not wedged"; no dependency calls
+              port: admin           # separate listener, not behind the request queue
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 6     # about a minute of continuous failure before a restart
+          startupProbe:
+            httpGet:
+              path: /livez
+              port: admin
+            periodSeconds: 5
+            failureThreshold: 24    # up to 120 s to start; liveness waits until this passes
+          readinessProbe:
+            httpGet:
+              path: /readyz         # "can I take traffic now"; may report local saturation
+              port: http
+            periodSeconds: 5
+            timeoutSeconds: 2
+            failureThreshold: 2
+          resources:
+            requests:
+              cpu: "1"
+              memory: 512Mi
+            limits:
+              memory: 512Mi</code></pre>
+<p>Then remove or raise the CPU limit if throttling lines up with the restarts, and let the HPA add replicas before Pods saturate.</p>
+<h4>Prevent</h4>
+<ul>
+<li>Review every liveness probe against one rule: it may only fail when a restart would fix the problem. <a class="xref" href="#ch-23">Chapter 23</a> covers probe design for reliability.</li>
+<li>Run load tests with probes enabled, at the CPU limits you use in production, and alert on the restart rate (<code>increase(kube_pod_container_status_restarts_total[15m]) &gt; 2</code>) rather than the absolute count.</li>
+</ul>
+</div>
+
+<div class="playbook">
+<h3 id="c31-pb-init-stuck">Init container stuck</h3>
+<p><span class="sym">Init:0/2</span></p>
+<h4>What you see</h4>
+<pre class="term"><code>$ kubectl get pods -n tidewater -l app=catalog
+NAME                      READY   STATUS     RESTARTS   AGE
+catalog-6f7d8b9c4-tx8lp   0/1     Init:0/2   0          9m41s
+$ kubectl logs catalog-6f7d8b9c4-tx8lp -n tidewater -c wait-for-cache --tail=3
+waiting for cache.tidewater.svc.cluster.local:6379
+waiting for cache.tidewater.svc.cluster.local:6379
+waiting for cache.tidewater.svc.cluster.local:6379
+$ kubectl get endpointslices -n tidewater -l kubernetes.io/service-name=cache
+NAME          ADDRESSTYPE   PORTS     ENDPOINTS   AGE
+cache-8xk2p   IPv4          &lt;unset&gt;   &lt;unset&gt;     41d</code></pre>
+<p><code>Init:0/2</code> reads "zero of two init containers have completed". Init containers run one at a time, in order, and the application containers do not start until all of them have succeeded. Other forms of the same problem are <code>Init:CrashLoopBackOff</code> and <code>Init:Error</code> (an init container keeps failing) and <code>PodInitializing</code> that lasts for minutes.</p>
+<h4>Diagnose</h4>
+<ol>
+<li>Find which init container is current: <code>kubectl get pod catalog-6f7d8b9c4-tx8lp -n tidewater -o jsonpath='{range .status.initContainerStatuses[*]}{.name}{"\t"}{.ready}{"\t"}{.state}{"\n"}{end}'</code>.</li>
+<li>Read its log with <code>-c &lt;name&gt;</code>, adding <code>--previous</code> if it is crash looping.</li>
+<li>Test the thing it waits for, from a Pod in the same namespace: resolve the name, check the Service has endpoints (above, it has none), and try the port. Check whether a NetworkPolicy blocks egress or DNS from this namespace (<a class="xref" href="#ch-16">Chapter 16</a>).</li>
+<li>If the current init container is a <dfn>native sidecar</dfn> (an init container with <code>restartPolicy: Always</code>, which keeps running beside the app, see <a class="xref" href="#ch-06">Chapter 6</a>), the next init container waits until the sidecar has started and passed its startup probe. A sidecar whose startup probe never passes holds the Pod at <code>Init:1/3</code> forever.</li>
+</ol>
+<h4>Likely causes</h4>
+<ol>
+<li><strong>Waiting for a dependency that will never appear</strong>: a Service with no ready endpoints (here the cache StatefulSet was scaled to zero), a name that is wrong in this environment, or egress blocked by a default-deny policy.</li>
+<li><strong>A migration blocked on a database lock</strong> left behind by a run that was killed halfway.</li>
+<li><strong>An init container that fails outright</strong> (bad command, missing credentials), shown as <code>Init:CrashLoopBackOff</code>.</li>
+<li><strong>A native sidecar that never reports started.</strong></li>
+</ol>
+<h4>Fix</h4>
+<ul>
+<li>Bring the dependency up or fix the name. The Pod continues on its own once the init container succeeds.</li>
+<li>Release a stale migration lock only after confirming no other migration is running.</li>
+<li>Bound every wait loop so it fails loudly instead of waiting forever:</li>
+</ul>
+<pre class="code" data-lang="yaml" data-title="catalog-init.yaml"><code>apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: catalog
+  namespace: tidewater
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: catalog
+  template:
+    metadata:
+      labels:
+        app: catalog
+    spec:
+      initContainers:
+        - name: wait-for-cache
+          image: busybox:1.36
+          command:
+            - sh
+            - -c
+            - |
+              for i in $(seq 1 60); do
+                nc -z -w 2 cache.tidewater.svc.cluster.local 6379 &amp;&amp; exit 0
+                echo "waiting for cache.tidewater.svc.cluster.local:6379 ($i/60)"
+                sleep 2
+              done
+              echo "cache not reachable after 60 attempts" &gt;&amp;2
+              exit 1
+      containers:
+        - name: catalog
+          image: ghcr.io/tidewater/catalog:3.2.0
+          ports:
+            - containerPort: 8000</code></pre>
+<h4>Prevent</h4>
+<ul>
+<li>Prefer retries inside the application over wait-for init containers; an application that retries keeps working when the dependency blips later, not only at startup.</li>
+<li>Run schema migrations as a separate Job with <code>activeDeadlineSeconds</code>, and alert on Pods that stay in an <code>Init:</code> state for more than ten minutes.</li>
+</ul>
+</div>

@@ -1,0 +1,37 @@
+<h2 id="c09-path">From object to process</h2>
+
+<p>A ConfigMap stores ordinary settings. A Secret is intended for sensitive material. Base64 is reversible encoding. Protect Secrets through restricted access, encryption at rest and a secure distribution process. A person allowed to create Pods in a namespace may be able to mount Secrets there even without direct read permission.</p>
+
+<pre class="code" data-lang="yaml"><code>apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: checkout-settings-v1
+  namespace: shop
+data:
+  RECEIPT_COLOR: "blue"
+  MAX_ITEMS: "12"</code></pre>
+
+<p>Imagine an application that reads RECEIPT_COLOR. With a configMapKeyRef under env it receives a string when the container starts. A running process keeps its old environment. With a normal ConfigMap volume, kubelet eventually refreshes the projected files. The app has to reopen or reload them. A file mounted with subPath does not receive those updates.</p>
+
+<figure class="fig" id="c09-fig-4"><div class="fig-frame"><svg viewBox="0 0 618 108" role="img" aria-label="A changed file and an active setting are separate observations."><rect class="d-cp" x="10" y="16" width="176" height="76" rx="10"/><text x="98" y="49" text-anchor="middle" class="t-h">New setting</text><text x="98" y="70" text-anchor="middle" class="t-sm">Stored in API</text><path class="d-ln" d="M188 54h29" marker-end="url(#ah)"/><rect class="d-store" x="221" y="16" width="176" height="76" rx="10"/><text x="309" y="49" text-anchor="middle" class="t-h">Projected file</text><text x="309" y="70" text-anchor="middle" class="t-sm">Updated later</text><path class="d-ln" d="M399 54h29" marker-end="url(#ah)"/><rect class="d-pod" x="432" y="16" width="176" height="76" rx="10"/><text x="520" y="49" text-anchor="middle" class="t-h">Application</text><text x="520" y="70" text-anchor="middle" class="t-sm">Reopen and parse</text></svg></div><figcaption>A changed file and an active setting are separate observations.</figcaption></figure>
+
+<h2 id="c09-switch">Make a rollout repeatable</h2>
+
+<p>Create a new immutable version, reference its name in the Pod template, watch the rollout and keep the previous version through the rollback window. Record the version in a safe startup metric. Never record a sensitive value. A stable filename alone cannot show which bytes the process loaded.</p>
+
+<p>For a credential rotation, first arrange a period when old and new identities can work together if the provider supports it. Deliver the new reference. Confirm new connections succeed with the new identity, retire old pools, then revoke the old credential. A green check from a connection opened yesterday proves very little.</p>
+
+<h2 id="c09-triage">Failure before or after startup?</h2>
+
+<pre class="code" data-lang="bash"><code>kubectl -n shop get configmap checkout-settings-v1
+kubectl -n shop get events --sort-by=.metadata.creationTimestamp</code></pre>
+
+<p>A required missing key can prevent container creation. Check object name, key spelling and namespace. An optional missing key can silently trigger an application default. For settings that control safety, validate required inputs at startup and report only the missing key name.</p>
+
+<aside class="note lab"><p class="note-t">Try it</p><p>Draw three columns for environment, mounted directory and subPath. Predict what happens on edit, reload and Pod replacement. Compare your predictions with the configuration exercise in Chapter 31.</p></aside>
+
+<div class="recap"><p class="note-t">Keep this in mind</p><p>Trace the value through delivery, loading and use. Keep a rollback version until fresh connections work.</p></div>
+
+<div class="quiz"><p class="note-t">Check your reasoning</p><details><summary>Will a Deployment automatically roll out when a referenced ConfigMap changes?</summary><p>No. Change its template or use an intentional reload mechanism.</p></details><details><summary>Why is printing a Secret in a CI log dangerous even if it is encoded?</summary><p>Anyone with the log may decode it. Restrict the log, revoke or rotate the exposed credential and investigate access.</p></details></div>
+
+<p class="deeper"><a href="https://kubernetes.io/docs/concepts/configuration/configmap/">Go deeper · Configuration and Secrets</a></p>

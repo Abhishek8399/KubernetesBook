@@ -1,0 +1,230 @@
+<h2 id="c32-traffic-in">Traffic in: gateways, load balancers and TLS</h2>
+
+<p>North-south traffic crosses a cloud load balancer and an L7 proxy before it reaches a Pod (<a class="xref" href="#ch-15">Chapter 15</a>). The proxy writes most of the HTTP errors your users see. A <code>502</code>, <code>503</code> or <code>504</code> is a message from the gateway saying what happened when it tried the backend, not a status the app returned. So the first move is to read the proxy's own account of the request: its access log, its error log, or its response flags.</p>
+
+<aside class="note debug">
+<p class="note-t">Debug it: who answered?</p>
+<p><strong>Symptom:</strong> users report errors and you do not know whether the gateway or the app produced them. <strong>Check:</strong> <code>curl -sv -o /dev/null -H 'Host: shop.tidewater.example' https://20.73.41.18/api/cart</code> against the load balancer IP, then read the response headers. An <code>x-envoy-upstream-service-time</code> header means Envoy reached the backend and the status came from the app. Its absence, with a body such as <code>no healthy upstream</code> or <code>upstream request timeout</code>, means Envoy generated the response itself. In Envoy access logs, the response flags field names the reason: <code>UH</code> no healthy upstream, <code>UF</code> connection failure, <code>UC</code> upstream connection termination, <code>UT</code> upstream timeout, <code>NR</code> no route. ingress-nginx writes the equivalent to its error log.</p>
+</aside>
+
+<figure class="fig" id="c32-fig-termination-race">
+<div class="fig-frame">
+<svg viewBox="0 0 960 392" role="img" aria-label="Two timelines after a Pod is deleted. Without a preStop hook the app exits at half a second while routing still points at it until two and a half seconds, creating a 502 window. With a ten-second preStop sleep, routing is removed long before SIGTERM arrives.">
+  <text class="t-b" x="24" y="44">Without preStop</text>
+  <line class="d-ln acc" x1="232" y1="56" x2="232" y2="100"/>
+  <text class="t-sm t-acc t-mid" x="232" y="48">SIGTERM</text>
+  <text class="t-sm" x="24" y="85">app process</text>
+  <rect class="d-pod" x="232" y="64" width="28" height="32" rx="4"/>
+  <text class="t-sm" x="272" y="85">exits at 0.5 s</text>
+  <text class="t-sm" x="24" y="133">traffic routed</text>
+  <rect class="d-net" x="232" y="112" width="140" height="32" rx="4"/>
+  <text class="t-sm t-mid" x="302" y="133">still routed here</text>
+  <text class="t-sm" x="384" y="133">removed at 2.5 s</text>
+  <rect class="d-bad" x="260" y="152" width="112" height="24" rx="4"/>
+  <text class="t-sm t-mid" x="316" y="168">502 window</text>
+
+  <line class="d-ln thin" x1="24" y1="196" x2="936" y2="196"/>
+
+  <text class="t-b" x="24" y="228">With preStop sleep 10 s</text>
+  <line class="d-ln acc" x1="792" y1="240" x2="792" y2="284"/>
+  <text class="t-sm t-acc t-mid" x="792" y="236">SIGTERM</text>
+  <text class="t-sm" x="24" y="269">app process</text>
+  <rect class="d-pod" x="232" y="248" width="560" height="32" rx="4"/>
+  <text class="t-sm t-mid" x="512" y="269">preStop sleep: still serving</text>
+  <rect class="d-pod" x="792" y="248" width="56" height="32" rx="4"/>
+  <text class="t-sm t-mid" x="820" y="269">drain</text>
+  <text class="t-sm" x="24" y="317">traffic routed</text>
+  <rect class="d-net" x="232" y="296" width="140" height="32" rx="4"/>
+  <text class="t-sm t-mid" x="302" y="317">routed until 2.5 s</text>
+  <text class="t-sm" x="384" y="317">no new requests reach the Pod</text>
+
+  <line class="d-ln" x1="232" y1="352" x2="904" y2="352"/>
+  <line class="d-ln" x1="232" y1="352" x2="232" y2="358"/>
+  <line class="d-ln" x1="344" y1="352" x2="344" y2="358"/>
+  <line class="d-ln" x1="456" y1="352" x2="456" y2="358"/>
+  <line class="d-ln" x1="568" y1="352" x2="568" y2="358"/>
+  <line class="d-ln" x1="680" y1="352" x2="680" y2="358"/>
+  <line class="d-ln" x1="792" y1="352" x2="792" y2="358"/>
+  <line class="d-ln" x1="904" y1="352" x2="904" y2="358"/>
+  <text class="t-xs t-mid" x="232" y="374">0 s</text>
+  <text class="t-xs t-mid" x="344" y="374">2 s</text>
+  <text class="t-xs t-mid" x="456" y="374">4 s</text>
+  <text class="t-xs t-mid" x="568" y="374">6 s</text>
+  <text class="t-xs t-mid" x="680" y="374">8 s</text>
+  <text class="t-xs t-mid" x="792" y="374">10 s</text>
+  <text class="t-xs t-mid" x="904" y="374">12 s</text>
+  <text class="t-sm" x="24" y="374">time since delete</text>
+</svg>
+</div>
+<figcaption>Deleting a Pod starts two independent chains: the kubelet signals the container, and the control plane removes the Pod from EndpointSlices so every proxy reprograms. Nothing makes the first wait for the second, so the app must keep serving until routing has caught up.</figcaption>
+</figure>
+
+<div class="playbook">
+<h3 id="c32-pb-deploy-502">502 or 503 during deployments</h3>
+<p><span class="sym">connect() failed (111: Connection refused) while connecting to upstream</span></p>
+<h4>What you see</h4>
+<p>Error rates spike for 10 to 30 seconds during every rollout, scale-down or node drain, then recover on their own.</p>
+<pre class="term"><code>$ kubectl logs -n ingress deploy/ingress-nginx-controller --since=10m | grep error | tail -2
+2026/12/04 14:02:11 [error] 31#31: *88142 connect() failed (111: Connection refused) while connecting to upstream, client: 10.224.0.5, server: shop.tidewater.example, request: "POST /api/checkout HTTP/1.1", upstream: "http://10.244.2.9:8080/api/checkout", host: "shop.tidewater.example"
+2026/12/04 14:02:12 [error] 31#31: *88197 upstream prematurely closed connection while reading response header from upstream, client: 10.224.0.6, server: shop.tidewater.example, request: "GET /api/cart HTTP/1.1", upstream: "http://10.244.2.9:8080/api/cart", host: "shop.tidewater.example"
+$ kubectl get pod checkout-6c9b7d5f4-7d9fq -n tidewater-prod -o jsonpath='{.spec.containers[0].lifecycle}{"\n"}{.spec.terminationGracePeriodSeconds}{"\n"}'
+
+30</code></pre>
+<p>An Envoy-based gateway reports the same event as a 503 with <code>upstream connect error or disconnect/reset before headers. reset reason: connection failure</code> and the <code>UF</code> or <code>UC</code> flag.</p>
+<h4>Diagnose</h4>
+<ol>
+<li>Line the error timestamps up with Pod terminations: <code>kubectl get events -n tidewater-prod --field-selector reason=Killing</code>. Errors that cluster in the seconds after each <code>Killing</code> event point at the <dfn>termination race</dfn> in <a class="xref" href="#c32-fig-termination-race"></a>.</li>
+<li>Check that the upstream IPs in the error log belong to Pods that were terminating at that moment.</li>
+<li>Read the Pod spec: no <code>preStop</code> hook and the default 30-second grace period, as above, is the classic setup.</li>
+<li>Check how the app handles SIGTERM. An app that exits immediately, or one that ignores the signal until SIGKILL, both drop requests.</li>
+</ol>
+<h4>Likely causes</h4>
+<ol>
+<li><strong>No preStop delay.</strong> The app exits before kube-proxy and the gateway stop sending it requests.</li>
+<li><strong>The app closes keep-alive connections abruptly</strong> on SIGTERM instead of finishing in-flight requests.</li>
+<li><strong><code>maxUnavailable</code> too high</strong> or no readiness probe, so new Pods receive traffic before they can serve.</li>
+<li><strong>Cloud load balancer health checks</strong> lag behind with <code>externalTrafficPolicy: Local</code>, still sending to a node whose last ready Pod just left.</li>
+</ol>
+<h4>Fix</h4>
+<p>Give routing time to catch up, then drain. Use the native sleep action <span class="ver">v1.30+</span> so the image does not need a <code>sleep</code> binary, and make the grace period longer than the sleep plus the drain:</p>
+<pre class="code" data-lang="yaml" data-title="checkout-deployment.yaml" data-hl="11,20,24-27"><code>apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: checkout
+  namespace: tidewater-prod
+spec:
+  replicas: 6
+  strategy:
+    rollingUpdate:
+      maxSurge: 25%
+      maxUnavailable: 0
+  selector:
+    matchLabels:
+      app: checkout
+  template:
+    metadata:
+      labels:
+        app: checkout
+    spec:
+      terminationGracePeriodSeconds: 45
+      containers:
+        - name: checkout
+          image: ghcr.io/tidewater/checkout:1.8.2
+          lifecycle:
+            preStop:
+              sleep:
+                seconds: 10
+          ports:
+            - name: http
+              containerPort: 8080
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            periodSeconds: 5</code></pre>
+<h4>Prevent</h4>
+<ul>
+<li>Make the preStop sleep plus SIGTERM handling a platform default in your base chart. <a class="xref" href="#ch-23">Chapter 23</a> covers how to size each part.</li>
+<li>Run a load test during a rollout in staging and alert on any non-zero 5xx count during deploys.</li>
+</ul>
+</div>
+
+<p>The second family of gateway errors comes from timers. Every hop has idle timers and request timers, and when two neighbours disagree about them, one of them gets a surprise.</p>
+
+<figure class="fig" id="c32-fig-keepalive">
+<div class="fig-frame">
+<svg viewBox="0 0 960 320" role="img" aria-label="A proxy keeps an idle connection to the app for up to 60 seconds; the app closes it after 5 seconds; the proxy reuses it at that instant, the app replies with a reset, and the proxy returns 502 or 503 to the client.">
+  <rect class="d-net" x="24" y="64" width="176" height="56" rx="8"/>
+  <text class="t-b t-mid" x="112" y="88">gateway proxy</text>
+  <text class="t-sm t-mid" x="112" y="106">idle pool: 60 s</text>
+  <rect class="d-pod" x="24" y="184" width="176" height="56" rx="8"/>
+  <text class="t-b t-mid" x="112" y="208">checkout app</text>
+  <text class="t-sm t-mid" x="112" y="226">keep-alive: 5 s</text>
+
+  <line class="d-ln thin" x1="200" y1="92" x2="936" y2="92"/>
+  <line class="d-ln thin" x1="200" y1="212" x2="936" y2="212"/>
+  <circle class="d-ink" cx="232" cy="92" r="4"/>
+  <circle class="d-ink" cx="232" cy="212" r="4"/>
+  <text class="t-sm" x="232" y="56">last response at 0 s</text>
+  <text class="t-sm t-mid" x="400" y="156">connection idle in the pool</text>
+  <path class="d-ln" d="M552 100 L560 84 M560 100 L568 84"/>
+  <path class="d-ln" d="M552 220 L560 204 M560 220 L568 204"/>
+
+  <line class="d-ln" x1="648" y1="212" x2="710" y2="98" marker-end="url(#ah)"/>
+  <text class="t-sm t-end" x="664" y="158">FIN</text>
+  <line class="d-ln bad" x1="688" y1="92" x2="750" y2="206" marker-end="url(#ah-bad)"/>
+  <text class="t-sm t-bad" x="744" y="146">GET</text>
+  <line class="d-ln bad" x1="776" y1="212" x2="838" y2="98" marker-end="url(#ah-bad)"/>
+  <text class="t-sm t-bad" x="812" y="174">RST</text>
+  <text class="t-sm t-b t-bad" x="852" y="80">502 / 503</text>
+
+  <text class="t-xs t-mid" x="232" y="248">0 s</text>
+  <text class="t-xs t-mid" x="648" y="248">5 s</text>
+
+  <rect class="d-soft" x="24" y="264" width="912" height="40" rx="8"/>
+  <text class="t-sm t-mid" x="480" y="289">Fix: the app's idle timeout must outlive the proxy's, for example app 65 s and proxy pool 60 s</text>
+</svg>
+</div>
+<figcaption>The app closes an idle connection at the same moment the proxy picks it for a new request. Neither side is wrong by its own rules; their timers disagree, and the request lost in the crossing becomes a 502.</figcaption>
+</figure>
+
+<div class="playbook">
+<h3 id="c32-pb-timeouts">504 timeouts and keep-alive mismatches</h3>
+<p><span class="sym">upstream timed out (110: Connection timed out) while reading response header from upstream</span></p>
+<h4>What you see</h4>
+<p>Two patterns, often confused. In the first, the slow <code>nightly-report</code> export endpoint fails with 504 after exactly 60 seconds, every time. In the second, a small fraction of fast requests fail with 502 (nginx: <code>upstream prematurely closed connection</code>) or 503 (Envoy: <code>reset reason: connection termination</code>, flag <code>UC</code>), mostly after quiet periods.</p>
+<h4>Diagnose</h4>
+<ol>
+<li><strong>Measure the duration of failed requests</strong> from the access log (<code>$request_time</code> in nginx, <code>%DURATION%</code> in Envoy). A fixed value is a timer; match it against the table below.</li>
+<li>For a fixed duration, find the hop whose timer has that value and decide whether the request should take that long. A 90-second report is better served asynchronously than by raising every timer on the path.</li>
+<li>For random fast failures after idle periods, compare the proxy's upstream idle timeout with the app's keep-alive timeout. If the app's is shorter, you have found the <dfn>keep-alive race</dfn> in <a class="xref" href="#c32-fig-keepalive"></a>.</li>
+<li>For long-lived idle connections dropped silently (WebSockets, database pools through a load balancer or NAT), look for an L4 idle timer: the connection breaks on the first write after a quiet period.</li>
+</ol>
+<div class="tbl-wrap">
+<table>
+<thead><tr><th>Failure lasts or appears after</th><th>Likely timer</th><th>Where to change it</th></tr></thead>
+<tbody>
+<tr><td>5 s idle, then random 502/503</td><td>Node.js <code>server.keepAliveTimeout</code> (default 5 s) shorter than the proxy pool</td><td>App: raise above the proxy's upstream idle timeout</td></tr>
+<tr><td>15 s</td><td>Envoy's built-in route timeout, if the gateway does not set one</td><td>HTTPRoute <code>timeouts.request</code> or the implementation's policy</td></tr>
+<tr><td>60 s</td><td>ingress-nginx <code>proxy-read-timeout</code> (default 60 s); AWS ALB idle timeout (default 60 s)</td><td>Ingress annotation or controller ConfigMap; ALB attribute</td></tr>
+<tr><td>4 min idle</td><td>Azure Load Balancer inbound idle timeout and Azure NAT Gateway TCP idle timeout (default 4 min each)</td><td>Service annotation <code>service.beta.kubernetes.io/azure-load-balancer-tcp-idle-timeout</code>; TCP keepalives in the client</td></tr>
+</tbody>
+</table>
+</div>
+<h4>Likely causes</h4>
+<ol>
+<li><strong>Request genuinely longer than a proxy timeout.</strong> The fix belongs in the design (async job, streaming) more often than in the timeout.</li>
+<li><strong>App keep-alive shorter than the proxy's upstream idle timeout</strong>, with Node.js's 5-second default the most common offender.</li>
+<li><strong>Silent L4 idle timeout</strong> on long-lived connections without TCP keepalives.</li>
+<li><strong>Mismatched timeouts across layers</strong>, so an outer hop gives up before an inner hop's retry finishes and the inner work is wasted.</li>
+</ol>
+<h4>Fix</h4>
+<p>Order the timers deliberately. Idle timeouts must grow as you move toward the backend: the app's keep-alive outlives the proxy's pool, so the proxy always closes idle connections first. Request timeouts must shrink as you move toward the backend: the client waits longest and each inner hop gives up a little earlier. With Gateway API, set request timeouts on the route, a field in the Standard channel since Gateway API v1.2:</p>
+<pre class="code" data-lang="yaml" data-title="report-route.yaml"><code>apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: nightly-report
+  namespace: tidewater-prod
+spec:
+  parentRefs:
+    - name: public
+      namespace: ingress
+  hostnames:
+    - reports.tidewater.example
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /export
+      timeouts:
+        request: 120s
+        backendRequest: 110s
+      backendRefs:
+        - name: nightly-report
+          port: 8080</code></pre>
+<h4>Prevent</h4>
+<ul>
+<li>Write the timeout ladder for every external path into the service's runbook: client, CDN, load balancer, gateway, app, database.</li>
+<li>Set the app's keep-alive timeout explicitly in every service template rather than trusting a framework default.</li>
+</ul>
+</div>

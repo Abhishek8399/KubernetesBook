@@ -1,0 +1,66 @@
+<h2 id="c32-last-mile">Packets that fail selectively</h2>
+
+<h3 id="c32-pb-mtu">Small replies work, large ones hang</h3>
+
+<p>Compare identical transfers on same-node and cross-node paths. Inspect packet sizes, retransmissions, tunnel overhead and whether required packet-too-big messages can return. Test a corrected path MTU on a canary. An arbitrary cluster-wide reduction can hide another routing fault.</p>
+
+<h3 id="c32-pb-cross-zone">One zone is slow</h3>
+
+<p>Correlate caller zone, backend zone, endpoint readiness and connection reuse. Check for a local traffic policy without local targets or a remote dependency reached on every request. Verify error rate and spare capacity in each zone before changing locality.</p>
+
+<h2 id="c32-storage">Volume failures</h2>
+
+<pre class="code" data-lang="bash"><code>kubectl -n shop get pvc
+kubectl -n shop describe pod POD
+kubectl get storageclass
+kubectl get volumeattachments</code></pre>
+
+<h3 id="c32-pb-pvc-pending">A claim stays Pending</h3>
+
+<p>Read claim events and volumeBindingMode. WaitForFirstConsumer requires a consumer. For provisioning errors compare class, requested access modes, available topology, provider limits and driver health. Confirm a bound claim and a successful mount.</p>
+
+<h3 id="c32-pb-multi-attach">Multi-Attach error</h3>
+
+<p>Map the claim to its volume and old node. Compare provider attachment with the old process and node status. Escalate fencing to the storage owner. Only after the old writer is excluded should a single-writer database resume elsewhere.</p>
+
+<h3 id="c32-pb-failedmount">FailedMount</h3>
+
+<p>Read the nested event reason. Missing projected data, a CSI node plugin failure and denied filesystem access all look similar at the top. Compare a working node, driver registration and the referenced object names. Verify the application can use the mounted path under its own UID.</p>
+
+<h3 id="c32-pb-disk-full">No space left on device</h3>
+
+<p>Compare <code>df -h</code> and <code>df -i</code> on the affected mount through approved diagnostics. A full inode table can block writes with free bytes. Distinguish a PVC from node ephemeral space. Check for open deleted files and runaway retention. Verify filesystem size after any authorized expansion.</p>
+
+<h2 id="c32-control-plane">When the API cannot complete a request</h2>
+
+<h3 id="c32-pb-webhook">Failed calling webhook</h3>
+
+<p>Use the named webhook, service and failure reason. Check endpoints, DNS, serving certificate names, CA trust and reachability from the control plane. Restore the dependency through its tested recovery path. Avoid disabling admission across unrelated tenants.</p>
+
+<h3 id="c32-pb-apf">Too many requests</h3>
+
+<p>Distinguish a local client rate limiter from HTTP 429. Inspect API Priority and Fairness queue and rejection metrics by priority level. Identify a hot client through audit data. Reduce redundant lists, use watches and respect retry delays. Verify latency for critical controllers.</p>
+
+<h3 id="c32-pb-etcd-space">Database space exceeded</h3>
+
+<p>On self-managed systems have the quorum owner check backend size, in-use size, alarms and key growth. Stop the runaway writer first. Protect a verified snapshot and follow the version-specific compaction, member-by-member maintenance and alarm recovery procedure. For managed control planes engage the provider. Verify writes and watch recovery before resuming the writer.</p>
+
+<h3 id="c32-pb-ns-terminating">A namespace never finishes deleting</h3>
+
+<p>Inspect namespace conditions, API discovery failures, remaining resources and their finalizers. Restore unavailable aggregated APIs and cleanup controllers. Stripping finalizers can leave abandoned external resources and data. Verify ownership and actual disposal.</p>
+
+<h3 id="c32-pb-cp-certs">Certificate expired</h3>
+
+<p>Identify the failing TLS hop, issuer, clock, expiry and hostname. A workstation credential and an API serving certificate are different problems. A kubeadm owner can use <code>kubeadm certs check-expiration</code> on the appropriate control-plane host. Coordinate renewal and component reloads while preserving quorum. Test each endpoint afterward.</p>
+
+<h2 id="c32-identity">Access denied</h2>
+
+<h3 id="c32-pb-forbidden">Forbidden</h3>
+
+<p>Read the caller, verb, API group, subresource and namespace from the error. Check <code>kubectl auth can-i</code> as that caller and inspect any admission denial. A successful authorization check does not bypass admission. Correct the narrow binding or offending manifest and test an unrelated denied action too.</p>
+
+<div class="recap"><p class="note-t">Keep this in mind</p><p>Find the component that generated the failure before changing the component that reported it.</p></div>
+
+<div class="quiz"><p class="note-t">Check your reasoning</p><details><summary>A disk is Bound but the app cannot write. What remains unproven?</summary><p>Attachment, mount, filesystem capacity, permissions and the application’s path all remain open questions.</p></details></div>
+
+<p class="deeper"><a href="https://kubernetes.io/docs/tasks/debug/debug-application/debug-service/">Go deeper · Field Manual II: Networking, Storage and Control Plane</a></p>

@@ -1,0 +1,8 @@
+{
+  "lede": "Payments must know which workload called it, even when Pod addresses change. Decide what a mesh can prove and what the application still owns.",
+  "learn": [
+    "Trace mutual TLS",
+    "Bound retries and timeouts",
+    "Evaluate adoption with a canary"
+  ]
+}

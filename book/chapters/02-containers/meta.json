@@ -1,0 +1,8 @@
+{
+  "lede": "The same program runs on your laptop and fails in a Pod. Follow it from the file you built to the process the kernel actually runs.",
+  "learn": [
+    "Distinguish images from containers",
+    "Explain isolation and resource limits",
+    "Trace a failure before the app starts"
+  ]
+}

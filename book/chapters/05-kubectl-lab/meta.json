@@ -1,0 +1,8 @@
+{
+  "lede": "Build a disposable shop on your laptop. By the end you can send a request, lose a Pod, watch it return and explain why its name changed.",
+  "learn": [
+    "Isolate a local context",
+    "Read the ownership chain",
+    "Prove recovery with an HTTP request"
+  ]
+}

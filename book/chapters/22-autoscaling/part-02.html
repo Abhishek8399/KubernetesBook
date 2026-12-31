@@ -1,0 +1,211 @@
+<h2 id="c22-hpa">The Horizontal Pod Autoscaler</h2>
+
+<p>The HPA is a thermostat for replica counts. You give it a target, say "keep average CPU at 60% of what the Pods request", and a range, say 3 to 30 replicas. It measures, compares, and sets the replica count that would bring the measurement back to the target. It does not watch continuously. The HPA controller runs inside kube-controller-manager and evaluates every HPA object once per sync period, 15 seconds by default (the <code>--horizontal-pod-autoscaler-sync-period</code> flag).</p>
+
+<p>The HPA does not know what a Deployment is. It changes replicas through the <dfn>scale subresource</dfn>, a small generic endpoint (<code>/scale</code>) that any resource can expose to say "here is my replica count, and here is the label selector for my Pods". Deployments, ReplicaSets and StatefulSets expose it, and so can custom resources such as an Argo Rollouts <code>Rollout</code>. That is why one HPA design works for all of them, and why <code>kubectl scale</code> works on the same objects.</p>
+
+<pre class="code" data-lang="yaml" data-title="checkout-hpa.yaml"><code>apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: checkout
+  namespace: tidewater
+spec:
+  scaleTargetRef:               # which object's /scale to drive
+    apiVersion: apps/v1
+    kind: Deployment
+    name: checkout
+  minReplicas: 3                # never fewer, even at 3 a.m.
+  maxReplicas: 30               # cost and blast-radius ceiling
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 60  # percent of the CPU *request*</code></pre>
+
+<p>Use <code>autoscaling/v2</code>, stable since v1.23. The older <code>autoscaling/v1</code> can only express a single CPU target. The <code>Utilization</code> target is a percentage of the Pods' resource <em>request</em>, not of the node or of the limit. If each <code>checkout</code> Pod requests <code>500m</code> and uses <code>300m</code>, its utilization is 60%. This is why an HPA on CPU or memory utilization requires requests. The controller compares the total usage of all counted Pods with the total of their requests. A Pod with any regular or sidecar container that lacks a request for that resource has no defined utilization, and the HPA takes no action on that metric.</p>
+
+<aside class="note gotcha">
+<p class="note-t">Gotcha: the sidecar without a request</p>
+<p>A logging or proxy sidecar injected by an admission webhook (<a class="xref" href="#ch-20">Chapter 20</a>) often arrives without a CPU request. Your HPA, which worked yesterday, now shows <code>cpu: &lt;unknown&gt;/60%</code>, and <code>kubectl describe hpa</code> reports <code>failed to get cpu utilization: missing request for cpu in container log-shipper of Pod checkout-6c9b7d5f4-7d9fq</code>. Give the sidecar requests through its injection settings, or switch to a <code>ContainerResource</code> metric that looks only at your own container (<a class="xref" href="#c22-metric-types"></a>).</p>
+</aside>
+
+<h3 id="c22-hpa-algorithm">The algorithm</h3>
+
+<p>For each metric, the HPA computes a desired replica count with one formula:</p>
+
+<pre class="code" data-lang="text"><code>desiredReplicas = ceil( currentReplicas × currentMetricValue ÷ targetMetricValue )</code></pre>
+
+<p>The ratio <code>currentMetricValue ÷ targetMetricValue</code> says how far off you are. At 84% average CPU against a 60% target the ratio is 1.4, so six Pods become <code>ceil(6 × 1.4) = ceil(8.4) = 9</code>. At 30% the ratio is 0.5 and six Pods become three. The formula assumes load spreads evenly and that each new Pod takes an equal share. That holds for stateless services behind a Service, and fails for workloads with sticky sessions or long-lived connections that do not rebalance. gRPC over HTTP/2 is the usual offender (<a class="xref" href="#ch-25">Chapter 25</a>).</p>
+
+<p>Before acting, the controller applies a <dfn>tolerance</dfn>: if the ratio is within 10% of 1.0, it does nothing. With a 60% target, any average between 54% and 66% leaves the replica count alone. The tolerance stops the HPA from reacting to normal noise. The cluster-wide default comes from the kube-controller-manager flag <code>--horizontal-pod-autoscaler-tolerance</code> (default <code>0.1</code>). From v1.35 you can also set it per HPA and per direction under <code>spec.behavior.scaleUp.tolerance</code> and <code>spec.behavior.scaleDown.tolerance</code> <span class="ver">v1.35+ beta</span>, enabled by default in v1.36. That matters for large workloads: on a 200-replica Deployment, 10% hides the load of 20 Pods, which is a lot of headroom to leave unused.</p>
+
+<figure class="fig" id="c22-fig-hpa-loop">
+<div class="fig-frame">
+<svg viewBox="0 0 960 432" role="img" aria-label="Eight steps of one HPA sync: read metrics, set aside odd Pods, compute the ratio, check tolerance, compute desired replicas, take the maximum across metrics, apply behavior, clamp to min and max and write the scale subresource, with a worked example from 6 to 9 replicas.">
+  <text class="t-cap" x="28" y="32">Every 15 s, for each HPA</text>
+  <!-- row 1 -->
+  <rect class="d-cp" x="28" y="48" width="208" height="112" rx="8"/>
+  <g class="d-step"><circle cx="52" cy="72" r="10"/><text x="52" y="76">1</text></g>
+  <text class="t-b" x="72" y="77">Read metrics</text>
+  <text class="t-sm" x="48" y="108">usage ÷ request, all Pods</text>
+  <text class="t-sm t-acc" x="48" y="130">6 Pods average 84%</text>
+
+  <rect class="d-cp" x="260" y="48" width="208" height="112" rx="8"/>
+  <g class="d-step"><circle cx="284" cy="72" r="10"/><text x="284" y="76">2</text></g>
+  <text class="t-b" x="304" y="77">Set aside odd Pods</text>
+  <text class="t-sm" x="280" y="108">missing, not ready, failed</text>
+  <text class="t-sm t-acc" x="280" y="130">none this round</text>
+
+  <rect class="d-cp" x="492" y="48" width="208" height="112" rx="8"/>
+  <g class="d-step"><circle cx="516" cy="72" r="10"/><text x="516" y="76">3</text></g>
+  <text class="t-b" x="536" y="77">Compute the ratio</text>
+  <text class="t-sm" x="512" y="108">current ÷ target</text>
+  <text class="t-sm t-acc" x="512" y="130">84% ÷ 60% = 1.40</text>
+
+  <rect class="d-cp" x="724" y="48" width="208" height="112" rx="8"/>
+  <g class="d-step"><circle cx="748" cy="72" r="10"/><text x="748" y="76">4</text></g>
+  <text class="t-b" x="768" y="77">Tolerance check</text>
+  <text class="t-sm" x="744" y="108">skip if |ratio − 1| ≤ 0.1</text>
+  <text class="t-sm t-acc" x="744" y="130">0.40 &gt; 0.1, so act</text>
+
+  <!-- row 2 (right to left) -->
+  <rect class="d-cp" x="724" y="232" width="208" height="112" rx="8"/>
+  <g class="d-step"><circle cx="748" cy="256" r="10"/><text x="748" y="260">5</text></g>
+  <text class="t-b" x="768" y="261">Desired replicas</text>
+  <text class="t-sm" x="744" y="292">ceil(current × ratio)</text>
+  <text class="t-sm t-acc" x="744" y="314">ceil(6 × 1.40) = 9</text>
+
+  <rect class="d-cp" x="492" y="232" width="208" height="112" rx="8"/>
+  <g class="d-step"><circle cx="516" cy="256" r="10"/><text x="516" y="260">6</text></g>
+  <text class="t-b" x="536" y="261">Max across metrics</text>
+  <text class="t-sm" x="512" y="292">cpu wants 9, rps wants 7</text>
+  <text class="t-sm t-acc" x="512" y="314">9 wins</text>
+
+  <rect class="d-cp" x="260" y="232" width="208" height="112" rx="8"/>
+  <g class="d-step"><circle cx="284" cy="256" r="10"/><text x="284" y="260">7</text></g>
+  <text class="t-b" x="304" y="261">Apply behavior</text>
+  <text class="t-sm" x="280" y="292">stabilization window and</text>
+  <text class="t-sm" x="280" y="310">rate policies</text>
+  <text class="t-sm t-acc" x="280" y="330">+4 or +100% allowed: 9 OK</text>
+
+  <rect class="d-cp" x="28" y="232" width="208" height="112" rx="8"/>
+  <g class="d-step"><circle cx="52" cy="256" r="10"/><text x="52" y="260">8</text></g>
+  <text class="t-b" x="72" y="261">Clamp and write</text>
+  <text class="t-sm" x="48" y="292">min 3 ≤ 9 ≤ max 30</text>
+  <text class="t-sm t-acc" x="48" y="314">write /scale: replicas 9</text>
+
+  <rect class="d-box" x="28" y="376" width="208" height="40" rx="6"/>
+  <text class="t-mid" x="132" y="401">Deployment runs 9 Pods</text>
+
+  <!-- arrows -->
+  <line class="d-ln" x1="236" y1="104" x2="256" y2="104" marker-end="url(#ah)"/>
+  <line class="d-ln" x1="468" y1="104" x2="488" y2="104" marker-end="url(#ah)"/>
+  <line class="d-ln" x1="700" y1="104" x2="720" y2="104" marker-end="url(#ah)"/>
+  <line class="d-ln" x1="828" y1="160" x2="828" y2="228" marker-end="url(#ah)"/>
+  <line class="d-ln" x1="724" y1="288" x2="704" y2="288" marker-end="url(#ah)"/>
+  <line class="d-ln" x1="492" y1="288" x2="472" y2="288" marker-end="url(#ah)"/>
+  <line class="d-ln" x1="260" y1="288" x2="240" y2="288" marker-end="url(#ah)"/>
+  <line class="d-ln acc" x1="132" y1="344" x2="132" y2="372" marker-end="url(#ah-acc)"/>
+  <text class="t-sm" x="840" y="200">act</text>
+</svg>
+</div>
+<figcaption>One HPA sync. Steps 1 to 5 run once per metric; step 6 combines them. A Pod count only changes if it survives the tolerance check, the behavior rules and the min/max clamp.</figcaption>
+</figure>
+
+<h3 id="c22-hpa-missing">Missing metrics, unready Pods and the startup spike</h3>
+
+<p>Real Pods are messy. Some have just started, some have no metrics yet, some are shutting down. The controller sorts Pods before it does any maths:</p>
+
+<ul>
+  <li>Pods that are being deleted, and Pods that have failed, are ignored completely.</li>
+  <li>Pods with no metric sample are set aside as <em>missing</em>.</li>
+  <li>For CPU only, Pods that are not yet ready are set aside as <em>unready</em>. A new Pod also counts as unready for its first five minutes (<code>--horizontal-pod-autoscaler-cpu-initialization-period</code>) if its latest CPU sample was taken before it became ready. A second flag, <code>--horizontal-pod-autoscaler-initial-readiness-delay</code> (30 seconds), sets how long after start a ready/unready flap is still treated as startup.</li>
+</ul>
+
+<p>The controller computes the ratio from the remaining Pods. Then, if any Pods were set aside, it repeats the calculation conservatively. If the first answer was "scale up", missing and unready Pods are assumed to use 0% of the target. If the first answer was "scale down", missing Pods are assumed to use exactly 100% of the target. If the second answer reverses the direction, or falls inside the tolerance, nothing happens.</p>
+
+<p>Why so careful? Because of startup spikes. The JVM in <code>payments</code> compiles code and fills caches for its first minute, burning two full cores before it serves a request. Take ten <code>payments</code> Pods: eight ready ones average 90% against a 60% target, and two new ones are at 180% while they warm up. Count everyone and the average is <code>(8 × 90 + 2 × 180) ÷ 10 = 108%</code>, a ratio of 1.8, and the HPA would jump to 18 Pods, each of which would spike again on start. Setting the two warming Pods to 0% gives <code>(8 × 90) ÷ 10 = 72%</code>, a ratio of 1.2 and a much saner 12 Pods.</p>
+
+<p>The same caution applies when scaling down. Suppose eight Pods report 30% against a 60% target and two report nothing. Taken at face value, the ratio is 0.5 and the eight would shrink to four. Assuming the two silent Pods are at 60% gives <code>(8 × 30 + 2 × 60) ÷ 10 = 36%</code>, a ratio of 0.6, and the HPA stops at six. A gap in your metrics pipeline slows scale-down instead of causing a dangerous one.</p>
+
+<aside class="note prod">
+<p class="note-t">In production</p>
+<p>Readiness probes affect autoscaling. A <code>payments</code> Pod that reports ready before its JVM has warmed up gets its startup CPU counted and inflates the scale-up. A Pod that never becomes ready is permanently set aside and dampens scale-up. Make readiness mean "can serve real traffic at normal cost". <a class="xref" href="#ch-23">Chapter 23</a> covers probe design in full.</p>
+</aside>
+
+<h3 id="c22-hpa-multi">Several metrics: the largest answer wins</h3>
+
+<p>An HPA can list several metrics. The controller computes a desired count for each one and uses the largest. Scaling <code>checkout</code> on both CPU and requests per second means whichever resource runs out first drives scale-up, and the HPA only scales down when every metric agrees.</p>
+
+<p>If one metric cannot be read, say Prometheus is down, the HPA still scales up when the readable metrics ask for more Pods, but refuses to scale down. A broken metric can leave you over-provisioned, but never under-provisioned. The <code>ScalingActive</code> condition, covered later in this chapter, tells you when this is happening.</p>
+
+<h3 id="c22-metric-types">Metric types</h3>
+
+<p>Each entry in <code>spec.metrics</code> has one of five types. They differ in which metrics API they query and how the value turns into a replica count.</p>
+
+<div class="tbl-wrap">
+<table>
+<thead><tr><th>Type</th><th>Source API</th><th>Targets</th><th>Example</th></tr></thead>
+<tbody>
+<tr><td><code>Resource</code></td><td><code>metrics.k8s.io</code></td><td><code>Utilization</code> (percent of request) or <code>AverageValue</code></td><td>Average CPU of <code>checkout</code> Pods at 60% of request</td></tr>
+<tr><td><code>ContainerResource</code> <span class="ver">v1.30+</span></td><td><code>metrics.k8s.io</code></td><td>Same as <code>Resource</code>, for one named container</td><td>CPU of the <code>checkout</code> container only, ignoring the sidecar</td></tr>
+<tr><td><code>Pods</code></td><td><code>custom.metrics.k8s.io</code></td><td><code>AverageValue</code> across the target's Pods</td><td>50 HTTP requests per second per Pod</td></tr>
+<tr><td><code>Object</code></td><td><code>custom.metrics.k8s.io</code></td><td><code>Value</code> or <code>AverageValue</code> of one other object's metric</td><td>Requests per second on the <code>storefront</code> Ingress</td></tr>
+<tr><td><code>External</code></td><td><code>external.metrics.k8s.io</code></td><td><code>Value</code> or <code>AverageValue</code>, selected by labels</td><td>Messages waiting in the Service Bus queue <code>email-jobs</code></td></tr>
+</tbody>
+</table>
+</div>
+
+<p>The target type changes the arithmetic. <code>AverageValue</code> divides the metric's total by the target to get a Pod count directly: 1,000 queued messages with a target of 50 per Pod means 20 Pods, whatever the current count. <code>Value</code> treats the metric as a ratio against the current replica count, just like utilization. For queues and request rates, <code>AverageValue</code> is almost always what you mean.</p>
+
+<p>Here is <code>checkout</code> scaled on two signals: its own container's CPU, and requests per second served from Prometheus through the custom metrics API.</p>
+
+<pre class="code" data-lang="yaml" data-title="checkout-hpa-multi.yaml" data-hl="17,24-27"><code>apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: checkout
+  namespace: tidewater
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: checkout
+  minReplicas: 3
+  maxReplicas: 30
+  metrics:
+    - type: ContainerResource
+      containerResource:
+        name: cpu
+        container: checkout       # ignore the sidecar's CPU
+        target:
+          type: Utilization
+          averageUtilization: 60
+    - type: Pods
+      pods:
+        metric:
+          name: http_requests_per_second
+        target:
+          type: AverageValue
+          averageValue: "50"      # each Pod should serve about 50 rps</code></pre>
+
+<p>Where does <code>http_requests_per_second</code> come from? <code>checkout</code> exposes a counter, <code>http_requests_total</code>, that Prometheus scrapes. Prometheus Adapter turns it into a per-Pod rate with a rule like this one in its configuration file:</p>
+
+<pre class="code" data-lang="yaml" data-title="prometheus-adapter-config.yaml"><code>rules:
+  - seriesQuery: 'http_requests_total{namespace!="",pod!=""}'
+    resources:
+      overrides:                       # map Prometheus labels to Kubernetes objects
+        namespace: {resource: "namespace"}
+        pod: {resource: "pod"}
+    name:
+      matches: "^(.*)_total$"
+      as: "${1}_per_second"            # the name the HPA asks for
+    metricsQuery: 'sum(rate(&lt;&lt;.Series&gt;&gt;{&lt;&lt;.LabelMatchers&gt;&gt;}[2m])) by (&lt;&lt;.GroupBy&gt;&gt;)'</code></pre>
+
+<p>When the HPA asks for <code>http_requests_per_second</code> on the <code>checkout</code> Pods, the adapter fills the template with the Pod names, runs the PromQL query and returns one number per Pod. Two details trip people up. First, the <code>[2m]</code> rate window adds its own lag on top of the scrape interval: a spike takes most of two minutes to show fully in the rate. Use the shortest window that still covers several scrapes, typically <code>1m</code> with a 15-second scrape. Second, custom metric values often come back in milli-units, so <code>kubectl</code> may show a current value like <code>48500m</code>, which means 48.5.</p>
+
+<aside class="note deep">
+<p class="note-t">Under the hood: why ratio of sums, not average of ratios</p>
+<p>For <code>Utilization</code> targets the controller adds up the usage of every counted Pod and divides by the sum of their requests. It does not average per-Pod percentages. The difference shows up when Pods have different requests, for example during a rollout that changes requests or when a VPA has resized some Pods but not others. A Pod requesting 1 CPU and using 900m, next to a Pod requesting 250m and using 50m, is at <code>950 ÷ 1250 = 76%</code>, not at the 55% that averaging 90% and 20% would give. The total-based number is the right one: it is what the cluster has actually committed and what is left.</p>
+</aside>

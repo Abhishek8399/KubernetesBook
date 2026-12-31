@@ -1,0 +1,260 @@
+<h2 id="c15-ingress-limits">Where Ingress runs out</h2>
+
+<p>Ingress succeeded because it was small. It describes one thing, hostname and path routing for HTTP, and leaves everything else to the controller. Production needs much more: redirects, rewrites, timeouts, canary weights, header-based routing, body size limits, CORS, client certificate checks and rate limits. Ingress has fields for none of them.</p>
+
+<h3 id="c15-annotations">Annotations: the escape hatch that became the API</h3>
+
+<p>Controllers filled the gap with annotations, free-form strings in <code>metadata</code> that each controller defines and parses for itself. A typical Tidewater Ingress from the ingress-nginx years looked like this:</p>
+
+<pre class="code" data-lang="yaml" data-title="catalog-ingress.yaml (legacy)"><code>apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: catalog
+  namespace: tidewater
+  annotations:
+    nginx.ingress.kubernetes.io/use-regex: "true"
+    nginx.ingress.kubernetes.io/rewrite-target: /$2
+    nginx.ingress.kubernetes.io/proxy-body-size: 8m
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "120"
+    nginx.ingress.kubernetes.io/enable-cors: "true"
+    nginx.ingress.kubernetes.io/limit-rps: "50"
+spec:
+  ingressClassName: public
+  rules:
+    - host: api.tidewater.example
+      http:
+        paths:
+          - path: /catalog(/|$)(.*)
+            pathType: ImplementationSpecific
+            backend:
+              service:
+                name: catalog
+                port:
+                  number: 80</code></pre>
+
+<p>Four problems hide in those six annotations. They are not portable: Traefik, HAProxy, cloud controllers and Envoy-based controllers each use different annotations or custom resources for the same features, so the object only looks standard. The API server cannot validate them, so a typo such as <code>proxy-body-sise</code> is accepted and silently ignored. They mix roles: the application team that owns this object also controls security-relevant proxy behaviour, because Ingress cannot give some settings to the platform team and others to the app team. And the most powerful annotations inject raw proxy configuration. ingress-nginx's <code>configuration-snippet</code> pasted arbitrary nginx directives into the shared proxy, so anyone allowed to create an Ingress could change how the proxy treated every other team's traffic. The project turned snippet annotations off by default in v1.9 for that reason.</p>
+
+<p>Canary releases show the same pattern. ingress-nginx implemented them as a second Ingress object carrying <code>canary</code> and <code>canary-weight</code> annotations, paired with the first by host and path. It worked, and no other controller understood it.</p>
+
+<h3 id="c15-ingress-nginx-retirement">The ingress-nginx retirement</h3>
+
+<p>For most of a decade, the community ingress-nginx controller was the default answer to "how do we get traffic in". Datadog research cited by the Kubernetes Steering and Security Response Committees in January 2026 found it in about half of cloud native environments. It was maintained by a handful of volunteers, and its design, a controller that templates nginx configuration from user-supplied strings, kept producing serious vulnerabilities. In March 2025 a set of flaws called IngressNightmare, the worst being CVE-2025-1974 with a CVSS score of 9.8, let anyone who could reach the controller's admission webhook from the Pod network run code in the controller Pod. That Pod's ServiceAccount could read every Secret in the cluster.</p>
+
+<p>In November 2025 SIG Network and the Security Response Committee announced the project's retirement, with best-effort maintenance until March 2026. That date has passed. There are no more releases of any kind: no bug fixes and no security patches. Existing installations keep running, and that is the danger: nothing breaks on the day support ends, so clusters keep an internet-facing, unpatched proxy until someone looks. Check with cluster-admin rights:</p>
+
+<pre class="term"><code>$ kubectl get pods --all-namespaces --selector app.kubernetes.io/name=ingress-nginx
+NAMESPACE       NAME                                        READY   STATUS    RESTARTS   AGE
+ingress-nginx   ingress-nginx-controller-5b8f6c7d4f-qx2lm   1/1     Running   0          212d</code></pre>
+
+<p>Two similar names cause confusion. The retired project is the community <em>ingress-nginx</em>. The <em>NGINX Ingress Controller</em> from F5 is a separate, commercially backed project that is still maintained. It uses different annotations, so it is not a drop-in replacement either. Your options, in order of preference:</p>
+
+<ul>
+<li><strong>Gateway API</strong> with a maintained implementation. The Kubernetes project, Google and Microsoft all point here, and the rest of this chapter shows how.</li>
+<li><strong>Another Ingress controller</strong>, if you must keep Ingress objects for a while: Traefik, HAProxy, F5 NGINX or your cloud's controller. You still rewrite every annotation, because none of them reads ingress-nginx's.</li>
+<li><strong>On AKS</strong>, the managed NGINX inside the application routing add-on received critical security patches from Microsoft only until November 2026. Its successor is the add-on's Gateway API mode (<a class="xref" href="#c15-clouds"></a>).</li>
+</ul>
+
+<aside class="note prod">
+<p class="note-t">In production: inventory before you migrate</p>
+<p>Count which annotations your cluster actually uses before you pick a replacement: <code>kubectl get ingress -A -o json | jq -r '.items[].metadata.annotations // {} | keys[]' | sort | uniq -c | sort -rn</code>. Host, path, TLS, timeouts, rewrites and canaries map cleanly onto Gateway API. Snippets, custom Lua and authentication annotations do not, and they decide how long the migration takes. Plan those first.</p>
+</aside>
+
+<h2 id="c15-gateway-model">Gateway API: roles, classes and Gateways</h2>
+
+<p><dfn>Gateway API</dfn> is a family of CRDs, owned by SIG Network, for configuring traffic routing into and within a cluster. It reached v1.0 in October 2023 and ships on its own schedule, independent of Kubernetes releases: v1.5 in February 2026, v1.6 in June 2026 and v1.7 in October 2026, the latest minor release at the time of writing. Because it is a set of CRDs, the API is not built into the API server. Someone must install the CRDs, and your implementation must support the version installed. Recent releases need Kubernetes v1.30 or later.</p>
+
+<p>Each release ships two bundles. The <dfn>Standard channel</dfn> holds only resources and fields that have graduated to GA and carry the usual Kubernetes compatibility promise. The <dfn>Experimental channel</dfn> adds features still being designed, which can change or disappear. Since v1.6, new experimental resources live in a separate API group, <code>gateway.networking.x-k8s.io</code>, with an <code>X</code> prefix on their names (such as <code>XBackend</code>), so they cannot be mistaken for stable ones. Run the Standard channel in production unless you need one specific experimental feature and accept managing its upgrades by hand.</p>
+
+<h3 id="c15-roles">Designed around roles</h3>
+
+<p>Gateway API starts from the observation that three different people touch traffic configuration, and Ingress forced them to share one object. The specification names them:</p>
+
+<ul>
+<li>The <strong>infrastructure provider</strong> supplies the load balancing technology: a cloud service such as Azure Application Gateway for Containers, or the team that installs Envoy Gateway or Istio. It owns GatewayClasses.</li>
+<li>The <strong>cluster operator</strong>, usually the platform team, owns Gateways: which ports, hostnames and certificates exist, and which namespaces may attach routes to each.</li>
+<li>The <strong>application developer</strong> owns routes in their own namespace: which paths go to which Services, with which rewrites, weights and timeouts.</li>
+</ul>
+
+<figure class="fig" id="c15-fig-gateway-roles">
+<div class="fig-frame">
+<svg viewBox="0 0 960 520" role="img" aria-label="A GatewayClass at the top is referenced by the Gateway tidewater-gw in namespace ingress. Two HTTPRoutes in namespace tidewater attach to the Gateway's https listener and send traffic to their Services. An HTTPRoute in namespace sandbox is rejected because the listener does not allow its namespace.">
+  <text class="t-cap" x="24" y="56">Infrastructure provider</text>
+  <text class="t-cap" x="24" y="214">Cluster operator</text>
+  <text class="t-cap" x="24" y="412">App developers</text>
+
+  <rect class="d-cp" x="376" y="24" width="224" height="56" rx="8"/>
+  <text class="t-b t-mid" x="488" y="48">GatewayClass eg</text>
+  <text class="t-sm t-mid" x="488" y="68">implemented by Envoy Gateway</text>
+  <line class="d-ln" x1="488" y1="156" x2="488" y2="84" marker-end="url(#ah)"/>
+  <text class="t-sm" x="500" y="104">gatewayClassName</text>
+
+  <rect class="d-zone" x="232" y="120" width="512" height="160" rx="10"/>
+  <text class="t-cap" x="248" y="140">namespace ingress</text>
+  <rect class="d-net" x="256" y="156" width="464" height="108" rx="8"/>
+  <text class="t-b t-mid" x="488" y="180">Gateway tidewater-gw</text>
+  <rect class="d-box" x="280" y="196" width="264" height="52" rx="6"/>
+  <text class="t-b t-mid" x="412" y="218">listener https :443</text>
+  <text class="t-sm t-mid" x="412" y="236">routes from: Selector</text>
+  <rect class="d-box" x="560" y="196" width="136" height="52" rx="6"/>
+  <text class="t-b t-mid" x="628" y="218">http :80</text>
+  <text class="t-sm t-mid" x="628" y="236">from: Same</text>
+
+  <rect class="d-zone" x="232" y="320" width="488" height="184" rx="10"/>
+  <text class="t-cap" x="248" y="340">namespace tidewater</text>
+  <rect class="d-zone" x="744" y="320" width="192" height="184" rx="10"/>
+  <text class="t-cap" x="760" y="488">namespace sandbox</text>
+
+  <line class="d-ln acc" x1="416" y1="360" x2="416" y2="252" marker-end="url(#ah-acc)"/>
+  <line class="d-ln acc" x1="520" y1="360" x2="520" y2="252" marker-end="url(#ah-acc)"/>
+  <text class="t-sm t-acc t-end" x="404" y="304">sectionName: https</text>
+
+  <rect class="d-box" x="256" y="360" width="200" height="56" rx="8"/>
+  <text class="t-b t-mid" x="356" y="384">HTTPRoute storefront</text>
+  <text class="t-sm t-mid" x="356" y="404">shop.tidewater.example</text>
+  <rect class="d-box" x="496" y="360" width="200" height="56" rx="8"/>
+  <text class="t-b t-mid" x="596" y="384">HTTPRoute checkout</text>
+  <text class="t-sm t-mid" x="596" y="404">api.tidewater.example</text>
+
+  <line class="d-ln" x1="356" y1="416" x2="356" y2="444" marker-end="url(#ah)"/>
+  <text class="t-sm" x="368" y="436">backendRefs</text>
+  <line class="d-ln" x1="596" y1="416" x2="596" y2="444" marker-end="url(#ah)"/>
+  <rect class="d-net" x="256" y="448" width="200" height="40" rx="6"/>
+  <text class="t-mono t-mid" x="356" y="473">storefront:80</text>
+  <rect class="d-net" x="496" y="448" width="200" height="40" rx="6"/>
+  <text class="t-mono t-mid" x="596" y="473">checkout:80</text>
+
+  <rect class="d-bad" x="760" y="360" width="160" height="56" rx="8"/>
+  <text class="t-b t-mid" x="840" y="384">HTTPRoute promo</text>
+  <text class="t-sm t-bad t-mid" x="840" y="404">Accepted: False</text>
+  <path class="d-ln bad dash" d="M840 360 V212 H724" marker-end="url(#ah-bad)"/>
+  <text class="t-sm t-bad t-end" x="828" y="304">NotAllowedByListeners</text>
+</svg>
+</div>
+<figcaption>Each role owns one layer. The provider supplies the GatewayClass, the platform team runs the Gateway and decides which namespaces may attach to each listener, and app teams attach routes from their own namespaces. A route from a namespace the listener does not allow is rejected, and its status says why.</figcaption>
+</figure>
+
+<aside class="note analogy">
+<p class="note-t">Think of it like this</p>
+<p>Gateway API works like an airport. The aviation authority certifies which kinds of terminal can be built (GatewayClass). A terminal operator runs one terminal, owns its doors and security, and decides which airlines may use which gates (Gateway and its listeners). Each airline runs its own check-in desks and decides which flights leave from its gates (routes). An airline cannot open a door in the terminal wall, and the terminal operator does not schedule anyone's flights.</p>
+</aside>
+
+<div class="tbl-wrap">
+<table>
+<thead><tr><th></th><th>Ingress</th><th>Gateway API</th></tr></thead>
+<tbody>
+<tr><td>Who owns what</td><td>One object, one owner</td><td>Split by role across GatewayClass, Gateway and routes</td></tr>
+<tr><td>Protocols</td><td>HTTP and HTTPS</td><td>HTTP, HTTPS, gRPC, TLS, TCP, UDP</td></tr>
+<tr><td>Header, method, query matching</td><td>Annotations</td><td>Standard fields</td></tr>
+<tr><td>Splits, mirrors, rewrites, redirects, timeouts</td><td>Annotations</td><td>Standard fields</td></tr>
+<tr><td>Cross-namespace references</td><td>Not possible</td><td>Possible with explicit consent</td></tr>
+<tr><td>Status</td><td>A load balancer address</td><td>Conditions with reasons, per route and per listener</td></tr>
+<tr><td>Extensions</td><td>Annotations</td><td>Typed policy resources and filters</td></tr>
+<tr><td>Development</td><td>Frozen</td><td>Active</td></tr>
+</tbody>
+</table>
+</div>
+
+<h3 id="c15-gatewayclass">GatewayClass</h3>
+
+<p>A <dfn>GatewayClass</dfn> is a cluster-scoped object that names a kind of Gateway and the controller that implements it, the same job IngressClass does for Ingress. Implementations usually create one when you install them.</p>
+
+<pre class="code" data-lang="yaml" data-title="gatewayclass-eg.yaml"><code>apiVersion: gateway.networking.k8s.io/v1
+kind: GatewayClass
+metadata:
+  name: eg
+spec:
+  controllerName: gateway.envoyproxy.io/gatewayclass-controller
+  description: Envoy Gateway, one Envoy Deployment per Gateway</code></pre>
+
+<p><code>controllerName</code> is immutable, and it is how a controller recognises the classes it owns. An optional <code>parametersRef</code> points at an implementation-specific object holding defaults for every Gateway of the class, such as Envoy Gateway's <code>EnvoyProxy</code> resource, which sets replica counts and Service settings. A controller that claims a class sets the class's <code>Accepted</code> condition to True. Since Gateway API v1.4 it also lists the features it supports in <code>status.supportedFeatures</code>, so you can check before you write a route that depends on, say, request mirroring.</p>
+
+<pre class="term"><code>$ kubectl get gatewayclass
+NAME   CONTROLLER                                      ACCEPTED   AGE
+eg     gateway.envoyproxy.io/gatewayclass-controller   True       14d</code></pre>
+
+<h3 id="c15-gateway">Gateways and listeners</h3>
+
+<p>A <dfn>Gateway</dfn> requests a traffic entry point: a set of addresses and the ports, protocols and hostnames to accept on them. For most implementations one Gateway means one real load balancer. Envoy Gateway creates a dedicated Envoy Deployment and a Service of type LoadBalancer for each Gateway; Azure Application Gateway for Containers creates a frontend with its own address. Tidewater's platform team runs one shared Gateway for public traffic:</p>
+
+<pre class="code" data-lang="yaml" data-title="tidewater-gw.yaml"><code>apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: tidewater-gw
+  namespace: ingress
+spec:
+  gatewayClassName: eg
+  listeners:
+    - name: http
+      protocol: HTTP
+      port: 80
+      hostname: "*.tidewater.example"
+      allowedRoutes:
+        namespaces:
+          from: Same               # only the platform's redirect route
+    - name: https
+      protocol: HTTPS
+      port: 443
+      hostname: "*.tidewater.example"
+      tls:
+        mode: Terminate            # the default for HTTPS listeners
+        certificateRefs:
+          - kind: Secret
+            name: tidewater-wildcard-tls
+      allowedRoutes:
+        namespaces:
+          from: Selector
+          selector:
+            matchLabels:
+              tidewater.example/public-gateway: allowed
+        kinds:
+          - kind: HTTPRoute
+          - kind: GRPCRoute</code></pre>
+
+<p>A <dfn>listener</dfn> is one port, protocol and optional hostname on which the Gateway accepts traffic. Its fields:</p>
+
+<dl class="kv">
+  <dt>name</dt><dd>Unique within the Gateway. Routes use it as <code>sectionName</code> to attach to this listener only.</dd>
+  <dt>protocol, port</dt><dd><code>HTTP</code>, <code>HTTPS</code>, <code>TLS</code>, <code>TCP</code> or <code>UDP</code>, on a port. Several listeners can share a port if their hostnames differ.</dd>
+  <dt>hostname</dt><dd>Matched against the Host header for HTTP and against SNI for TLS. A leading <code>*.</code> is a suffix match over any number of labels: <code>*.tidewater.example</code> matches <code>shop.tidewater.example</code> and <code>a.b.tidewater.example</code>, but not <code>tidewater.example</code>. This differs from Ingress wildcards, which match one label.</dd>
+  <dt>tls</dt><dd><code>mode: Terminate</code> decrypts at the Gateway with the Secrets in <code>certificateRefs</code>; HTTPS listeners must terminate. <code>mode: Passthrough</code> forwards the encrypted stream, chosen by SNI, to a TLSRoute backend.</dd>
+  <dt>allowedRoutes</dt><dd>Which namespaces may attach routes: <code>Same</code> (the default), <code>All</code>, or <code>Selector</code> with a namespace label selector. <code>kinds</code> limits which route types may attach.</dd>
+</dl>
+
+<p>Two Gateway-level fields are also worth knowing. <code>spec.addresses</code> asks for specific addresses, such as a static public IP you already own, where the implementation supports it. <code>spec.infrastructure</code> carries labels and annotations that the implementation copies onto the resources it creates. That is how you pass a cloud load balancer annotation, such as the AKS internal load balancer annotation from Chapter 13, through to the generated Service.</p>
+
+<p>The controller reports back through status conditions. <code>Accepted</code> means the configuration is valid and the controller took it. <code>Programmed</code> means the data plane is configured and ready for traffic, and <code>status.addresses</code> holds the address clients should use. Each listener has its own conditions and an <code>attachedRoutes</code> count, the quickest way to see whether routes landed where you meant.</p>
+
+<pre class="term"><code>$ kubectl get gateway -n ingress
+NAME           CLASS   ADDRESS         PROGRAMMED   AGE
+tidewater-gw   eg      198.51.100.24   True         14d
+$ kubectl get gateway tidewater-gw -n ingress \
+    -o jsonpath='{range .status.listeners[*]}{.name}{"\t"}{.attachedRoutes}{"\n"}{end}'
+http	1
+https	4</code></pre>
+
+<h3 id="c15-listenerset">ListenerSet: listeners owned by app teams</h3>
+
+<p>One shared Gateway has a scaling problem. Every new hostname with its own certificate means a change to the platform team's Gateway, and one Gateway holds at most 64 listeners. A <dfn>ListenerSet</dfn>, Standard since <span class="ver">Gateway API v1.5</span>, lets a team define listeners in its own namespace and attach them to a shared Gateway, which merges them in. The Gateway must opt in through <code>spec.allowedListeners</code>, so the platform team still decides which namespaces may add listeners.</p>
+
+<pre class="code" data-lang="yaml" data-title="partners-listenerset.yaml"><code>apiVersion: gateway.networking.k8s.io/v1
+kind: ListenerSet
+metadata:
+  name: partners
+  namespace: tidewater
+spec:
+  parentRef:
+    name: tidewater-gw
+    namespace: ingress
+  listeners:
+    - name: https-partners
+      protocol: HTTPS
+      port: 443
+      hostname: partners.tidewater.example
+      tls:
+        certificateRefs:
+          - name: partners-tls</code></pre>
+
+<aside class="note prod">
+<p class="note-t">In production: one owner for the CRDs</p>
+<p>Gateway API CRDs are cluster-wide, and several implementations bundle them in their Helm charts. Two charts that each install a different CRD version will fight, and a downgrade can strip fields that another controller relies on. Pick one owner, usually the platform team's GitOps repository, install the Standard channel bundle from there, and turn off CRD installation in every implementation's chart. Each CRD records its bundle in the <code>gateway.networking.k8s.io/bundle-version</code> and <code>gateway.networking.k8s.io/channel</code> annotations. On AKS, the managed Gateway API installation (<code>az aks update --enable-gateway-api</code>) owns and upgrades the Standard CRDs for you.</p>
+</aside>

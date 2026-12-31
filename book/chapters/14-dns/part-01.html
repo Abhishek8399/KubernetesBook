@@ -1,0 +1,30 @@
+<h2 id="c14-expand">What the caller asks</h2>
+
+<p>Inside a Pod in shop, the short name <code>checkout</code> often expands first to <code>checkout.shop.svc.cluster.local</code>. From finance the same short word points into finance. Use <code>checkout.shop</code> for a cross-namespace call in common configurations. Read the Pod’s search list because the cluster suffix can differ.</p>
+
+<pre class="code" data-lang="text"><code>search shop.svc.cluster.local svc.cluster.local cluster.local
+nameserver 10.96.0.10
+options ndots:5</code></pre>
+
+<p>This illustrative resolver tries search suffixes first for names with fewer than five dots under common resolver behavior. A public name such as <code>pay.example.com</code> can generate several negative queries before the real query. IPv4 and IPv6 lookups may multiply the traffic. An absolute name ending in a dot avoids suffix expansion for many resolvers. Test client behavior, TLS and HTTP host handling before changing application URLs.</p>
+
+<h2 id="c14-observe">Ask from the affected Pod</h2>
+
+<pre class="code" data-lang="bash"><code>kubectl -n shop exec POD -- cat /etc/resolv.conf
+kubectl -n shop exec POD -- getent hosts checkout
+kubectl -n kube-system get svc kube-dns
+kubectl -n kube-system get endpointslices -l kubernetes.io/service-name=kube-dns</code></pre>
+
+<p>Replace POD. Minimal images may have neither utility. Use an approved diagnostic workload with equivalent DNS and policy settings. A debug tool may use a different resolver from the application. Compare the actual app’s timings. Managed clusters can use a local DNS cache or different Service names.</p>
+
+<h2 id="c14-response">Interpret the reply</h2>
+
+<p>NXDOMAIN means the queried name does not exist according to that answer. Check the exact expanded name and negative caching. SERVFAIL means the resolver could not complete the request. Compare cluster names with external names to isolate upstream forwarding. A timeout means the client saw no timely answer. Check policy for both UDP and TCP 53, packet drops, resolver saturation and node locality.</p>
+
+<aside class="note lab"><p class="note-t">Try it</p><p>Compare a short Service name, its absolute name and an external name from two affected nodes. If only public names fail across both, inspect CoreDNS forwarding and upstream reachability. If every name fails on one node, investigate its local path first.</p></aside>
+
+<div class="recap"><p class="note-t">Keep this in mind</p><p>Measure lookup time separately from connect and TLS time. A five-second pause suggests a timer, but only evidence locates it.</p></div>
+
+<div class="quiz"><p class="note-t">Check your reasoning</p><details><summary>Why can a lookup return a Pod IP that just disappeared?</summary><p>Headless discovery and client caches can outlive an endpoint change. Compare current slices, TTLs and client refresh behavior.</p></details></div>
+
+<p class="deeper"><a href="https://kubernetes.io/docs/concepts/services-networking/dns-pod-service/">Go deeper · DNS in Kubernetes</a></p>

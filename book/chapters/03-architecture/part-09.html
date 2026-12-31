@@ -1,0 +1,116 @@
+<h2 id="c03-managed">Managed control planes: AKS, EKS and GKE</h2>
+
+<p>On a managed service, the provider runs the whole control plane for you: API servers, etcd, scheduler, controller manager and cloud controller manager. You get an API endpoint and a set of nodes. The provider patches, scales and backs up the control plane, and you never log on to it. Everything in this chapter still happens; you just cannot see half of it.</p>
+
+<h3 id="c03-managed-visibility">What you can and cannot see</h3>
+
+<div class="tbl-wrap">
+<table>
+<thead><tr><th>Item</th><th>Self-managed (kubeadm)</th><th>Managed (AKS, EKS, GKE)</th></tr></thead>
+<tbody>
+<tr><td>Control plane machines</td><td>Yours to patch, back up and secure</td><td>Hidden; the provider operates them</td></tr>
+<tr><td>Control plane Pods in <code>kube-system</code></td><td>Visible as mirror Pods</td><td>Absent</td></tr>
+<tr><td>etcd</td><td>Direct access, snapshots, defragmentation</td><td>No access; the provider backs it up</td></tr>
+<tr><td>Component flags</td><td>Any flag you like</td><td>Only the settings the provider exposes</td></tr>
+<tr><td>Control plane logs</td><td>Files and journald on the machines</td><td>Exported through the provider's diagnostics</td></tr>
+<tr><td>Upgrades</td><td>You run them</td><td>You choose or schedule them; the provider performs them</td></tr>
+<tr><td>Nodes, add-ons, workloads</td><td>Yours</td><td>Still yours</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Compare the lab's <code>kube-system</code> with an AKS cluster's. The control plane Pods are gone; what remains are node agents and add-ons:</p>
+
+<pre class="term"><code>$ kubectl get pods -n kube-system
+NAME                                 READY   STATUS    RESTARTS   AGE
+azure-cns-7xk2p                      1/1     Running   0          6d
+cloud-node-manager-5wq9t             1/1     Running   0          6d
+coredns-6f776c8fb5-hk2xq             1/1     Running   0          6d
+coredns-6f776c8fb5-r7bnm             1/1     Running   0          6d
+csi-azuredisk-node-8d4kd             3/3     Running   0          6d
+csi-azurefile-node-xm2ql             3/3     Running   0          6d
+konnectivity-agent-7d9c5b6f4-2lqzp   1/1     Running   0          6d
+konnectivity-agent-7d9c5b6f4-tz8vw   1/1     Running   0          6d
+kube-proxy-9vhnc                     1/1     Running   0          6d
+metrics-server-7b685846d6-4mfdx      2/2     Running   0          6d</code></pre>
+
+<p>One entry needs explaining. A managed control plane lives in the provider's network, not yours, so the API server often cannot open connections to your kubelets on port 10250. <dfn>Konnectivity</dfn> solves this: an agent running on your nodes opens an outbound tunnel to the control plane, and the API server sends its exec, logs and port-forward traffic back through that tunnel. This is the one reverse arrow in <a class="xref" href="#c03-fig-cluster-map"></a>, carried inside a connection your nodes opened.</p>
+
+<aside class="note debug">
+<p class="note-t">Debug it: kubectl get works, kubectl logs does not</p>
+<p><strong>Symptom:</strong> on a managed cluster, <code>kubectl get pods</code> works, but <code>kubectl logs</code>, <code>exec</code> and <code>port-forward</code> fail with an error that begins <code>error dialing backend</code>. <strong>Check:</strong> <code>kubectl get pods -n kube-system | grep konnectivity</code> and the agents' logs; then any firewall, network security group or route-table change between your nodes and the API server address. <strong>Interpret:</strong> <code>get</code> uses the normal client-to-API-server path, while <code>logs</code> and <code>exec</code> need the API-server-to-kubelet path, which on AKS runs through the Konnectivity tunnel. Agents that are crashing, or egress rules that block them, break only the second path. Fix the agents or the egress rule, not the application.</p>
+</aside>
+
+<h3 id="c03-managed-tiers">Tiers and SLAs</h3>
+
+<p>Every provider sells the control plane in tiers that differ in financially backed availability (the <dfn>SLA</dfn>, service level agreement) and in scale. The figures below are current as of late 2026; check the provider's page before you commit to a design.</p>
+
+<div class="tbl-wrap">
+<table>
+<thead><tr><th>Offering</th><th>API server SLA</th><th>What you get</th></tr></thead>
+<tbody>
+<tr><td>AKS Free</td><td>None (best effort)</td><td>For development and test; recommended below 10 nodes, supports up to 1,000</td></tr>
+<tr><td>AKS Standard</td><td>99.95% with availability zones, 99.9% without</td><td>Production tier; up to 5,000 nodes; preconfigured for AKS Automatic</td></tr>
+<tr><td>AKS Premium</td><td>Same as Standard</td><td>Standard plus Long-Term Support: 24 months of support per Kubernetes version</td></tr>
+<tr><td>EKS standard control plane</td><td>99.95%</td><td>Scales automatically with load</td></tr>
+<tr><td>EKS Provisioned Control Plane</td><td>99.99%</td><td>Pre-sized capacity tiers (XL to 8XL) for predictable API performance</td></tr>
+<tr><td>GKE zonal cluster</td><td>99.5%</td><td>One control plane in one zone</td></tr>
+<tr><td>GKE regional or Autopilot</td><td>99.95%</td><td>Control plane replicated across zones in the region</td></tr>
+</tbody>
+</table>
+</div>
+
+<aside class="note cloud">
+<p class="note-t">On AKS, EKS and GKE</p>
+<p>On AKS, the Standard and Premium tiers spread the control plane across zones automatically in regions that have them. Control plane logs reach you only if you create a diagnostic setting that sends categories such as <code>kube-apiserver</code>, <code>kube-audit-admin</code>, <code>kube-controller-manager</code> and <code>kube-scheduler</code> to a Log Analytics workspace; without one, those logs are gone when you need them. You can reach the API server through a public endpoint (optionally limited to authorized IP ranges), a private cluster endpoint, or API Server VNet Integration (<a class="xref" href="#ch-26">Chapter 26</a>). EKS exports control plane logs to CloudWatch when you enable logging per component, and GKE sends them to Cloud Logging.</p>
+</aside>
+
+<aside class="note prod">
+<p class="note-t">In production</p>
+<p>Run every production AKS cluster on the Standard tier or higher; the Free tier has no SLA and is sized for small clusters. Turn on control plane diagnostic logs on day one, because audit logs cannot be collected after an incident. And remember what "managed" does not cover: a runaway controller or a script hammering LIST can still overload a managed API server, and the 429 responses land on your pipelines and your controllers. The provider runs the control plane; you are still its heaviest user.</p>
+</aside>
+
+<div class="recap">
+<p class="note-t">Chapter recap</p>
+<ul>
+<li>A cluster is a control plane that decides and nodes that do the work. The data plane, your Pods and their network paths, is what serves customers.</li>
+<li>Hub and spoke: every component talks only to the API server, and only the API server talks to etcd.</li>
+<li>Every write passes the same gates in order: authentication, API Priority and Fairness, authorization, mutating admission, schema validation, validating admission, storage. Each gate has its own rejection.</li>
+<li>The API server is stateless and scales horizontally; its watch cache turns one etcd watch into thousands of client watches.</li>
+<li>etcd is a strongly consistent key-value store; its revision is every object's <code>resourceVersion</code>. Raft commits a write once a majority has it on disk, so disk latency is inside every change.</li>
+<li>Quorum is <code>floor(n/2)+1</code>. Run three or five members, never two or four.</li>
+<li>The scheduler only writes bindings, using requests rather than usage. It never talks to nodes.</li>
+<li>The controller manager runs more than thirty independent loops that share caches; they never call each other, and work moves between them as object changes. The cloud controller manager connects nodes, routes and load balancers to the cloud.</li>
+<li>Controllers are level-triggered: list, watch, keep an informer cache, queue keys, and reconcile idempotently.</li>
+<li>The kubelet turns Pod specs into containers through CRI, runs probes and reports status. Static Pods let it run the control plane itself.</li>
+<li>Nodes renew a Lease every 10 seconds. A silent node goes <code>Unknown</code> after 50 seconds and its Pods are evicted after a 300-second toleration, about six minutes in total.</li>
+<li>One <code>kubectl apply</code> crosses fourteen hops. When it stalls, the last object written tells you which component is broken.</li>
+<li>HA means three etcd members across zones, API servers behind a load balancer that checks <code>/readyz</code>, and Lease-based leader election for the scheduler and controller managers.</li>
+<li>When the control plane is down, the data plane keeps serving but nothing heals. Managed services hide the control plane; choose a tier with an SLA for production.</li>
+</ul>
+</div>
+
+<div class="quiz">
+<p class="note-t">Check yourself</p>
+<details><summary>A colleague says "the scheduler tells the kubelet to start the Pod". What is wrong with that sentence?</summary><p>The scheduler never contacts a kubelet. It writes a Binding to the API server, which sets the Pod's <code>spec.nodeName</code>. The kubelet on that node, which watches for Pods with its own name, sees the change and starts the Pod. All communication goes through the API server.</p></details>
+<details><summary>Your etcd cluster has four members, two in each of two data centers. The link between the data centers fails. What happens, and what would you change?</summary><p>Each side has two of four members, below the quorum of three, so neither side can elect a leader. All writes and consistent reads stop and the API server effectively goes down, while running workloads keep serving. Use three or five members spread over three failure domains, for example a small third site or zone, so one side of any split still holds a majority.</p></details>
+<details><summary>All API servers of a self-managed cluster crash at 14:00. Which still work: (a) existing checkout Pods serving traffic, (b) a crashed checkout container being restarted, (c) Pods from a failed node being rescheduled, (d) <code>kubectl rollout restart</code>?</summary><p>(a) Yes, the data plane works from local state. (b) Yes, the kubelet restarts containers locally according to <code>restartPolicy</code>. (c) No, rescheduling needs the controller manager and scheduler, which work only through the API server. (d) No, every <code>kubectl</code> command needs the API server.</p></details>
+<details><summary>New Pods sit in Pending, and <code>kubectl describe pod</code> shows no events at all. Name two causes and how to tell them apart.</summary><p>Either no scheduler is running (check the scheduler Pod and the <code>kube-scheduler</code> Lease's <code>renewTime</code>), or the Pod names a scheduler that does not exist (check <code>spec.schedulerName</code>). A scheduler that ran and failed would have written a <code>FailedScheduling</code> event, but events can expire or be lost. Check scheduler activity before concluding nobody looked.</p></details>
+<details><summary>A node loses power at 10:00:00. With default settings, when does it turn NotReady, when are its Deployment Pods replaced, and what happens to traffic in between?</summary><p>It turns NotReady (Ready=Unknown) at about 10:00:50, when the node lifecycle controller sees a heartbeat older than 50 seconds. The 300-second default tolerations expire at about 10:05:50, and the Pods are evicted and replaced. Until about 10:00:50, Services still send a share of new connections to the dead Pods, which fail; after that the Pods normally cease to be ready endpoints, but capacity stays reduced until the replacements are ready.</p></details>
+<details><summary>Why does kube-controller-manager run more than thirty controllers in one process instead of thirty separate Deployments?</summary><p>Efficiency, not coupling. One process shares one informer cache per resource type, so thirty controllers that care about Pods cost one watch and one copy in memory, with fewer API connections and one thing to deploy. The controllers remain independent and coordinate only through objects in the API.</p></details>
+<details><summary>Your team proposes going from one control plane node to two "for high availability" with kubeadm's default topology. What do you say?</summary><p>No. With stacked etcd, two control plane nodes mean two etcd members, quorum two, zero failures tolerated, and twice as many machines that can stop the cluster. Go straight to three nodes, ideally in three failure domains.</p></details>
+<details><summary>On AKS, <code>kubectl get pods</code> works but <code>kubectl logs</code> fails with "error dialing backend". Where do you look first?</summary><p>At the API-server-to-kubelet path, which on AKS runs through the Konnectivity tunnel: check that the <code>konnectivity-agent</code> Pods are running and healthy, then check recent firewall, NSG or route changes between the nodes and the API server. <code>get</code> works because it uses only the normal client-to-API-server path.</p></details>
+<details><summary>A Deployment shows <code>READY 0/3</code> and <code>kubectl get rs</code> returns nothing for it. Which component do you suspect, and why?</summary><p>The controller manager, specifically the Deployment controller. The Deployment object was stored, so the API server and etcd worked, but the next link (creating a ReplicaSet) never happened. Check the <code>kube-controller-manager</code> Lease and its logs on self-managed clusters; on a managed cluster, check the provider's health status. Also confirm the Deployment is not paused.</p></details>
+</div>
+
+<div class="deeper">
+<p class="note-t">Go deeper</p>
+<ul>
+<li><a href="https://kubernetes.io/docs/concepts/architecture/">Kubernetes docs: Cluster Architecture</a></li>
+<li><a href="https://kubernetes.io/docs/concepts/overview/components/">Kubernetes docs: Kubernetes Components</a></li>
+<li><a href="https://kubernetes.io/docs/setup/production-environment/tools/kubeadm/ha-topology/">Kubernetes docs: Options for Highly Available Topology</a></li>
+<li><a href="https://kubernetes.io/docs/concepts/architecture/leases/">Kubernetes docs: Leases</a></li>
+<li><a href="https://raft.github.io/">The Raft Consensus Algorithm: paper, visualization and talks</a></li>
+<li><a href="https://learn.microsoft.com/azure/aks/free-standard-pricing-tiers">Microsoft Learn: AKS Free, Standard and Premium pricing tiers</a></li>
+</ul>
+</div>

@@ -1,0 +1,41 @@
+<h2 id="c01-kitchen">Three copies of checkout</h2>
+
+<p>Tidewater sells shoes. Its checkout program accepts a basket and records an order. Run the program once and you have one process, a running copy of the code. Stop the machine and the shop can still display shoes, but it cannot sell any.</p>
+
+<p>Suppose one copy can handle 40 orders per second before customers notice a delay. At peak the shop gets 70. Two copies can cope, just barely. The team runs three so that losing one still leaves room for 80 orders per second. That arithmetic only works if the surviving copies can reach the database and the traffic reaches both of them.</p>
+
+<p>Put all three copies on one machine and you have protected against one process crashing. Pull the power cable and all three disappear. A failure domain is a group of things that can fail together. Count those groups before counting copies.</p>
+
+<h2 id="c01-names">Six words for the first day</h2>
+
+<p>A node is a computer. A cluster is a group of computers managed together. A container packages a running process with a particular view of files and resources. A Pod is the unit Kubernetes places on a node. For now, imagine one checkout container inside each Pod.</p>
+
+<p>A Deployment is a durable instruction to maintain copies of a Pod template and manage changes to it. A Service gives callers a stable address while individual copies come and go. The software making cluster decisions is the control plane. The machines carrying your application traffic form the working part of the data plane.</p>
+
+<figure class="fig" id="c01-fig-7"><div class="fig-frame"><svg viewBox="0 0 618 108" role="img" aria-label="A controller compares the goal with what it sees. After a change it checks again."><rect class="d-cp" x="10" y="16" width="176" height="76" rx="10"/><text x="98" y="49" text-anchor="middle" class="t-h">Desired</text><text x="98" y="70" text-anchor="middle" class="t-sm">3 checkout Pods</text><path class="d-ln" d="M188 54h29" marker-end="url(#ah)"/><rect class="d-store" x="221" y="16" width="176" height="76" rx="10"/><text x="309" y="49" text-anchor="middle" class="t-h">Observed</text><text x="309" y="70" text-anchor="middle" class="t-sm">2 still exist</text><path class="d-ln" d="M399 54h29" marker-end="url(#ah)"/><rect class="d-pod" x="432" y="16" width="176" height="76" rx="10"/><text x="520" y="49" text-anchor="middle" class="t-h">Action</text><text x="520" y="70" text-anchor="middle" class="t-sm">Create 1 Pod</text></svg></div><figcaption>A controller compares the goal with what it sees. After a change it checks again.</figcaption></figure>
+
+<h2 id="c01-loop">The difference between a request and a result</h2>
+
+<p>Imagine sending a text saying “start one more copy.” Your phone loses signal. If you send it twice you may get two extra copies. Instead write “keep three copies running” on a shared board. A supervisor can read that sentence a hundred times without asking for a hundred servers. This repeated work of narrowing the gap is reconciliation.</p>
+
+<p>Kubernetes has many supervisors called controllers. A Deployment manages a ReplicaSet, which in turn manages Pods. A scheduler picks a node for a new Pod. A node agent called the kubelet gets the containers running. These steps take time. A successful API response means the instruction was accepted. It may still be impossible to carry out.</p>
+
+<p>On a whiteboard, give each of three machines one seat. Fill all three and cross out a machine. The supervisor can request another copy. The scheduler cannot invent another seat. A Pod waiting for placement is useful evidence of a capacity problem.</p>
+
+<h2 id="c01-limits">What Kubernetes cannot promise</h2>
+
+<p>Consider an order that reaches the payment provider just before checkout crashes. The customer retries. A fresh Pod knows nothing about the first attempt. Give each order a durable identifier and have the payment system return the previous outcome when it sees that identifier again. This property is called idempotency. Starting a new process and making a business operation safe to repeat are different engineering jobs.</p>
+
+<p>Likewise, replacing a database Pod cannot bring back lost records. Your team still owns data protection, recovery tests, permissions, safe releases and the decision about what counts as healthy.</p>
+
+<h2 id="c01-choice">Should this shop own a cluster?</h2>
+
+<p>If Tidewater had one small web app and a managed database, a managed application service could handle its scaling and releases with fewer moving parts. With many teams, specialized hardware and shared deployment policies, a Kubernetes platform may repay the cost of operating it. Compare the annual engineering effort for upgrades, incidents and support against the duplicated work it removes. Name the people who will carry the pager before committing.</p>
+
+<aside class="note lab"><p class="note-t">Try it</p><p>Draw the path from a browser to checkout to its database. Circle what disappears when one node fails. Add one check a customer can perform that proves the whole path still works, such as placing a synthetic order in a test shop and reading it back.</p></aside>
+
+<div class="recap"><p class="note-t">Keep this in mind</p><p>Count the capacity left after a failure. A controller keeps trying to reach your goal. The goal must be possible and useful.</p></div>
+
+<div class="quiz"><p class="note-t">Check your reasoning</p><details><summary>Can three green Pods still mean zero orders?</summary><p>Yes. They may all depend on the same unavailable database. Measure successful orders as well as Pod health.</p></details><details><summary>At 90 orders per second, how many copies survive the loss of one with enough capacity?</summary><p>You need three survivors at 40 each, so start with at least four independently placed copies. Allow further headroom for uneven load and slow dependencies.</p></details></div>
+
+<p class="deeper"><a href="https://kubernetes.io/docs/concepts/overview/">Go deeper · The World Before Kubernetes</a></p>

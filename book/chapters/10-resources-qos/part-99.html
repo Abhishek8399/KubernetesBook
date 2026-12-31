@@ -1,0 +1,33 @@
+<h2 id="c10-qos">Quality of service under pressure</h2>
+
+<p>For conventional per-container settings, Guaranteed means every container has positive CPU and memory requests and equal corresponding limits. BestEffort has none of those settings. Everything between is Burstable. Check the admitted Pod because defaults can change the class. Include helpers when doing the arithmetic.</p>
+
+<pre class="code" data-lang="bash"><code>kubectl -n shop get pods -o custom-columns=NAME:.metadata.name,QOS:.status.qosClass</code></pre>
+
+<h2 id="c10-eviction">A killed process or an evicted Pod?</h2>
+
+<p>A container exceeding a memory boundary can be killed and restarted in place. A kubelet trying to reclaim a stressed node can evict a whole Pod. Compare the UID, termination reason and node conditions. For memory pressure, kubelet considers whether usage exceeds requests, then priority, then excess use relative to requests. QoS alone is an unreliable eviction order. Disk pressure can take down a Guaranteed Pod too.</p>
+
+<h2 id="c10-allocatable">Solve a small capacity problem</h2>
+
+<p>A node advertises eight cores but exposes 7400m allocatable after reservations. Node agents request 600m. Checkout asks for 900m. Divide 6800 by 900 and round down to seven. If only 10 GiB remains for Pods asking 2 GiB each, the answer drops to five. Repeat per node, including volume, address and Pod-count ceilings. Aggregate capacity hides stranded pieces.</p>
+
+<h2 id="c10-right-sizing">Measure before resizing</h2>
+
+<p>Sample a full business cycle, separating startup, idle, steady peaks and outliers. Compare memory working set with heap, file cache and native memory. A process killed at 1 GiB leaves a censored graph. Its peak demand may be much higher. Increase a canary ceiling cautiously and observe whether memory levels off. Recheck autoscaler behavior whenever requests change.</p>
+
+<h2 id="c10-limits-debate">CPU limits and the cost of waiting</h2>
+
+<p>A CPU limit bounds a noisy tenant but can delay a short burst on an otherwise quiet machine. Compare identical load on a canary with different quotas. Measure throttled periods, tail latency and neighbor impact. Choose an explicit isolation policy. A memory ceiling needs headroom for buffers, stacks and startup too.</p>
+
+<h2 id="c10-guardrails">Make good sizing the easy path</h2>
+
+<p>LimitRange can supply defaults or reject extreme container settings. ResourceQuota bounds namespace totals. A Deployment may be accepted while quota blocks its children. Budget for surge and inspect ReplicaSet events before blaming scheduling.</p>
+
+<aside class="note lab"><p class="note-t">Try it</p><p>Five Pods fit per node. You need twelve after losing one node. Four equal nodes leave fifteen seats. With two nodes in one zone, losing that zone leaves ten. Redraw the layout to retain twelve after any zone loss.</p></aside>
+
+<div class="recap"><p class="note-t">Keep this in mind</p><p>Use allocatable, account for agents, check every constraint and model the largest credible failure.</p></div>
+
+<div class="quiz"><p class="note-t">Check your reasoning</p><details><summary>Can a Pod below its memory limit be evicted?</summary><p>Yes. Node pressure can trigger eviction independently of the container limit.</p></details></div>
+
+<p class="deeper"><a href="https://kubernetes.io/docs/concepts/scheduling-eviction/node-pressure-eviction/">Go deeper · Resources, QoS and Capacity</a></p>

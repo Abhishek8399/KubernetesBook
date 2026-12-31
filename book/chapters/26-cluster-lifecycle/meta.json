@@ -1,0 +1,8 @@
+{
+  "lede": "A routine upgrade can remove every spare seat just when new Pods need one. Rehearse a single node replacement before planning the fleet.",
+  "learn": [
+    "Identify ownership boundaries",
+    "Gate an upgrade on evidence",
+    "Recover control-plane state"
+  ]
+}

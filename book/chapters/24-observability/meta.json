@@ -1,0 +1,8 @@
+{
+  "lede": "The shop feels slow. A metric tells you when, a trace tells you where and a log can explain why. Tie them together with one request.",
+  "learn": [
+    "Choose low-cost signals",
+    "Compute a meaningful percentile",
+    "Separate an application incident from missing telemetry"
+  ]
+}

@@ -1,0 +1,235 @@
+<h2 id="c12-packet-walk">Following a packet from Pod to Pod</h2>
+
+<p>With the building blocks in hand, follow real packets. There are two ways to connect a Pod to its node, and every plugin picks one. In the <dfn>bridged model</dfn>, all Pods on a node plug into one Linux bridge and share an Ethernet segment, so they find each other with ARP. In the <dfn>routed model</dfn>, each Pod's veth is a separate point-to-point link, and the host's routing table moves every packet. Flannel and the reference <code>bridge</code> plugin are bridged; Calico, Cilium, kindnet and Azure CNI are routed.</p>
+
+<h3 id="c12-same-node">On the same node</h3>
+
+<p>Take two Pods on one node: Pod A at <code>10.244.1.4</code> and Pod B at <code>10.244.1.5</code>. <a class="xref" href="#c12-fig-same-node"></a> shows both models side by side.</p>
+
+<figure class="fig" id="c12-fig-same-node">
+<div class="fig-frame">
+<svg viewBox="0 0 960 492" role="img" aria-label="Two panels. Bridged: Pod A and Pod B connect through veth pairs to a cni0 bridge that learns MAC addresses and forwards frames between them. Routed: the same Pods connect through veth pairs to the host routing table, which holds a host route per Pod and forwards packets between the veths.">
+  <!-- left: bridged -->
+  <rect class="d-zone" x="24" y="24" width="440" height="452" rx="10"/>
+  <text class="t-cap" x="40" y="46">Bridged (L2): Flannel, bridge plugin</text>
+  <rect class="d-pod" x="48" y="64" width="168" height="96" rx="8"/>
+  <text class="t-b t-mid" x="132" y="92">Pod A</text>
+  <text class="t-sm t-mono t-mid" x="132" y="114">eth0 10.244.1.4</text>
+  <text class="t-sm t-mid" x="132" y="136">on-link /24: ARP</text>
+  <rect class="d-pod" x="264" y="64" width="168" height="96" rx="8"/>
+  <text class="t-b t-mid" x="348" y="92">Pod B</text>
+  <text class="t-sm t-mono t-mid" x="348" y="114">eth0 10.244.1.5</text>
+  <text class="t-sm t-mid" x="348" y="136">answers the ARP</text>
+  <rect class="d-box" x="88" y="208" width="88" height="32" rx="6"/>
+  <text class="t-sm t-mono t-mid" x="132" y="229">vethA</text>
+  <rect class="d-box" x="304" y="208" width="88" height="32" rx="6"/>
+  <text class="t-sm t-mono t-mid" x="348" y="229">vethB</text>
+  <rect class="d-net" x="48" y="288" width="384" height="88" rx="8"/>
+  <text class="t-b t-mid" x="240" y="316">cni0 bridge</text>
+  <text class="t-sm t-mono t-mid" x="240" y="338">10.244.1.1/24</text>
+  <text class="t-sm t-mid" x="240" y="358">learns MACs, forwards frames</text>
+  <rect class="d-box" x="152" y="408" width="176" height="48" rx="8"/>
+  <text class="t-b t-mid" x="240" y="430">node eth0</text>
+  <text class="t-sm t-mid" x="240" y="448">to other nodes</text>
+  <line class="d-ln acc" x1="132" y1="160" x2="132" y2="204" marker-end="url(#ah-acc)"/>
+  <line class="d-ln acc" x1="132" y1="240" x2="132" y2="284" marker-end="url(#ah-acc)"/>
+  <line class="d-ln acc" x1="348" y1="288" x2="348" y2="244" marker-end="url(#ah-acc)"/>
+  <line class="d-ln acc" x1="348" y1="208" x2="348" y2="164" marker-end="url(#ah-acc)"/>
+  <line class="d-ln thin" x1="240" y1="376" x2="240" y2="408"/>
+  <g class="d-step"><circle cx="112" cy="184" r="10"/><text x="112" y="188">1</text></g>
+  <g class="d-step"><circle cx="240" cy="264" r="10"/><text x="240" y="268">2</text></g>
+  <g class="d-step"><circle cx="368" cy="184" r="10"/><text x="368" y="188">3</text></g>
+
+  <!-- right: routed -->
+  <rect class="d-zone" x="496" y="24" width="440" height="452" rx="10"/>
+  <text class="t-cap" x="512" y="46">Routed (L3): Calico, Cilium, kindnet</text>
+  <rect class="d-pod" x="520" y="64" width="168" height="96" rx="8"/>
+  <text class="t-b t-mid" x="604" y="92">Pod A</text>
+  <text class="t-sm t-mono t-mid" x="604" y="114">eth0 10.244.1.4</text>
+  <text class="t-sm t-mid" x="604" y="136">default via gateway</text>
+  <rect class="d-pod" x="736" y="64" width="168" height="96" rx="8"/>
+  <text class="t-b t-mid" x="820" y="92">Pod B</text>
+  <text class="t-sm t-mono t-mid" x="820" y="114">eth0 10.244.1.5</text>
+  <text class="t-sm t-mid" x="820" y="136">default via gateway</text>
+  <rect class="d-box" x="560" y="208" width="88" height="32" rx="6"/>
+  <text class="t-sm t-mono t-mid" x="604" y="229">vethA</text>
+  <rect class="d-box" x="776" y="208" width="88" height="32" rx="6"/>
+  <text class="t-sm t-mono t-mid" x="820" y="229">vethB</text>
+  <rect class="d-net" x="520" y="288" width="384" height="88" rx="8"/>
+  <text class="t-b t-mid" x="712" y="312">host routing table</text>
+  <text class="t-sm t-mono t-mid" x="712" y="336">10.244.1.4 dev vethA</text>
+  <text class="t-sm t-mono t-mid" x="712" y="356">10.244.1.5 dev vethB</text>
+  <rect class="d-box" x="624" y="408" width="176" height="48" rx="8"/>
+  <text class="t-b t-mid" x="712" y="430">node eth0</text>
+  <text class="t-sm t-mid" x="712" y="448">to other nodes</text>
+  <line class="d-ln acc" x1="604" y1="160" x2="604" y2="204" marker-end="url(#ah-acc)"/>
+  <line class="d-ln acc" x1="604" y1="240" x2="604" y2="284" marker-end="url(#ah-acc)"/>
+  <line class="d-ln acc" x1="820" y1="288" x2="820" y2="244" marker-end="url(#ah-acc)"/>
+  <line class="d-ln acc" x1="820" y1="208" x2="820" y2="164" marker-end="url(#ah-acc)"/>
+  <line class="d-ln thin" x1="712" y1="376" x2="712" y2="408"/>
+  <g class="d-step"><circle cx="584" cy="184" r="10"/><text x="584" y="188">1</text></g>
+  <g class="d-step"><circle cx="712" cy="264" r="10"/><text x="712" y="268">2</text></g>
+  <g class="d-step"><circle cx="840" cy="184" r="10"/><text x="840" y="188">3</text></g>
+</svg>
+</div>
+<figcaption>Both models deliver the packet in three steps: leave Pod A through its veth, cross the host, enter Pod B through its veth. They differ in step 2: the bridge switches an Ethernet frame by MAC address, while the routed host looks up a /32 route.</figcaption>
+</figure>
+
+<p>In the <strong>bridged</strong> model:</p>
+
+<ol class="steps">
+  <li><strong>Pod A decides the destination is local.</strong> Its routing table holds <code>10.244.1.0/24 dev eth0</code>, so <code>10.244.1.5</code> is on the same segment. Pod A broadcasts an ARP request out of <code>eth0</code>, which emerges from <code>vethA</code> on the host.</li>
+  <li><strong>The bridge switches.</strong> <code>cni0</code> floods the broadcast to every port. Pod B replies with its MAC, the bridge learns which port Pod B sits behind, and Pod A sends the real frame to that MAC.</li>
+  <li><strong>Pod B receives it.</strong> The bridge forwards the frame out of <code>vethB</code> into Pod B. The source address is still <code>10.244.1.4</code>: no NAT, exactly as rule 2 demands.</li>
+</ol>
+
+<p>One subtlety matters for Services. Frames switched by a bridge normally bypass iptables entirely, which would let Pod-to-Service traffic between Pods on the same bridge skip kube-proxy's DNAT. The <code>br_netfilter</code> kernel module with <code>net.bridge.bridge-nf-call-iptables=1</code> sends bridged traffic through netfilter too. kubeadm's preflight checks require it.</p>
+
+<p>In the <strong>routed</strong> model, Pod A's routing table sends everything to a gateway address: <code>169.254.1.1</code> for Calico, the first address of the node's range for kindnet. The host end of the veth answers the ARP for that gateway (Calico through proxy ARP, kindnet by assigning the gateway address to every host-side veth). The packet then lands in the host's namespace, where a <code>/32</code> route per Pod (<code>10.244.1.5 dev vethB</code>) forwards it into Pod B. There is no shared segment and no broadcast between Pods: each Pod is its own tiny network, and the host is a router. That makes the routed model easier to reason about and gives the plugin one clear place to enforce policy.</p>
+
+<p>Your kind lab uses kindnet, so you can see the routed model directly. Create two test Pods pinned to different nodes; the rest of this section uses them.</p>
+
+<pre class="code" data-lang="yaml" data-title="net-lab.yaml"><code>apiVersion: v1
+kind: Pod
+metadata:
+  name: net-a
+  namespace: tidewater
+  labels:
+    app: net-lab
+spec:
+  nodeName: codex-worker        # bypass the scheduler: pin to a node
+  containers:
+    - name: shell
+      image: nicolaka/netshoot
+      command: ["sleep", "infinity"]
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: net-b
+  namespace: tidewater
+  labels:
+    app: net-lab
+spec:
+  nodeName: codex-worker2
+  containers:
+    - name: shell
+      image: nicolaka/netshoot
+      command: ["sleep", "infinity"]</code></pre>
+
+<pre class="term"><code>$ kubectl apply -f net-lab.yaml
+pod/net-a created
+pod/net-b created
+$ kubectl -n tidewater get pods -l app=net-lab -o wide
+NAME    READY   STATUS    RESTARTS   AGE   IP           NODE            NOMINATED NODE   READINESS GATES
+net-a   1/1     Running   0          20s   10.244.1.6   codex-worker    &lt;none&gt;           &lt;none&gt;
+net-b   1/1     Running   0          20s   10.244.2.4   codex-worker2   &lt;none&gt;           &lt;none&gt;</code></pre>
+
+<p>Now look at the routes inside <code>net-a</code> and on its node:</p>
+
+<pre class="term"><code>$ kubectl -n tidewater exec net-a -- ip route
+default via 10.244.1.1 dev eth0
+10.244.1.0/24 via 10.244.1.1 dev eth0 src 10.244.1.6
+10.244.1.1 dev eth0 scope link src 10.244.1.6
+$ docker exec codex-worker ip route
+default via 172.18.0.1 dev eth0
+10.244.0.0/24 via 172.18.0.2 dev eth0
+10.244.1.6 dev veth4c1e7a2b scope host
+10.244.2.0/24 via 172.18.0.4 dev eth0
+10.244.3.0/24 via 172.18.0.5 dev eth0
+172.18.0.0/16 dev eth0 proto kernel scope link src 172.18.0.3</code></pre>
+
+<p>Inside the Pod, even its own <code>/24</code> goes via the gateway. On the node, there is one host route per local Pod and one route per other node's Pod range. The second kind carries traffic across nodes, as you will see shortly.</p>
+
+<h3 id="c12-find-veth">Finding a Pod's veth</h3>
+
+<p>To capture a Pod's traffic from the node, you need the host end of its veth. Ask the Pod for its peer's interface index, then find that index on the node:</p>
+
+<pre class="term"><code>$ kubectl -n tidewater exec net-a -- cat /sys/class/net/eth0/iflink
+9
+$ docker exec codex-worker ip link | grep '^9:'
+9: veth4c1e7a2b@if2: &lt;BROADCAST,MULTICAST,UP,LOWER_UP&gt; mtu 1500 qdisc noqueue state UP mode DEFAULT group default</code></pre>
+
+<p>Now <code>tcpdump -ni veth4c1e7a2b</code> on that node shows everything the Pod sends and receives, even if the Pod's image has no shell. The trick works with every plugin that uses veth pairs. With Calico, the route table shortcut also works: <code>ip route | grep 10.244.1.6</code> names the <code>cali…</code> interface directly.</p>
+
+<h3 id="c12-cross-node">Across nodes</h3>
+
+<p>Crossing nodes adds two requirements. First, the sending node must know which node owns the destination Pod's address. Second, the network between nodes, called the <dfn>underlay</dfn>, must carry a packet whose addresses are Pod IPs, not node IPs. Plugins meet the second requirement in one of three ways, covered in <a class="xref" href="#c12-routing-models"></a>. The simplest, plain routing, is what kind uses, and <a class="xref" href="#c12-fig-cross-node"></a> follows <code>checkout</code> on <code>codex-worker</code> calling <code>catalog</code> on <code>codex-worker2</code>.</p>
+
+<figure class="fig" id="c12-fig-cross-node">
+<div class="fig-frame">
+<svg viewBox="0 0 960 456" role="img" aria-label="A packet from the checkout Pod on codex-worker reaches the node routing table, matches the route 10.244.2.0/24 via 172.18.0.4, leaves eth0 with its original Pod addresses, crosses the underlay, and on codex-worker2 matches a host route to the catalog Pod's veth.">
+  <rect class="d-zone" x="24" y="24" width="400" height="320" rx="10"/>
+  <text class="t-cap" x="40" y="46">codex-worker · 172.18.0.3</text>
+  <rect class="d-pod" x="48" y="60" width="168" height="52" rx="8"/>
+  <text class="t-b t-mid" x="132" y="82">checkout</text>
+  <text class="t-sm t-mono t-mid" x="132" y="100">10.244.1.4</text>
+  <rect class="d-net" x="48" y="144" width="352" height="104" rx="8"/>
+  <text class="t-b" x="64" y="168">node routing table</text>
+  <text class="t-sm t-mono" x="64" y="192">10.244.1.4 dev veth1a2b3c4d</text>
+  <text class="t-sm t-mono t-b t-acc" x="64" y="212">10.244.2.0/24 via 172.18.0.4</text>
+  <text class="t-sm t-mono" x="64" y="232">default via 172.18.0.1</text>
+  <rect class="d-box" x="144" y="284" width="160" height="40" rx="6"/>
+  <text class="t-b t-mid" x="224" y="309">eth0</text>
+
+  <rect class="d-zone" x="536" y="24" width="400" height="320" rx="10"/>
+  <text class="t-cap" x="552" y="46">codex-worker2 · 172.18.0.4</text>
+  <rect class="d-pod" x="744" y="60" width="168" height="52" rx="8"/>
+  <text class="t-b t-mid" x="828" y="82">catalog</text>
+  <text class="t-sm t-mono t-mid" x="828" y="100">10.244.2.3</text>
+  <rect class="d-net" x="560" y="144" width="352" height="104" rx="8"/>
+  <text class="t-b" x="576" y="168">node routing table</text>
+  <text class="t-sm t-mono t-b t-acc" x="576" y="192">10.244.2.3 dev veth9c8d7e6f</text>
+  <text class="t-sm t-mono" x="576" y="212">10.244.1.0/24 via 172.18.0.3</text>
+  <text class="t-sm t-mono" x="576" y="232">default via 172.18.0.1</text>
+  <rect class="d-box" x="632" y="284" width="160" height="40" rx="6"/>
+  <text class="t-b t-mid" x="712" y="309">eth0</text>
+
+  <rect class="d-soft" x="24" y="368" width="912" height="72" rx="10"/>
+  <text class="t-cap t-mid" x="480" y="390">Underlay: kind's Docker network or a VNet</text>
+  <text class="t-sm t-mono t-mid" x="468" y="416">src 10.244.1.4  dst 10.244.2.3, unchanged</text>
+
+  <line class="d-ln acc" x1="132" y1="112" x2="132" y2="140" marker-end="url(#ah-acc)"/>
+  <line class="d-ln acc" x1="224" y1="248" x2="224" y2="280" marker-end="url(#ah-acc)"/>
+  <path class="d-ln acc" d="M224 324 V428 H712 V328" marker-end="url(#ah-acc)"/>
+  <line class="d-ln acc" x1="712" y1="284" x2="712" y2="252" marker-end="url(#ah-acc)"/>
+  <line class="d-ln acc" x1="828" y1="144" x2="828" y2="116" marker-end="url(#ah-acc)"/>
+
+  <g class="d-step"><circle cx="152" cy="128" r="10"/><text x="152" y="132">1</text></g>
+  <g class="d-step"><circle cx="248" cy="266" r="10"/><text x="248" y="270">2</text></g>
+  <g class="d-step"><circle cx="248" cy="400" r="10"/><text x="248" y="404">3</text></g>
+  <g class="d-step"><circle cx="736" cy="266" r="10"/><text x="736" y="270">4</text></g>
+  <g class="d-step"><circle cx="852" cy="128" r="10"/><text x="852" y="132">5</text></g>
+</svg>
+</div>
+<figcaption>With plain routing the packet crosses the underlay carrying its real Pod addresses. Each node needs one route per remote node's Pod range, and the underlay must accept packets whose addresses are not node addresses.</figcaption>
+</figure>
+
+<ol class="steps">
+  <li><strong>Leave the Pod.</strong> <code>checkout</code> sends to <code>10.244.2.3</code> through its default route; the packet enters the host namespace from its veth.</li>
+  <li><strong>Route on the node.</strong> The longest match is <code>10.244.2.0/24 via 172.18.0.4</code>. The node ARPs for <code>172.18.0.4</code> and sends the frame to <code>codex-worker2</code>'s MAC. The IP header is untouched.</li>
+  <li><strong>Cross the underlay.</strong> In kind the nodes share one Docker bridge network, so the frame goes straight across.</li>
+  <li><strong>Route on the far node.</strong> <code>codex-worker2</code> receives a packet that is not for itself, forwards it, and matches the host route <code>10.244.2.3 dev veth9c8d7e6f</code>.</li>
+  <li><strong>Enter the Pod.</strong> <code>catalog</code> sees source <code>10.244.1.4</code>, the real address of <code>checkout</code>.</li>
+</ol>
+
+<p>Where do the routes in step 2 come from? kindnet and Flannel's <code>host-gw</code> mode read every Node's assigned range (its <code>spec.podCIDR</code>) and add one route per node. Calico learns them over BGP, a route-exchange protocol (<a class="xref" href="#c12-routing-models"></a>). Older cloud setups, including AKS kubenet, had the cloud-controller-manager write them into the cloud's route table. Step 3 is the hard part. It only works if every node can reach every other node directly at layer 2, or if the routers in between know the Pod ranges. Clouds add one more obstacle: their virtual NICs drop packets whose addresses do not belong to the VM, unless you enable IP forwarding on the Azure NIC or turn off the source/destination check on AWS. That is why clouds use overlays or VPC-native addressing instead.</p>
+
+
+
+<aside class="note lab">
+<p class="note-t">Try it: watch a packet cross nodes</p>
+<p>With the <code>net-lab</code> Pods running, open two terminals. In the first, capture on the receiving node's underlay interface. In the second, ping from <code>net-a</code> to <code>net-b</code>'s IP. The capture proves rule 2: the packet arrives on <code>codex-worker2</code> with the sender's Pod IP as its source, no NAT and no tunnel. Then run <code>ip route get</code> for <code>net-b</code>'s IP on <code>codex-worker</code> and match it to step 2.</p>
+</aside>
+
+<pre class="term"><code>$ kubectl debug node/codex-worker2 -it --profile=sysadmin --image=nicolaka/netshoot -- tcpdump -ni eth0 icmp
+Creating debugging pod node-debugger-codex-worker2-7kq2m with container debugger on node codex-worker2.
+tcpdump: verbose output suppressed, use -v[v]... for full protocol decode
+listening on eth0, link-type EN10MB (Ethernet), snapshot length 262144 bytes
+14:02:11.402113 IP 10.244.1.6 &gt; 10.244.2.4: ICMP echo request, id 31, seq 1, length 64
+14:02:11.402180 IP 10.244.2.4 &gt; 10.244.1.6: ICMP echo reply, id 31, seq 1, length 64</code></pre>
+
+<aside class="note debug">
+<p class="note-t">Debug it: same node works, other nodes time out</p>
+<p><strong>Symptom:</strong> Pods reach Pods on their own node, but connections to Pods on other nodes hang. All nodes are <code>Ready</code>. <strong>Check:</strong> confirm placement with <code>kubectl get pods -o wide</code>. Capture on the sending node's <code>eth0</code> while you retry: <code>tcpdump -ni eth0 host 10.244.2.3</code> for routed plugins, or <code>tcpdump -ni eth0 udp port 8472</code> (4789 for some plugins) for VXLAN. Then capture on the receiving node. <strong>Interpret:</strong> nothing leaves the sender means a missing route or an unhealthy plugin agent; check <code>ip route get 10.244.2.3</code> and the agent Pods in <code>kube-system</code>. Packets leave but never arrive means the underlay drops them: a network security group or firewall blocking the tunnel port (or TCP 179 for BGP, or IP protocol 4 for IP-in-IP tunnels), or cloud anti-spoofing. Packets arrive but no reply comes back points at the receiving node: a host firewall, reverse-path filtering (<code>rp_filter</code>) dropping asymmetric traffic, or a NetworkPolicy.</p>
+</aside>

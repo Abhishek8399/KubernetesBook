@@ -1,0 +1,8 @@
+{
+  "lede": "Running means something started. Ready means a Pod is reporting that it can serve. A checkout that has only loaded half its price list illustrates the difference.",
+  "learn": [
+    "Choose a Pod boundary",
+    "Separate three health checks",
+    "Plan a graceful exit"
+  ]
+}

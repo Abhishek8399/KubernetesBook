@@ -1,0 +1,272 @@
+<p>Chapter 13 gave every Tidewater service a stable virtual IP, and a Service of type LoadBalancer can put one of those on the internet. That is enough for one service. Tidewater has a storefront at <code>shop.tidewater.example</code>, public APIs at <code>api.tidewater.example</code> and a partner endpoint, and all of them need TLS certificates, redirects, access logs and protection from abuse. This chapter is about the layer between the internet and your Services: what it is, the two Kubernetes APIs that configure it, how certificates get onto it, and how the timeouts along the path decide whether a customer sees a page or a 502.</p>
+
+<h2 id="c15-north-south">Traffic in: the north-south problem</h2>
+
+<p>Engineers describe traffic by its direction on an architecture diagram. <dfn>North-south traffic</dfn> crosses the cluster boundary: a customer's browser calling the storefront, or a partner calling an API. <dfn>East-west traffic</dfn> stays inside the cluster: storefront calling checkout, checkout calling payments. Chapters 13, 16 and 17 deal with east-west traffic. This chapter owns north-south traffic on its way in.</p>
+
+<p>You could expose each public service with its own LoadBalancer Service. On AKS each one gets a frontend IP on the Azure Load Balancer, and it works. It stops scaling for four reasons. Every service needs its own public IP and DNS name, and each IP costs money and widens the attack surface. A load balancer that only sees IPs and ports cannot route by hostname or URL path, so <code>/api</code> and <code>/</code> on one hostname cannot go to different services. Every application must terminate TLS itself and keep its own certificate fresh. And there is no single place for redirects, access logs, rate limits or a web application firewall. What you want is one shared front door that understands HTTP.</p>
+
+<h3 id="c15-l4-l7">Layer 4 and layer 7 load balancing</h3>
+
+<p>Front doors come in two kinds, named after the network layers you met in <a class="xref" href="#ch-12">Chapter 12</a>. A <dfn>layer 4 (L4) load balancer</dfn> works at the transport layer. It sees source and destination IP addresses, ports and the protocol (TCP or UDP), and nothing above that. When a new TCP connection arrives, it picks a backend and forwards every packet of that connection to it until the connection closes. It never decrypts anything and never reads a URL. The Azure Load Balancer, the AWS Network Load Balancer and kube-proxy are all L4 balancers.</p>
+
+<p>A <dfn>layer 7 (L7) load balancer</dfn> works at the application layer, which for us means HTTP. It is a <dfn>reverse proxy</dfn>: it accepts the client's connection, reads each HTTP request, decides where that request should go, and forwards it over a separate connection that the proxy itself opens to the backend. Because it reads the request, it can route by hostname, path, header or method, rewrite URLs, add headers, retry a failed request on another backend, and send two requests from the same client connection to two different services (<a class="xref" href="#c15-fig-l4-l7"></a>).</p>
+
+<figure class="fig" id="c15-fig-l4-l7">
+<div class="fig-frame">
+<svg viewBox="0 0 960 420" role="img" aria-label="Left: an L4 load balancer sends each of two client connections to one Pod for the whole connection. Right: an L7 proxy receives one client connection carrying three requests and sends each request to a different service.">
+  <rect class="d-zone" x="16" y="16" width="448" height="388" rx="10"/>
+  <text class="t-cap" x="32" y="40">Layer 4 load balancer</text>
+  <rect class="d-zone" x="496" y="16" width="448" height="388" rx="10"/>
+  <text class="t-cap" x="512" y="40">Layer 7 proxy</text>
+
+  <rect class="d-box" x="136" y="64" width="208" height="48" rx="8"/>
+  <text class="t-b t-mid" x="240" y="93">Client</text>
+  <line class="d-ln acc" x1="212" y1="112" x2="212" y2="172" marker-end="url(#ah-acc)"/>
+  <line class="d-ln sig dash" x1="268" y1="112" x2="268" y2="172" marker-end="url(#ah-sig)"/>
+  <text class="t-sm t-acc t-end" x="200" y="146">conn 1</text>
+  <text class="t-sm t-sig" x="280" y="146">conn 2</text>
+  <rect class="d-net" x="120" y="176" width="240" height="64" rx="8"/>
+  <text class="t-b t-mid" x="240" y="202">L4 load balancer</text>
+  <text class="t-sm t-mid" x="240" y="222">sees IP, port and TCP only</text>
+  <path class="d-ln acc" d="M212 240 V272 H136 V300" marker-end="url(#ah-acc)"/>
+  <path class="d-ln sig dash" d="M268 240 V272 H344 V300" marker-end="url(#ah-sig)"/>
+  <rect class="d-pod" x="48" y="304" width="176" height="56" rx="8"/>
+  <text class="t-b t-mid" x="136" y="328">Pod A</text>
+  <text class="t-sm t-mid" x="136" y="346">all of conn 1</text>
+  <rect class="d-pod" x="256" y="304" width="176" height="56" rx="8"/>
+  <text class="t-b t-mid" x="344" y="328">Pod B</text>
+  <text class="t-sm t-mid" x="344" y="346">all of conn 2</text>
+  <text class="t-sm t-mid" x="240" y="388">The backend is chosen once, per connection.</text>
+
+  <rect class="d-box" x="616" y="64" width="208" height="48" rx="8"/>
+  <text class="t-b t-mid" x="720" y="93">Client</text>
+  <line class="d-ln acc" x1="720" y1="112" x2="720" y2="172" marker-end="url(#ah-acc)"/>
+  <text class="t-sm t-acc" x="732" y="146">one conn, three requests</text>
+  <rect class="d-net" x="600" y="176" width="240" height="64" rx="8"/>
+  <text class="t-b t-mid" x="720" y="202">L7 proxy</text>
+  <text class="t-sm t-mid" x="720" y="222">ends TLS, reads each request</text>
+  <path class="d-ln sig" d="M664 240 V272 H576 V300" marker-end="url(#ah-sig)"/>
+  <line class="d-ln sig" x1="720" y1="240" x2="720" y2="300" marker-end="url(#ah-sig)"/>
+  <path class="d-ln sig" d="M776 240 V272 H864 V300" marker-end="url(#ah-sig)"/>
+  <rect class="d-pod" x="512" y="304" width="128" height="56" rx="8"/>
+  <text class="t-b t-mid" x="576" y="328">storefront</text>
+  <text class="t-sm t-mid" x="576" y="346">GET /cart</text>
+  <rect class="d-pod" x="656" y="304" width="128" height="56" rx="8"/>
+  <text class="t-b t-mid" x="720" y="328">checkout</text>
+  <text class="t-sm t-mid" x="720" y="346">POST /checkout</text>
+  <rect class="d-pod" x="800" y="304" width="128" height="56" rx="8"/>
+  <text class="t-b t-mid" x="864" y="328">catalog</text>
+  <text class="t-sm t-mid" x="864" y="346">GET /products</text>
+  <text class="t-sm t-mid" x="720" y="388">The backend is chosen per request.</text>
+</svg>
+</div>
+<figcaption>An L4 balancer picks a backend once for each TCP connection and never looks inside it. An L7 proxy ends the client's connection, reads every request, and can send consecutive requests from one connection to different services.</figcaption>
+</figure>
+
+<aside class="note analogy">
+<p class="note-t">Think of it like this</p>
+<p>An L4 balancer is a turnstile in an office lobby that sends each person who walks in to one of several lift banks, without asking where they are going. Once in a lift bank, they stay there. An L7 proxy is a receptionist who reads every visitor's appointment slip, sends each one to the right floor, and can send the same visitor to a different floor for their second appointment.</p>
+</aside>
+
+<p>To read HTTP, an L7 proxy must first decrypt it. <dfn>TLS termination</dfn> is the point where the client's encrypted connection ends and the proxy holds the plaintext request. The proxy chooses which certificate to present using <dfn>SNI</dfn> (Server Name Indication), a field in the TLS handshake where the client names the hostname it wants before encryption starts. SNI is how one IP address on port 443 can serve the certificates for <code>shop.tidewater.example</code> and <code>api.tidewater.example</code> at the same time.</p>
+
+<div class="tbl-wrap">
+<table>
+<thead><tr><th></th><th>L4 load balancer</th><th>L7 proxy</th></tr></thead>
+<tbody>
+<tr><td>Chooses a backend per</td><td>Connection</td><td>Request</td></tr>
+<tr><td>Can see</td><td>IPs, ports, TCP or UDP</td><td>Hostnames, paths, headers, methods, bodies</td></tr>
+<tr><td>TLS</td><td>Passes it through untouched</td><td>Terminates it (or passes it through if told to)</td></tr>
+<tr><td>Client IP at the backend</td><td>Preserved by pass-through designs</td><td>Replaced by the proxy's own IP; the original travels in a header</td></tr>
+<tr><td>Cost per request</td><td>Almost nothing</td><td>Some CPU per request; typically well under a millisecond</td></tr>
+<tr><td>Examples</td><td>Azure Load Balancer, AWS NLB, kube-proxy</td><td>Envoy, nginx, HAProxy, Azure Application Gateway, AWS ALB</td></tr>
+</tbody>
+</table>
+</div>
+
+<h3 id="c15-shape">The shape of every ingress design</h3>
+
+<p>Almost every production design for incoming traffic has three stages. A cloud L4 load balancer owns the public IP. Behind it runs an L7 proxy, either as Pods inside your cluster or as a managed cloud service. Behind the proxy are your application Pods. In-cluster proxy Pods are ordinary workloads exposed by a Service of type LoadBalancer, so everything <a class="xref" href="#ch-13">Chapter 13</a> said about health probes and <code>externalTrafficPolicy</code> applies to them. Managed L7 services such as Azure Application Gateway for Containers or the AWS Application Load Balancer merge the first two stages into one service that runs outside the cluster.</p>
+
+<p>Kubernetes gives you two APIs to tell that proxy what to do. The Ingress API came first, has been stable since v1.19, and is frozen: the project adds no new features to it and recommends Gateway API for new work. Gateway API is the successor, delivered as a set of CRDs, generally available since October 2023 and still gaining features. You will meet both in the same clusters for years. This chapter teaches Ingress first, because it is simpler and because its limits explain why Gateway API looks the way it does.</p>
+
+<h2 id="c15-ingress">The Ingress resource and its controllers</h2>
+
+<p>An <dfn>Ingress</dfn> is a namespaced object in the <code>networking.k8s.io/v1</code> API group that describes HTTP and HTTPS routing: requests for this hostname and this path go to that Service and port. An Ingress does nothing by itself. No component of the Kubernetes control plane acts on it. An <dfn>ingress controller</dfn> is a separately installed program that watches Ingress objects and configures a proxy to implement them. If no controller is installed, or none claims your Ingress, you can create Ingress objects all day and no traffic will move.</p>
+
+<p>Here is the storefront's Ingress. It sends checkout API calls to the <code>checkout</code> Service, everything else on the shop hostname to <code>storefront</code>, and terminates TLS with a certificate stored in a Secret.</p>
+
+<pre class="code" data-lang="yaml" data-title="storefront-ingress.yaml"><code>apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: storefront
+  namespace: tidewater
+spec:
+  ingressClassName: public          # which controller implements this
+  tls:
+    - hosts:
+        - shop.tidewater.example
+      secretName: shop-tidewater-tls  # type kubernetes.io/tls, same namespace
+  rules:
+    - host: shop.tidewater.example
+      http:
+        paths:
+          - path: /api/checkout
+            pathType: Prefix
+            backend:
+              service:
+                name: checkout
+                port:
+                  number: 80
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: storefront
+                port:
+                  name: http</code></pre>
+
+<h3 id="c15-ingress-rules">Rules, hosts and backends</h3>
+
+<dl class="kv">
+  <dt>ingressClassName</dt><dd>Names the IngressClass, and through it the controller, that should implement this Ingress.</dd>
+  <dt>tls</dt><dd>Hostnames to serve over HTTPS and the Secret that holds their certificate and private key.</dd>
+  <dt>rules</dt><dd>A list of host rules. Each holds an optional <code>host</code> and a list of <code>http.paths</code>.</dd>
+  <dt>host</dt><dd>An exact name or a wildcard such as <code>*.tidewater.example</code>. A wildcard matches exactly one DNS label: <code>eu.tidewater.example</code> matches, <code>a.eu.tidewater.example</code> and <code>tidewater.example</code> do not. A rule without a host matches every hostname.</dd>
+  <dt>backend</dt><dd>A Service name and port, given as a number or as the Service port's name. The Service must live in the same namespace as the Ingress.</dd>
+  <dt>defaultBackend</dt><dd>Where requests that match no rule go. Without it, the controller decides, which usually means its own 404 page.</dd>
+</dl>
+
+<p>The same-namespace rule for backends matters more than it looks. It stops one team from routing traffic to another team's Pods, which is good. It also means a platform team cannot own a single shared Ingress for many namespaces, and every team that owns an Ingress also controls the hostnames and TLS settings in it. Gateway API was designed to separate those concerns.</p>
+
+<h3 id="c15-pathtype">pathType: how paths really match</h3>
+
+<p>The <code>networking.k8s.io/v1</code> API requires every path to declare a <code>pathType</code>, because controllers used to interpret the same path string in different ways. There are three values. <code>Exact</code> matches the URL path exactly, case-sensitively. <code>Prefix</code> matches by path elements: both paths are split on <code>/</code>, and the rule's elements must be a prefix of the request's elements. <code>ImplementationSpecific</code> leaves matching to the controller, which usually means whatever the controller did before pathType existed, often a regular expression. Avoid it unless you need a controller feature and accept losing portability.</p>
+
+<div class="tbl-wrap">
+<table>
+<thead><tr><th>pathType</th><th>Rule path</th><th>Request path</th><th>Match?</th></tr></thead>
+<tbody>
+<tr><td>Prefix</td><td><code>/</code></td><td>any path</td><td>Yes</td></tr>
+<tr><td>Exact</td><td><code>/cart</code></td><td><code>/cart</code></td><td>Yes</td></tr>
+<tr><td>Exact</td><td><code>/cart</code></td><td><code>/cart/</code></td><td>No</td></tr>
+<tr><td>Prefix</td><td><code>/api</code></td><td><code>/api</code>, <code>/api/</code>, <code>/api/orders</code></td><td>Yes</td></tr>
+<tr><td>Prefix</td><td><code>/api/</code></td><td><code>/api</code></td><td>Yes: the trailing slash is ignored</td></tr>
+<tr><td>Prefix</td><td><code>/api</code></td><td><code>/apiv2</code></td><td>No: element prefix, not string prefix</td></tr>
+<tr><td>Prefix and Exact</td><td><code>/cart</code> (both)</td><td><code>/cart</code></td><td>Yes, and the Exact rule wins</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>When several paths match one request, the longest matching path wins. If an <code>Exact</code> path and a <code>Prefix</code> path of the same length both match, <code>Exact</code> wins. Hostnames follow the same idea: an exact host beats a wildcard. Query strings never take part in matching. When two separate Ingress objects claim the same host and path, the controller merges or picks according to its own rules, so treat that as a bug in your manifests rather than a feature.</p>
+
+<aside class="note gotcha">
+<p class="note-t">Gotcha: Prefix is not a string prefix</p>
+<p>A <code>Prefix</code> rule for <code>/api</code> does not match <code>/api-docs</code>, and an <code>Exact</code> rule for <code>/healthz</code> does not match <code>/healthz/</code>. Teams moving from nginx configuration expect string or regex behaviour and lose traffic to the default backend. Write the table of real request paths your service receives, then check each against your rules before the change ships.</p>
+</aside>
+
+<h3 id="c15-ingressclass">IngressClass and the default class</h3>
+
+<p>A cluster can run several controllers: a public one, an internal one, maybe a cloud-managed one. The <dfn>IngressClass</dfn> is a cluster-scoped object that names a class and says which controller implements it. An Ingress picks its class through <code>spec.ingressClassName</code>. The class below is claimed by ingress-nginx, the controller most clusters ran until its retirement (<a class="xref" href="#c15-ingress-nginx-retirement"></a>).</p>
+
+<pre class="code" data-lang="yaml" data-title="ingressclass-public.yaml"><code>apiVersion: networking.k8s.io/v1
+kind: IngressClass
+metadata:
+  name: public
+  annotations:
+    ingressclass.kubernetes.io/is-default-class: "true"
+spec:
+  controller: k8s.io/ingress-nginx   # the controller answers to this name</code></pre>
+
+<p>Each controller starts with the controller name it answers to and ignores Ingresses whose class points at a different controller. The annotation makes this class the cluster default: when you create an Ingress without <code>ingressClassName</code>, the DefaultIngressClass admission plugin writes the default class into it. If more than one class is marked as default, the API server rejects new Ingresses that omit the field. Older manifests use the annotation <code>kubernetes.io/ingress.class</code> instead of the field. It has been deprecated since v1.18, and newer controllers may ignore it.</p>
+
+<h3 id="c15-controller-loop">How a controller turns objects into proxy configuration</h3>
+
+<p>Every ingress controller has two halves (<a class="xref" href="#c15-fig-ingress-controller"></a>). The control half is a controller like the ones in <a class="xref" href="#ch-03">Chapter 3</a>: it watches Ingress, IngressClass, Service, EndpointSlice and Secret objects, keeps them in an informer cache, and on every change computes the proxy configuration that the current objects imply. The data half is a proxy such as nginx, Envoy or HAProxy that accepts client connections on ports 80 and 443. The controller also writes its load balancer's address into each Ingress's <code>status.loadBalancer</code>, which is what the ADDRESS column of <code>kubectl get ingress</code> shows.</p>
+
+<figure class="fig" id="c15-fig-ingress-controller">
+<div class="fig-frame">
+<svg viewBox="0 0 960 440" role="img" aria-label="The ingress controller watches Ingress, Service, EndpointSlice and Secret objects on the API server, pushes configuration into a proxy in the same Pod, and writes status back. Client traffic flows through a cloud load balancer into the proxy and from the proxy directly to Pod IPs.">
+  <rect class="d-cp" x="24" y="48" width="200" height="272" rx="8"/>
+  <text class="t-b t-mid" x="124" y="76">kube-apiserver</text>
+  <rect class="d-box" x="44" y="96" width="160" height="36" rx="6"/>
+  <text class="t-mono t-mid" x="124" y="119">Ingress</text>
+  <rect class="d-box" x="44" y="140" width="160" height="36" rx="6"/>
+  <text class="t-mono t-mid" x="124" y="163">Service</text>
+  <rect class="d-box" x="44" y="184" width="160" height="36" rx="6"/>
+  <text class="t-mono t-mid" x="124" y="207">EndpointSlice</text>
+  <rect class="d-box" x="44" y="228" width="160" height="36" rx="6"/>
+  <text class="t-mono t-mid" x="124" y="251">Secret (TLS)</text>
+  <text class="t-sm t-mid" x="124" y="296">objects in etcd</text>
+
+  <rect class="d-zone" x="304" y="32" width="344" height="304" rx="10"/>
+  <text class="t-cap" x="320" y="56">ingress controller Pod</text>
+  <rect class="d-cp" x="336" y="72" width="280" height="72" rx="8"/>
+  <text class="t-b t-mid" x="476" y="102">controller</text>
+  <text class="t-sm t-mid" x="476" y="124">watch, diff, render config</text>
+  <rect class="d-net" x="336" y="232" width="280" height="72" rx="8"/>
+  <text class="t-b t-mid" x="476" y="262">proxy</text>
+  <text class="t-sm t-mid" x="476" y="284">nginx, Envoy or HAProxy</text>
+  <line class="d-ln acc" x1="476" y1="144" x2="476" y2="228" marker-end="url(#ah-acc)"/>
+  <text class="t-sm" x="488" y="182">reload, or</text>
+  <text class="t-sm" x="488" y="200">dynamic API (xDS)</text>
+
+  <line class="d-ln sig" x1="224" y1="96" x2="332" y2="96" marker-end="url(#ah-sig)"/>
+  <text class="t-sm t-sig t-mid" x="264" y="86">watch</text>
+  <line class="d-ln" x1="336" y1="128" x2="228" y2="128" marker-end="url(#ah)"/>
+  <text class="t-sm t-mid" x="264" y="148">status</text>
+
+  <text class="t-sm" x="744" y="152">Pod IPs from EndpointSlices</text>
+  <rect class="d-pod" x="744" y="168" width="192" height="48" rx="6"/>
+  <text class="t-b t-mid" x="840" y="188">storefront</text>
+  <text class="t-sm t-mono t-mid" x="840" y="206">10.244.1.12:8080</text>
+  <rect class="d-pod" x="744" y="232" width="192" height="48" rx="6"/>
+  <text class="t-b t-mid" x="840" y="252">storefront</text>
+  <text class="t-sm t-mono t-mid" x="840" y="270">10.244.2.9:8080</text>
+  <rect class="d-pod" x="744" y="296" width="192" height="48" rx="6"/>
+  <text class="t-b t-mid" x="840" y="316">checkout</text>
+  <text class="t-sm t-mono t-mid" x="840" y="334">10.244.3.4:8080</text>
+  <path class="d-ln acc" d="M616 240 H680 V192 H740" marker-end="url(#ah-acc)"/>
+  <line class="d-ln acc" x1="616" y1="256" x2="740" y2="256" marker-end="url(#ah-acc)"/>
+  <path class="d-ln acc" d="M616 272 H680 V320 H740" marker-end="url(#ah-acc)"/>
+
+  <rect class="d-box" x="24" y="368" width="144" height="48" rx="8"/>
+  <text class="t-b t-mid" x="96" y="397">Client</text>
+  <rect class="d-net" x="224" y="368" width="200" height="48" rx="8"/>
+  <text class="t-b t-mid" x="324" y="397">cloud load balancer</text>
+  <line class="d-ln acc" x1="168" y1="392" x2="220" y2="392" marker-end="url(#ah-acc)"/>
+  <path class="d-ln acc" d="M424 392 H476 V308" marker-end="url(#ah-acc)"/>
+  <text class="t-sm" x="488" y="360">Service type LoadBalancer</text>
+</svg>
+</div>
+<figcaption>An ingress controller is a control loop and a proxy in one Pod. The loop watches four kinds of object and pushes configuration into the proxy. Client traffic enters through a cloud load balancer, and the proxy sends each request straight to a Pod IP taken from EndpointSlices, skipping the Service's virtual IP.</figcaption>
+</figure>
+
+<p>Most controllers do not send traffic to the Service's ClusterIP. They read the EndpointSlices behind the Service and send each request directly to a Pod IP. That skips kube-proxy's DNAT and gives the proxy what it needs to balance well: per-request load balancing across Pods, retries that land on a different Pod, and fast reaction when Pods leave during a rollout. It also makes the proxy, not kube-proxy, responsible for noticing that a Pod is no longer ready, which is why EndpointSlice propagation delay matters during graceful shutdown (<a class="xref" href="#ch-23">Chapter 23</a>).</p>
+
+<aside class="note deep">
+<p class="note-t">Under the hood: reloads versus dynamic configuration</p>
+<p>Controllers differ most in how they push configuration into the proxy. Classic nginx reads a configuration file at start-up, so a change means writing a new file and reloading. nginx then starts new worker processes with the new configuration and lets the old workers finish their open connections, up to a shutdown timeout, before killing them. A busy cluster can trigger many reloads an hour, and each one eventually cuts long-lived WebSocket and gRPC streams held by old workers. ingress-nginx avoided reloads for endpoint changes by keeping Pod IPs in a Lua table it updated in place, and reloaded only for host, path or certificate changes. Envoy has no file to reload. The controller acts as an <dfn>xDS</dfn> server, a gRPC API through which it streams listeners, routes, clusters and endpoints into running Envoy processes, which swap them in without dropping connections. That difference is one reason most Gateway API implementations are built on Envoy.</p>
+</aside>
+
+<h3 id="c15-ingress-tls">TLS on an Ingress</h3>
+
+<p>The <code>spec.tls</code> list maps hostnames to a Secret of type <code>kubernetes.io/tls</code> with keys <code>tls.crt</code> and <code>tls.key</code> (<a class="xref" href="#ch-09">Chapter 9</a> covers Secret types). The controller loads every referenced certificate and uses SNI to pick the right one per connection. Ingress assumes TLS terminates at the proxy on port 443; it has no fields for passing encrypted traffic through, for client certificate checks, or for re-encrypting to the backend. Every controller offers those through annotations, each in its own dialect, which is the first sign of the problem the next section describes.</p>
+
+<aside class="note gotcha">
+<p class="note-t">Gotcha: the TLS Secret must live next to the Ingress</p>
+<p>An Ingress can only reference a Secret in its own namespace. If the Secret is missing or in another namespace, most controllers do not reject the Ingress. They quietly serve a self-signed default certificate instead, and the first sign is browsers reporting a certificate for the wrong name. Check <code>kubectl describe ingress</code> events and the controller's logs after every certificate change.</p>
+</aside>
+
+<aside class="note debug">
+<p class="note-t">Debug it: the Ingress that does nothing</p>
+<p><strong>Symptom:</strong> you applied an Ingress, but the ADDRESS column stays empty, or requests to the load balancer return a 404 page. <strong>Check:</strong> run <code>kubectl get ingress -n tidewater</code> and <code>kubectl get ingressclass</code> (output below). <strong>Interpret:</strong> CLASS <code>&lt;none&gt;</code> with no default class means no controller claims the Ingress; set <code>ingressClassName</code>. A class but no address means the controller is not running or not watching this namespace, so read its logs. An address but a 404 usually means the request's Host header matches no rule; <code>curl http://&lt;ip&gt;/</code> sends the IP as the Host, so test with <code>curl -H 'Host: shop.tidewater.example' http://&lt;ip&gt;/</code>. A 503 means the backend Service has no ready endpoints: check <code>kubectl get endpointslices -n tidewater -l kubernetes.io/service-name=storefront</code>.</p>
+</aside>
+
+<pre class="term"><code>$ kubectl get ingress -n tidewater
+NAME         CLASS    HOSTS                    ADDRESS   PORTS     AGE
+storefront   &lt;none&gt;   shop.tidewater.example             80, 443   6m
+$ kubectl get ingressclass
+NAME     CONTROLLER             PARAMETERS   AGE
+public   k8s.io/ingress-nginx   &lt;none&gt;       41d</code></pre>

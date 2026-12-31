@@ -1,0 +1,37 @@
+<h2 id="c02-recipe">A photograph and a running process</h2>
+
+<p>An image is a bundle of filesystem changes and settings such as the starting command. A registry stores that bundle. Pulling downloads the pieces the machine lacks. A runtime prepares the filesystem, creates an isolated environment and starts a process. That running environment is the container. You can start ten containers from one image.</p>
+
+<figure class="fig" id="c02-fig-2"><div class="fig-frame"><svg viewBox="0 0 618 108" role="img" aria-label="Two containers can share downloaded files while keeping their own changes separate."><rect class="d-cp" x="10" y="16" width="176" height="76" rx="10"/><text x="98" y="49" text-anchor="middle" class="t-h">Registry</text><text x="98" y="70" text-anchor="middle" class="t-sm">Image and digest</text><path class="d-ln" d="M188 54h29" marker-end="url(#ah)"/><rect class="d-store" x="221" y="16" width="176" height="76" rx="10"/><text x="309" y="49" text-anchor="middle" class="t-h">Node cache</text><text x="309" y="70" text-anchor="middle" class="t-sm">Shared layers</text><path class="d-ln" d="M399 54h29" marker-end="url(#ah)"/><rect class="d-pod" x="432" y="16" width="176" height="76" rx="10"/><text x="520" y="49" text-anchor="middle" class="t-h">Container</text><text x="520" y="70" text-anchor="middle" class="t-sm">Private writes</text></svg></div><figcaption>Two containers can share downloaded files while keeping their own changes separate.</figcaption></figure>
+
+<p>Write a receipt to <code>/tmp</code> inside one container. A second copy cannot see it unless you gave them shared storage. When the container is replaced its writable layer goes away. A Pod volume can outlive a container restart. Only storage with the right lifetime can outlive the Pod.</p>
+
+<h2 id="c02-linux">What the kernel does</h2>
+
+<p>On Linux a namespace changes what a process can see. A network namespace gives it a set of interfaces, routes and ports. A mount namespace gives it a filesystem view. A process ID namespace gives processes their own numbering. The word namespace also appears in the Kubernetes API, where it groups named objects. The two uses describe different boundaries.</p>
+
+<p>A control group, usually called a cgroup, accounts for resources and can enforce limits. Two containers can each believe they are running alone and still compete for the same processor. A CPU quota can make a runnable process wait. A memory limit can lead to a process being killed when the kernel cannot reclaim enough memory.</p>
+
+<p>Containers on an ordinary Linux node share its kernel. Running a process as root with broad privileges or access to host files can put that node at risk. Start with an unprivileged user and the smallest set of writable directories the program needs. A minimal image may lack a shell, so a failed attempt to run <code>sh</code> is poor evidence that the app is down.</p>
+
+<h2 id="c02-identity">What did we ship?</h2>
+
+<p>A tag is a name that can move. A digest identifies exact image content. Imagine a rollout that uses <code>checkout:stable</code>. Two nodes start on different days and the tag moves in between. Even with the same deployment text, the machines can run different builds. Promote a reviewed digest and record the platform, source revision and build evidence with it. An image index can point to different builds for arm64 and amd64.</p>
+
+<pre class="code" data-lang="bash"><code>kubectl -n shop get pods -l app=checkout -o custom-columns=NAME:.metadata.name,REQUESTED:.spec.containers[*].image,RUNNING:.status.containerStatuses[*].imageID</code></pre>
+
+<p>Read this as a comparison between intent and runtime evidence. A blank runtime ID can mean the pull never completed. Runtime identifiers can refer to platform-specific content. Compare like with like before declaring drift.</p>
+
+<h2 id="c02-exit">When the program never listens</h2>
+
+<p>If events say the image cannot be pulled, check its name, registry access from the node and available platforms. If the image arrives but the process exits with an executable format error, compare the binary architecture with the node architecture and inspect the entrypoint. If the process runs but requests fail, check whether it listens only on the loopback address. A Service reaches the Pod address.</p>
+
+<p>A container lives as long as its main process. A shell script that launches the server in the background and exits can make a perfectly good server disappear. Use an entrypoint that runs the server directly or replaces the shell with <code>exec</code>. Handle the termination signal, finish bounded work and exit within the grace period.</p>
+
+<aside class="note lab"><p class="note-t">Try it</p><p>Predict what survives three events for a receipt in a writable layer, an emptyDir and a backed-up database. Restart the container, replace the Pod, then lose the node. Write the recovery source for each. Chapter 18 checks your reasoning.</p></aside>
+
+<div class="recap"><p class="note-t">Keep this in mind</p><p>An image tells you what can start. The runtime and kernel determine how it runs. Storage determines what survives.</p></div>
+
+<div class="quiz"><p class="note-t">Check your reasoning</p><details><summary>Does changing the tag in a registry update a running container?</summary><p>No. The running process keeps its filesystem. A reviewed change to the Pod template creates a deliberate rollout.</p></details><details><summary>Why might a Mac build fail on a Linux worker?</summary><p>The image may contain an arm64 binary while the worker requires amd64. Check the image index and the worker architecture.</p></details></div>
+
+<p class="deeper"><a href="https://kubernetes.io/docs/concepts/containers/images/">Go deeper · Containers From the Inside</a></p>

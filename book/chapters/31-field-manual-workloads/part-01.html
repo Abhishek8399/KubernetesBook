@@ -1,0 +1,88 @@
+<p><a class="xref" href="#ch-30">Chapter 30</a> gave you a method: define the symptom, scope the blast radius, walk the layers, change one thing at a time. A method is what you fall back on when nothing looks familiar. Most of the time, though, the failure in front of you is one that thousands of engineers have already met, and it announces itself with a precise string: <code>Insufficient memory</code>, <code>OOMKilled</code>, <code>exceeded its progress deadline</code>. This chapter is the catalogue of those failures for workloads, scheduling and nodes. Each entry starts from the exact text you see and takes you, in order, through the commands that confirm the cause, the causes ranked by how often they turn out to be the answer, the fix, and the change that stops it coming back.</p>
+
+<p>The playbooks assume everything earlier in the book. When a playbook needs a mechanism, such as CFS throttling, the scheduler's filter plugins or the termination sequence, it gives you one sentence and points to the chapter that owns the full story. Networking, storage and control plane failures live in <a class="xref" href="#ch-32">Chapter 32</a>; long-form incident narratives live in <a class="xref" href="#ch-33">Chapter 33</a>.</p>
+
+<h2 id="c31-how-to-use">How to use this field manual</h2>
+
+<aside class="note analogy">
+<p class="note-t">Think of it like this</p>
+<p>When a warning light comes on in a cockpit, the crew does not reason about turbine physics. They open the quick reference handbook at the page whose title matches the light and work down a checklist that someone wrote calmly, months earlier, after studying every way that light can come on. Airmanship still matters when the checklist does not fit. A field manual is the handbook; the method from Chapter 30 is the airmanship.</p>
+</aside>
+
+<h3 id="c31-anatomy">Anatomy of a playbook</h3>
+
+<p>Every playbook in this chapter has the same shape, so you can scan it at three in the morning:</p>
+
+<dl class="kv">
+  <dt>Symptom</dt><dd>The exact string you will see, in a red box. Search for it.</dd>
+  <dt>What you see</dt><dd>Realistic output from <code>kubectl</code> or the node, so you can confirm you are on the right page.</dd>
+  <dt>Diagnose</dt><dd>Ordered commands. Run them top to bottom; each one narrows the cause.</dd>
+  <dt>Likely causes</dt><dd>Ranked by how often they explain the symptom in real clusters. Check the first before the fifth.</dd>
+  <dt>Fix</dt><dd>What to change now, starting with the least risky move.</dd>
+  <dt>Prevent</dt><dd>The guardrail, alert or default that stops it recurring.</dd>
+</dl>
+
+<p>The commands use the Tidewater cluster. Production examples use the <code>tidewater-prod</code> namespace on the AKS cluster <code>aks-tidewater-prod-weu</code>; examples you can reproduce use the <code>tidewater</code> namespace on the kind lab cluster <code>codex</code>. Substitute your own names.</p>
+
+<h3 id="c31-symptom-index">Find your playbook from the symptom</h3>
+
+<p>Start from whatever you have: a <code>STATUS</code> value, an event reason, a line in a log, or a complaint from a developer. The table maps each one to its playbook.</p>
+
+<div class="tbl-wrap">
+<table>
+<thead><tr><th>What you have</th><th>Where it shows</th><th>Playbook</th></tr></thead>
+<tbody>
+<tr><td><code>Pending</code> with <code>Insufficient cpu</code>, <code>Insufficient memory</code> or <code>Too many pods</code></td><td>Pod events</td><td><a class="xref" href="#c31-pb-pending-resources">Pending: not enough resources</a></td></tr>
+<tr><td><code>Pending</code> with <code>untolerated taint</code>, <code>node affinity/selector</code>, <code>topology spread</code> or <code>anti-affinity</code></td><td>Pod events</td><td><a class="xref" href="#c31-pb-pending-placement">Pending: placement rules</a></td></tr>
+<tr><td><code>Pending</code> with <code>unbound immediate PersistentVolumeClaims</code> or <code>volume node affinity conflict</code></td><td>Pod events</td><td><a class="xref" href="#c31-pb-pending-volume">Pending: volumes</a></td></tr>
+<tr><td><code>CrashLoopBackOff</code>, last state <code>Error</code>, an error in the previous log</td><td><code>kubectl get pods</code>, logs</td><td><a class="xref" href="#c31-pb-crash-config">Crash loop: configuration</a></td></tr>
+<tr><td><code>CrashLoopBackOff</code> with <code>Liveness probe failed</code> events</td><td>Pod events</td><td><a class="xref" href="#c31-pb-liveness-load">Crash loop: liveness under load</a></td></tr>
+<tr><td><code>Init:0/2</code>, <code>Init:CrashLoopBackOff</code>, <code>PodInitializing</code> for minutes</td><td><code>kubectl get pods</code></td><td><a class="xref" href="#c31-pb-init-stuck">Init container stuck</a></td></tr>
+<tr><td><code>OOMKilled</code>, exit code 137</td><td>Last State in <code>describe</code></td><td><a class="xref" href="#c31-pb-oomkilled">OOMKilled loop</a></td></tr>
+<tr><td><code>java.lang.OutOfMemoryError</code>, or OOMKilled while heap graphs look healthy</td><td>Logs, dashboards</td><td><a class="xref" href="#c31-pb-runtime-memory">JVM and Node.js sizing</a></td></tr>
+<tr><td><code>ErrImagePull</code>, <code>ImagePullBackOff</code></td><td><code>kubectl get pods</code>, events</td><td><a class="xref" href="#c31-pb-image-pull">Image pull failures</a></td></tr>
+<tr><td><code>exec format error</code>, <code>no match for platform in manifest</code></td><td>Logs, events</td><td><a class="xref" href="#c31-pb-arch-mismatch">Architecture mismatch</a></td></tr>
+<tr><td><code>CreateContainerConfigError</code></td><td><code>kubectl get pods</code>, events</td><td><a class="xref" href="#c31-pb-config-error">Missing ConfigMap or Secret key</a></td></tr>
+<tr><td>"I changed the ConfigMap and nothing happened"</td><td>A developer</td><td><a class="xref" href="#c31-pb-config-stale">Configuration not picked up</a></td></tr>
+<tr><td><code>ProgressDeadlineExceeded</code>, <code>rollout status</code> times out</td><td>Deployment conditions</td><td><a class="xref" href="#c31-pb-rollout-stuck">Rollout stuck</a></td></tr>
+<tr><td><code>spec.selector</code> ... <code>field is immutable</code></td><td><code>kubectl apply</code>, Helm</td><td><a class="xref" href="#c31-pb-immutable-selector">Immutable selector</a></td></tr>
+<tr><td><code>BackoffLimitExceeded</code></td><td>Job conditions</td><td><a class="xref" href="#c31-pb-job-backoff">Job hits backoffLimit</a></td></tr>
+<tr><td>Stale <code>LAST SCHEDULE</code>, a report sent twice</td><td><code>kubectl get cronjob</code></td><td><a class="xref" href="#c31-pb-cronjob">CronJob not running or running twice</a></td></tr>
+<tr><td>HPA shows <code>&lt;unknown&gt;</code> or never changes replicas</td><td><code>kubectl get hpa</code></td><td><a class="xref" href="#c31-pb-hpa">HPA not scaling</a></td></tr>
+<tr><td>Pending Pods but no new nodes; idle nodes never removed</td><td>Pod events, node list</td><td><a class="xref" href="#c31-pb-cluster-autoscaler">Cluster Autoscaler stuck</a></td></tr>
+<tr><td>Node <code>NotReady</code></td><td><code>kubectl get nodes</code></td><td><a class="xref" href="#c31-pb-node-notready">Node NotReady</a></td></tr>
+<tr><td><code>Evicted</code>, <code>DiskPressure</code>, <code>MemoryPressure</code></td><td>Pods, node conditions</td><td><a class="xref" href="#c31-pb-eviction">Evictions and node pressure</a></td></tr>
+<tr><td><code>fork: Resource temporarily unavailable</code>, <code>unable to create native thread</code></td><td>Logs, <code>dmesg</code></td><td><a class="xref" href="#c31-pb-pid">PID exhaustion and zombies</a></td></tr>
+<tr><td>Latency up on one node only, no CPU throttling</td><td>Dashboards</td><td><a class="xref" href="#c31-pb-noisy-neighbour">Noisy neighbour</a></td></tr>
+<tr><td><code>Cannot evict pod as it would violate the pod's disruption budget.</code></td><td><code>kubectl drain</code></td><td><a class="xref" href="#c31-pb-drain-pdb">Drain blocked by a PDB</a></td></tr>
+<tr><td><code>Terminating</code> that never ends</td><td><code>kubectl get pods</code></td><td><a class="xref" href="#c31-pb-terminating">Pods stuck Terminating</a></td></tr>
+</tbody>
+</table>
+</div>
+
+<h3 id="c31-first-ninety">The first ninety seconds</h3>
+
+<p>Whatever the symptom, five commands answer the five questions every playbook starts from: where does the Pod run, what state is each container in, what did Kubernetes say about it, what did the application say, and how did the last container instance end.</p>
+
+<pre class="term"><code>$ kubectl get pod checkout-7b8f9c6d5-q4xzt -n tidewater-prod -o wide
+$ kubectl describe pod checkout-7b8f9c6d5-q4xzt -n tidewater-prod
+$ kubectl get events -n tidewater-prod --field-selector involvedObject.name=checkout-7b8f9c6d5-q4xzt --sort-by=.lastTimestamp
+$ kubectl logs checkout-7b8f9c6d5-q4xzt -n tidewater-prod --previous --tail=50
+$ kubectl get pod checkout-7b8f9c6d5-q4xzt -n tidewater-prod -o jsonpath='{range .status.containerStatuses[*]}{.name}{"\t"}{.lastState.terminated.reason}{"\t"}{.lastState.terminated.exitCode}{"\n"}{end}'</code></pre>
+
+<p>The <code>-o wide</code> output gives you the node and the Pod IP, which tells you whether the problem follows the Pod or the node. <code>describe</code> shows the conditions, each container's current state and <dfn>Last State</dfn> (how the previous instance of that container ended), and the most recent events. The events query shows the same events with timestamps you can line up against a deploy. <code>logs --previous</code> prints the output of the container instance that died, which is the one you care about during a crash loop. The last command prints the termination reason and exit code for each container in one line each.</p>
+
+<aside class="note gotcha">
+<p class="note-t">Gotcha: STATUS is a summary, not a diagnosis</p>
+<p>The <code>STATUS</code> column is a single word chosen from the Pod's phase and its containers' current states. A container that was OOM-killed and is now waiting to restart shows <code>CrashLoopBackOff</code>, not <code>OOMKilled</code>, for most of its life, because it spends most of its time waiting. A Pod whose readiness probe fails shows <code>Running</code> with <code>READY 0/1</code>. Always read Last State and the events before choosing a playbook.</p>
+</aside>
+
+<aside class="note debug">
+<p class="note-t">Debug it: the events are gone</p>
+<p><strong>Symptom:</strong> you arrive two hours after the page and <code>describe</code> shows <code>Events: &lt;none&gt;</code>. <strong>Check:</strong> events expire after one hour by default, but conditions and container statuses do not. Run <code>kubectl get pod checkout-7b8f9c6d5-q4xzt -n tidewater-prod -o jsonpath='{.status.conditions}'</code> and look at <code>lastState.terminated</code> in <code>-o yaml</code>. <strong>Interpretation:</strong> a <code>PodScheduled</code> condition with <code>reason: Unschedulable</code> carries the scheduler's full message; a terminated last state carries the reason, exit code and finish time. For anything older, you need events exported to your logging backend (<a class="xref" href="#ch-24">Chapter 24</a>).</p>
+</aside>
+
+<aside class="note prod">
+<p class="note-t">In production</p>
+<p>Link every alert to its playbook. The community <code>kubernetes-mixin</code> alert rules (<code>KubePodCrashLooping</code>, <code>KubePodNotReady</code>, <code>KubeDeploymentRolloutStuck</code>, <code>KubeJobFailed</code>, <code>KubeHpaMaxedOut</code>, <code>KubeNodeNotReady</code> and others) carry a <code>runbook_url</code> annotation. Point it at your own copy of the relevant playbook, adapted to your cluster, so the person who gets paged lands on the right page with one click.</p>
+</aside>

@@ -1,0 +1,12 @@
+{
+  "lede": "Every request your customers send has to find one Pod among thousands, over TLS, through a cloud load balancer and a proxy, inside a chain of timeouts that must agree. This chapter follows that request from the browser to the Pod and shows you how to steer it.",
+  "learn": [
+    "Explain L4 versus L7 load balancing and where each sits in front of a cluster",
+    "Write Ingress rules and predict exactly which path and host they match",
+    "Design Gateway API Gateways, listeners and HTTPRoutes around team roles",
+    "Split traffic, rewrite requests and read route status conditions to debug attachment",
+    "Automate certificates with cert-manager and debug a stuck ACME challenge",
+    "Align load balancer, proxy and application timeouts to stop 502, 503 and 504 errors",
+    "Choose and migrate to an ingress option on AKS, EKS or GKE after ingress-nginx"
+  ]
+}

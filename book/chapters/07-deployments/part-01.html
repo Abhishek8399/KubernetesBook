@@ -1,0 +1,34 @@
+<h2 id="c07-chain">Who creates what?</h2>
+
+<figure class="fig" id="c07-fig-1"><div class="fig-frame"><svg viewBox="0 0 618 108" role="img" aria-label="The Deployment changes how many Pods each ReplicaSet should maintain."><rect class="d-cp" x="10" y="16" width="176" height="76" rx="10"/><text x="98" y="49" text-anchor="middle" class="t-h">Deployment</text><text x="98" y="70" text-anchor="middle" class="t-sm">Release strategy</text><path class="d-ln" d="M188 54h29" marker-end="url(#ah)"/><rect class="d-store" x="221" y="16" width="176" height="76" rx="10"/><text x="309" y="49" text-anchor="middle" class="t-h">ReplicaSet</text><text x="309" y="70" text-anchor="middle" class="t-sm">Count for a version</text><path class="d-ln" d="M399 54h29" marker-end="url(#ah)"/><rect class="d-pod" x="432" y="16" width="176" height="76" rx="10"/><text x="520" y="49" text-anchor="middle" class="t-h">Pods</text><text x="520" y="70" text-anchor="middle" class="t-sm">Running copies</text></svg></div><figcaption>The Deployment changes how many Pods each ReplicaSet should maintain.</figcaption></figure>
+
+<p>A change inside <code>spec.template</code> creates a new rollout. A change to the desired replica count scales the existing workload. Adding a label to the Deployment itself can leave every Pod unchanged. This distinction explains many releases where nobody sees the new configuration.</p>
+
+<p>The selector is the contract between a controller and its Pods. It must match the template labels. Keep it stable across versions and avoid overlapping controllers. Use a separate version label for reporting or targeted traffic.</p>
+
+<h2 id="c07-math">Count the seats before you start</h2>
+
+<p>Suppose checkout has seven replicas and the rolling strategy uses 25% for both maxSurge and maxUnavailable. Surge rounds up to two. Unavailable rounds down to one. The controller can target nine non-terminating copies and aims to keep at least six available during a healthy rollout. Old Pods still finishing work can consume extra resources.</p>
+
+<p>If the cluster can fit only seven, a policy of zero unavailable plus one surge can deadlock. The eighth Pod cannot start and no old Pod may leave. A disruption budget constrains eviction requests. It does not supply rollout capacity or control the Deployment’s own rolling update.</p>
+
+<h2 id="c07-read">Find the first new object that failed</h2>
+
+<pre class="code" data-lang="bash"><code>kubectl -n shop rollout status deploy/checkout --timeout=30s
+kubectl -n shop get rs -l app=checkout
+kubectl -n shop describe deployment checkout
+kubectl -n shop get pods -l app=checkout --sort-by=.metadata.creationTimestamp</code></pre>
+
+<p>No new ReplicaSet suggests a template or controller issue. A new ReplicaSet with zero Pods points toward rejection or quota. A new Pod with no node calls for scheduling evidence. A ready count of zero on a running copy leads to the probe and application. A progress deadline reports a stall. It does not automatically undo the rollout.</p>
+
+<h2 id="c07-undo">Recover the whole release</h2>
+
+<aside class="note lab"><p class="note-t">Try it</p><p>In the lab, run <code>kubectl -n shop rollout history deploy/checkout</code> after the broken probe exercise. Inspect a revision with <code>--revision=N</code>. Compare it with the corrected manifest. Decide which fields would come back if the template were restored.</p></aside>
+
+<p>A rollback can restore a prior template while the current ConfigMap or database schema stays in place. Use backward-compatible migrations, versioned config references and an application smoke test. In a reconciled environment revert the desired state in its source or the next sync may reverse your emergency change.</p>
+
+<div class="recap"><p class="note-t">Keep this in mind</p><p>Follow the new ReplicaSet and its youngest Pod. Verify the customer path even after rollout status succeeds.</p></div>
+
+<div class="quiz"><p class="note-t">Check your reasoning</p><details><summary>With three copies and 25% unavailable, how many may the rollout deliberately lose?</summary><p>Zero after rounding down. The surge allowance rounds up to one.</p></details><details><summary>What would make rollback unsafe?</summary><p>An old binary that cannot read newly written data. Prefer a compatible forward fix when reversal would damage data.</p></details></div>
+
+<p class="deeper"><a href="https://kubernetes.io/docs/concepts/workloads/controllers/deployment/">Go deeper · Deployments, ReplicaSets and Rollouts</a></p>

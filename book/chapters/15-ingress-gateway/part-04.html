@@ -1,0 +1,170 @@
+<h2 id="c15-beyond-http">Beyond HTTPRoute: other protocols, references and status</h2>
+
+<h3 id="c15-grpcroute">GRPCRoute</h3>
+
+<p>gRPC runs over HTTP/2, and what HTTP sees as a path is a gRPC service and method name. A <dfn>GRPCRoute</dfn>, GA since Gateway API v1.1, matches on those directly, so you do not have to write <code>/tidewater.checkout.v1.CheckoutService/PlaceOrder</code> as a path rule. Tidewater exposes order placement to partners over gRPC:</p>
+
+<pre class="code" data-lang="yaml" data-title="checkout-grpcroute.yaml"><code>apiVersion: gateway.networking.k8s.io/v1
+kind: GRPCRoute
+metadata:
+  name: checkout-grpc
+  namespace: tidewater
+spec:
+  parentRefs:
+    - name: tidewater-gw
+      namespace: ingress
+      sectionName: https
+  hostnames:
+    - grpc.tidewater.example
+  rules:
+    - matches:
+        - method:
+            service: tidewater.checkout.v1.CheckoutService
+            method: PlaceOrder
+      backendRefs:
+        - name: checkout-grpc
+          port: 9090</code></pre>
+
+<p>Omit <code>method</code> to match every method of a service, or add header matches for metadata such as a tenant ID. The implementation must speak HTTP/2 to the backend; <a class="xref" href="#c15-grpc-proxies"></a> explains how it knows and why the proxy matters for gRPC load balancing.</p>
+
+<h3 id="c15-l4-routes">TLS passthrough, TCP and UDP</h3>
+
+<p>Not everything is HTTP. A <dfn>TLSRoute</dfn> routes encrypted connections by their SNI hostname without decrypting them, for backends that must hold their own private keys, such as a payments endpoint that does mutual TLS with a partner bank. It attaches to a listener with <code>protocol: TLS</code> and <code>tls.mode: Passthrough</code>. TLSRoute joined the Standard channel at <code>v1</code> in <span class="ver">Gateway API v1.5</span>. <dfn>TCPRoute</dfn> and <dfn>UDPRoute</dfn> forward raw streams chosen by listener port alone, with no knowledge of what is inside, and joined Standard in <span class="ver">Gateway API v1.6</span>.</p>
+
+<pre class="code" data-lang="yaml" data-title="bank-link-tlsroute.yaml"><code>apiVersion: gateway.networking.k8s.io/v1
+kind: TLSRoute
+metadata:
+  name: bank-link
+  namespace: tidewater
+spec:
+  parentRefs:
+    - name: tidewater-gw
+      namespace: ingress
+      sectionName: tls-passthrough   # protocol TLS, mode Passthrough, port 8443
+  hostnames:
+    - bank-link.tidewater.example
+  rules:
+    - backendRefs:
+        - name: payments-mtls
+          port: 8443</code></pre>
+
+<aside class="note gotcha">
+<p class="note-t">Gotcha: experimental routes do not survive a Standard upgrade</p>
+<p>Clusters that used TLSRoute before v1.5 installed it from the Experimental channel as <code>v1alpha2</code> or <code>v1alpha3</code>. The v1.5 Standard bundle does not include those versions, so installing it over an Experimental install leaves existing TLSRoutes unusable. TCPRoute and UDPRoute have the same trap from v1.6, where their <code>v1alpha2</code> versions are deprecated. Convert the objects to <code>v1</code> first, or stay on the Experimental channel until you have.</p>
+</aside>
+
+<h3 id="c15-backendtls">Encrypting to the backend: BackendTLSPolicy</h3>
+
+<p>By default the Gateway speaks plain HTTP to Pods, so traffic is encrypted only between the client and the Gateway. When a backend serves HTTPS itself, attach a <dfn>BackendTLSPolicy</dfn>, Standard since <span class="ver">Gateway API v1.4</span>, to its Service. It tells the Gateway to use TLS, which CA to trust and which hostname to verify in the backend's certificate.</p>
+
+<pre class="code" data-lang="yaml" data-title="payments-backendtls.yaml"><code>apiVersion: gateway.networking.k8s.io/v1
+kind: BackendTLSPolicy
+metadata:
+  name: payments
+  namespace: tidewater
+spec:
+  targetRefs:
+    - group: ""
+      kind: Service
+      name: payments
+  validation:
+    caCertificateRefs:
+      - group: ""
+        kind: ConfigMap
+        name: payments-ca          # holds ca.crt
+    hostname: payments.tidewater.svc.cluster.local</code></pre>
+
+<p>A service mesh (<a class="xref" href="#ch-17">Chapter 17</a>) solves the same problem for every hop at once with automatic mutual TLS. Use BackendTLSPolicy when only a few backends need encryption, or when the backend's own TLS is a compliance requirement.</p>
+
+<h3 id="c15-referencegrant">ReferenceGrant: consent across namespaces</h3>
+
+<p>Gateway API allows references across namespaces, but never on one side's say-so. A <dfn>ReferenceGrant</dfn> lives in the namespace of the object being referenced and lists which kinds, from which namespaces, may reference which kinds here. Without one, a route in <code>tidewater</code> pointing at a Service in <code>catalog</code> gets <code>ResolvedRefs: False</code> with reason <code>RefNotPermitted</code>, and requests for that backend get a 500. ReferenceGrant moved to <code>v1</code> in Gateway API v1.5; older installations have <code>v1beta1</code>, which behaves the same.</p>
+
+<pre class="code" data-lang="yaml" data-title="catalog-referencegrant.yaml"><code>apiVersion: gateway.networking.k8s.io/v1
+kind: ReferenceGrant
+metadata:
+  name: tidewater-routes-to-catalog
+  namespace: catalog                 # the namespace being referenced
+spec:
+  from:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      namespace: tidewater
+  to:
+    - group: ""
+      kind: Service
+      name: catalog                  # omit name to allow every Service</code></pre>
+
+<p>ReferenceGrant covers references to backends and to certificate Secrets in other namespaces. Attaching a route to a Gateway in another namespace is different: that consent comes from the listener's <code>allowedRoutes</code>. Deleting a grant revokes access at once, which makes it a clean, auditable control for platform teams.</p>
+
+<h3 id="c15-status">Reading status like an expert</h3>
+
+<p>Gateway API status tells you exactly which consent or reference failed, if you know where to look. Conditions live on the GatewayClass, on the Gateway, on each listener (<code>status.listeners[]</code>), and on each route once per parent (<code>status.parents[]</code>).</p>
+
+<div class="tbl-wrap">
+<table>
+<thead><tr><th>Where</th><th>Condition</th><th>Common reasons when unhealthy</th><th>What it means</th></tr></thead>
+<tbody>
+<tr><td>GatewayClass</td><td><code>Accepted</code></td><td><code>InvalidParameters</code></td><td>The controller refused the class's parameters.</td></tr>
+<tr><td>Gateway</td><td><code>Accepted</code></td><td><code>ListenersNotValid</code>, <code>UnsupportedAddress</code></td><td>Part of the spec is invalid; check listener conditions.</td></tr>
+<tr><td>Gateway</td><td><code>Programmed</code></td><td><code>AddressNotAssigned</code>, <code>Pending</code>, <code>Invalid</code></td><td>The data plane is not ready or has no address yet.</td></tr>
+<tr><td>Listener</td><td><code>ResolvedRefs</code></td><td><code>InvalidCertificateRef</code>, <code>RefNotPermitted</code></td><td>The certificate Secret is missing, malformed or not granted.</td></tr>
+<tr><td>Listener</td><td><code>Conflicted</code> (True is bad)</td><td><code>HostnameConflict</code>, <code>ProtocolConflict</code></td><td>Two listeners claim the same port and hostname.</td></tr>
+<tr><td>Route, per parent</td><td><code>Accepted</code></td><td><code>NotAllowedByListeners</code>, <code>NoMatchingListenerHostname</code>, <code>NoMatchingParent</code></td><td>The route is not attached to that Gateway.</td></tr>
+<tr><td>Route, per parent</td><td><code>ResolvedRefs</code></td><td><code>BackendNotFound</code>, <code>RefNotPermitted</code>, <code>InvalidKind</code></td><td>Attached, but a backend is unusable; its share of traffic gets 500.</td></tr>
+</tbody>
+</table>
+</div>
+
+<aside class="note debug">
+<p class="note-t">Debug it: the route returns 404</p>
+<p><strong>Symptom:</strong> requests for <code>shop.tidewater.example</code> return 404 from the Gateway; Envoy-based Gateways add a <code>server: envoy</code> response header, which tells you the Gateway answered rather than your app. <strong>Check:</strong> <code>kubectl get httproute storefront -n tidewater -o yaml</code> and read <code>status.parents</code>, then <code>kubectl get gateway tidewater-gw -n ingress -o yaml</code> and read each listener's <code>attachedRoutes</code> and conditions. <strong>Interpret:</strong> no <code>status.parents</code> at all means no controller recognised the parent reference: a wrong Gateway name or namespace, or a GatewayClass nobody accepted. <code>Accepted: False</code> names the missing consent. <code>Accepted: True</code> with a 404 means the request did not match: compare the request's Host and path with the route's effective hostnames and matches, and look for another route on the same hostname with a more specific match (<code>kubectl get httproute -A</code>).</p>
+</aside>
+
+<h2 id="c15-implementations">Choosing an implementation and migrating from Ingress</h2>
+
+<p>Gateway API is only an API. Something has to implement it, and the choice decides who runs the data plane, which features beyond the Standard channel you get, and how your team debugs it at 3 a.m.</p>
+
+<div class="tbl-wrap">
+<table>
+<thead><tr><th>Implementation</th><th>Data plane</th><th>Where it runs</th><th>Notes</th></tr></thead>
+<tbody>
+<tr><td>Envoy Gateway</td><td>Envoy</td><td>In cluster, one Envoy Deployment per Gateway</td><td>The Envoy project's own implementation. Policy CRDs for rate limits, authentication, client and backend settings.</td></tr>
+<tr><td>Istio</td><td>Envoy</td><td>In cluster, a Deployment per Gateway</td><td>One API for ingress and mesh (<a class="xref" href="#ch-17">Chapter 17</a>). Basis of the AKS application routing Gateway API mode.</td></tr>
+<tr><td>Cilium</td><td>Envoy inside the Cilium agent</td><td>On every node, no separate gateway Pods</td><td>Fits clusters already on Cilium's eBPF datapath (<a class="xref" href="#ch-12">Chapter 12</a>).</td></tr>
+<tr><td>NGINX Gateway Fabric</td><td>nginx</td><td>In cluster</td><td>F5's Gateway API implementation; familiar to teams with nginx skills.</td></tr>
+<tr><td>Traefik</td><td>Traefik</td><td>In cluster</td><td>Serves Ingress and Gateway API from one controller, which helps during a migration.</td></tr>
+<tr><td>kgateway, Contour</td><td>Envoy</td><td>In cluster</td><td>kgateway is a CNCF project formerly known as Gloo Gateway; Contour was one of the first implementations.</td></tr>
+<tr><td>Azure Application Gateway for Containers</td><td>Azure managed</td><td>Outside the cluster</td><td>ALB Controller in the cluster translates Gateway API and Ingress into Azure configuration.</td></tr>
+<tr><td>GKE Gateway, AWS Load Balancer Controller</td><td>Cloud load balancers</td><td>Outside the cluster</td><td>Managed L7 load balancers configured through Gateway API.</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Choose with these questions. Who should operate the data plane: you, as Pods you scale and patch, or the cloud? Do you need features outside the Standard channel, such as rate limiting, JWT validation or external authorisation, and are you comfortable with that implementation's own CRDs for them? Will you run a mesh, in which case Istio or Cilium gives one control plane for both? Must you keep Ingress objects working during the move? And does the implementation publish a conformance report for the Gateway API version you plan to install? The project lists those reports, version by version, on its implementations page.</p>
+
+<h3 id="c15-migrate">Migrating with ingress2gateway</h3>
+
+<p><dfn>ingress2gateway</dfn> is a SIG Network tool that reads Ingress objects, from files or a live cluster, and prints equivalent Gateway API objects. Version 1.0, released in March 2026, translates more than 30 common ingress-nginx annotations, including CORS, backend TLS, regex paths and rewrites, and can emit extra implementation-specific objects for Envoy Gateway, kgateway and agentgateway. It never changes the cluster. It prints YAML plus notifications about everything it could not translate exactly.</p>
+
+<ol class="steps">
+  <li><strong>Inventory.</strong> List every Ingress and every annotation in use, as in <a class="xref" href="#c15-ingress-nginx-retirement"></a>.</li>
+  <li><strong>Translate.</strong> Run <code>ingress2gateway print</code> per namespace and commit the output to a branch.</li>
+  <li><strong>Review every notification.</strong> ingress-nginx regex paths are case-insensitive prefix matches, so the tool emits case-insensitive regular expressions; tighten them. Proxy timeouts become a best-effort <code>timeouts.request</code>; set real values. Body size limits and snippets have no Standard equivalent; find your implementation's policy for them.</li>
+  <li><strong>Run both side by side.</strong> Deploy the new Gateway with its own address while the Ingress keeps serving. Test it directly with <code>curl --resolve shop.tidewater.example:443:&lt;new-ip&gt; https://shop.tidewater.example/</code>.</li>
+  <li><strong>Shift traffic gradually.</strong> Lower DNS TTLs a day ahead, then move traffic with weighted DNS records or your edge's origin weights, watching error rate and latency on both paths.</li>
+  <li><strong>Clean up last.</strong> Delete the Ingress objects and uninstall the old controller only when it has received no traffic for a full business cycle.</li>
+</ol>
+
+<aside class="note lab">
+<p class="note-t">Try it: translate the legacy catalog Ingress</p>
+<p>Save the <code>catalog-ingress.yaml</code> example from <a class="xref" href="#c15-annotations"></a> to a file and translate it offline; no cluster or controller is needed. Read the Gateway and HTTPRoute it prints, then the notifications. Note which of the six annotations became Standard fields (the regex path, the rewrite, CORS, the timeout), which it reported as untranslatable, and which listeners it put on the Gateway. Then apply the output to your kind cluster with <code>gatewayClassName</code> changed to <code>eg</code> and test it as in the first lab.</p>
+</aside>
+
+<pre class="term"><code>$ go install github.com/kubernetes-sigs/ingress2gateway@v1.0.0
+$ ingress2gateway print --input-file catalog-ingress.yaml --providers=ingress-nginx &gt; catalog-gwapi.yaml</code></pre>
+
+<aside class="note prod">
+<p class="note-t">In production: migrate by hostname, not by big bang</p>
+<p>Move one hostname at a time, starting with the one whose Ingress has the fewest annotations, and keep the old path warm until the new one has carried full peak traffic. A DNS change is the cheapest rollback you will ever have, but only if the TTL was lowered before the cutover; with a one-hour TTL, a bad cutover lasts an hour no matter how fast you react.</p>
+</aside>

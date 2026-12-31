@@ -1,0 +1,262 @@
+<h2 id="c33-workloads">Workloads: the leak and the throttle</h2>
+
+<p>The first two cases share an uncomfortable property: every manifest was valid and Kubernetes did exactly what it promised. The failure lived where application behaviour meets resource enforcement, a boundary no single team owned.</p>
+
+<h3 id="c33-case-leak">Case 1: The leak everyone learned to ignore</h3>
+
+<p><strong>Context.</strong> <code>catalog</code> is Tidewater's product API, written in Python and running six replicas in <code>tidewater-prod</code>. Each container requests and is limited to 1 GiB of memory, following the advice in <a class="xref" href="#ch-10">Chapter 10</a> to set memory limits equal to requests. Eighteen months before this incident, a developer added an in-process cache to speed up product pages: a plain Python dictionary keyed by the full request URL. Catalog had restarted "now and then" ever since. A restart alert existed; it fired a few times a week, someone silenced it, the silence was renewed, and the alert became part of the furniture.</p>
+
+<h4>Timeline</h4>
+<dl class="kv">
+<dt>Tue 10:00</dt><dd>Release 4.12.0 rolls out. All six replicas are replaced within four minutes.</dd>
+<dt>12:14</dt><dd>All six catalog containers are OOM-killed within 40 seconds. For about 45 seconds the catalog Service has no ready endpoints and storefront product pages fail. The storefront error alert fires and clears before anyone opens a laptop.</dd>
+<dt>14:27</dt><dd>The same thing happens again. The on-call engineer declares a SEV2.</dd>
+<dt>14:40</dt><dd>4.12.0 is rolled back to 4.11.3.</dd>
+<dt>16:38</dt><dd>All six replicas are OOM-killed again, now on the old version.</dd>
+<dt>16:55</dt><dd>Mitigation: memory request and limit raised to 2 GiB. The kills stop.</dd>
+<dt>Wed 11:00</dt><dd>Root cause found in the cache. A bounded cache ships on Friday.</dd>
+</dl>
+
+<h4>Wrong turns</h4>
+<p>The first hypothesis was the release, and the timing fit perfectly: deploy at 10:00, outage two hours later. Rolling back is a sound mitigation when a release is the prime suspect, so the team was right to try it. The 16:38 repeat on the old version killed the hypothesis. The release did matter, but not as a cause: it restarted every replica at the same moment.</p>
+<p>The second hypothesis was node memory pressure. Two facts ruled it out. The containers were OOM-killed by their own cgroup (reason <code>OOMKilled</code>, exit code 137), not evicted by the kubelet, so no Pod showed <code>Evicted</code>. And no node reported a <code>MemoryPressure</code> condition. Catalog died because catalog hit catalog's limit.</p>
+
+<h4>Evidence</h4>
+<p><code>kubectl</code> was useless for the long view, because every Pod was two hours old:</p>
+
+<pre class="term"><code>$ kubectl get pods -n tidewater-prod -l app=catalog
+NAME                       READY   STATUS    RESTARTS      AGE
+catalog-7f9c6d8b5-2xkqp    1/1     Running   1 (9m ago)    2h37m
+catalog-7f9c6d8b5-8hzrt    1/1     Running   1 (9m ago)    2h36m
+catalog-7f9c6d8b5-c4nvw    1/1     Running   1 (9m ago)    2h36m
+catalog-7f9c6d8b5-k7d2m    1/1     Running   1 (9m ago)    2h35m
+catalog-7f9c6d8b5-q9xbt    1/1     Running   1 (9m ago)    2h34m
+catalog-7f9c6d8b5-w2lfs    1/1     Running   1 (9m ago)    2h34m
+$ kubectl describe pod catalog-7f9c6d8b5-2xkqp -n tidewater-prod | grep -A2 'Last State'
+    Last State:     Terminated
+      Reason:       OOMKilled
+      Exit Code:    137</code></pre>
+
+<p>The history lived in Prometheus, where you can sum a counter across every Pod that ever existed:</p>
+
+<pre class="code" data-lang="promql" data-title="catalog-restarts.promql"><code># catalog container restarts per day, across all Pods, old and new
+sum(increase(kube_pod_container_status_restarts_total{namespace="tidewater-prod", container="catalog"}[1d]))</code></pre>
+
+<p>Plotted over eighteen months, the line went from one restart every two days to three a day in winter to more than sixty a day the week before. Traffic had grown, and the marketing team had started adding tracking parameters (<code>utm_source</code>, <code>utm_campaign</code>) to every campaign link. Each new combination was a new cache key. The memory graph showed the shape in <a class="xref" href="#c33-fig-sync-sawtooth"></a>: straight climbs to the limit, a drop, another climb. After the 10:00 rollout, the six lines lay on top of each other.</p>
+
+<figure class="fig" id="c33-fig-sync-sawtooth">
+<div class="fig-frame">
+<svg viewBox="0 0 960 352" role="img" aria-label="Memory working set of three catalog replicas over eight hours after a rollout: all three climb at the same rate to the 1 GiB limit and are OOM-killed within seconds of each other, three times.">
+  <text class="t-sm" x="96" y="36">Working set per Pod, catalog, limit 1 GiB</text>
+  <line class="d-ln sig" x1="552" y1="32" x2="576" y2="32"/>
+  <text class="t-sm" x="584" y="36">replica 1</text>
+  <line class="d-ln acc" x1="668" y1="32" x2="692" y2="32"/>
+  <text class="t-sm" x="700" y="36">replica 2</text>
+  <line class="d-ln plum" x1="784" y1="32" x2="808" y2="32"/>
+  <text class="t-sm" x="816" y="36">replica 3</text>
+
+  <rect class="d-bad" x="311" y="96" width="24" height="200" rx="4"/>
+  <rect class="d-bad" x="532" y="96" width="36" height="200" rx="4"/>
+  <rect class="d-bad" x="753" y="96" width="48" height="200" rx="4"/>
+  <text class="t-sm t-bad t-mid" x="323" y="76">all three OOMKilled within 40 s</text>
+
+  <line class="d-grid" x1="96" y1="196" x2="900" y2="196"/>
+  <line class="d-ln thin" x1="96" y1="296" x2="900" y2="296"/>
+  <line class="d-ln bad dash" x1="96" y1="96" x2="900" y2="96"/>
+  <text class="t-sm t-end" x="88" y="100">1 GiB</text>
+  <text class="t-sm t-end" x="88" y="200">512 MiB</text>
+  <text class="t-sm t-end" x="88" y="300">0</text>
+
+  <polyline class="d-ln sig" points="96,237 317,96 317,237 538,96 538,237 759,96 759,237 900,147"/>
+  <polyline class="d-ln acc" points="96,240 323,96 323,240 550,96 550,240 777,96 777,240 900,162"/>
+  <polyline class="d-ln plum" points="96,234 329,96 329,234 562,96 562,234 795,96 795,234 900,172"/>
+  <text class="t-xs" x="104" y="276">all start together, caches empty</text>
+
+  <text class="t-sm t-mid" x="96" y="316">0 h</text>
+  <text class="t-sm t-mid" x="297" y="316">2 h</text>
+  <text class="t-sm t-mid" x="498" y="316">4 h</text>
+  <text class="t-sm t-mid" x="699" y="316">6 h</text>
+  <text class="t-sm t-mid" x="900" y="316">8 h</text>
+  <text class="t-xs t-end" x="900" y="336">hours since the 10:00 rollout</text>
+</svg>
+</div>
+<figcaption>After a rollout every replica starts with the same empty cache and receives the same share of traffic, so all of them reach the limit at nearly the same moment. Before the rollout the same kills were staggered across the day and looked like noise.</figcaption>
+</figure>
+
+<h4>Why it happened</h4>
+<p>Three conditions stacked. First, the cache had no bound: every distinct URL became a key that lived forever, so memory grew with the variety of URLs, not with load. Second, Kubernetes contained the leak perfectly. The cgroup killed the container at its limit, the kubelet restarted it in place, and the replica rejoined the Service. Because each container lived for hours, the crash back-off kept resetting and the Pods never showed <code>CrashLoopBackOff</code>, so the crash-loop alert never fired; the restart alert that did fire had been silenced into meaninglessness. The sociologist Diane Vaughan, studying the Challenger launch decision, called this <dfn>normalisation of deviance</dfn>: a warning sign that is survived again and again becomes accepted as normal, until the margin runs out. Third, the trigger: a rollout restarts every replica within minutes. Equal start, equal traffic, equal growth rate, so a staggered nuisance became a synchronised outage.</p>
+
+<aside class="note gotcha">
+<p class="note-t">Gotcha: RESTARTS forgets at every deploy</p>
+<p>The <code>RESTARTS</code> column counts restarts of containers in the current Pod. A rollout creates new Pods that start at zero, so months of restart history disappear from <code>kubectl</code> every time you deploy. Only metrics aggregated across Pods (<code>kube_pod_container_status_restarts_total</code> summed by container) keep the long view.</p>
+</aside>
+
+<h4>What changed</h4>
+<p>The fix replaced the dictionary with a bounded cache (50,000 entries, 10-minute expiry) and stripped tracking parameters from cache keys. Memory now plateaus near 400 MiB. The systemic changes mattered more. Any OOM kill in production now opens a ticket, using the kube-state-metrics series <code>kube_pod_container_status_last_terminated_reason{reason="OOMKilled"}</code> joined with a restart increase. Each service's runbook states its expected restart rate, which for almost every service is zero. Alertmanager silences now expire after seven days and are reviewed weekly, so a muted alert has to be defended out loud.</p>
+
+<div class="incident">
+  <div class="inc-head"><p class="inc-title">Case 1: The leak everyone learned to ignore</p><p class="inc-tag">Incident file</p></div>
+  <dl>
+    <dt>Symptom</dt><dd><p>Every catalog replica OOM-killed within 40 seconds, three times in one afternoon; product pages failed for about a minute each time.</p></dd>
+    <dt>Investigation</dt><dd><p>Rollback did not help. Kills were cgroup OOM kills, not evictions. Prometheus showed restarts rising for eighteen months and a straight-line memory climb per Pod.</p></dd>
+    <dt class="rc">Root cause</dt><dd><p>An unbounded in-process cache keyed by full URLs, made visible as an outage when a rollout synchronised all replicas. Restarts had been normalised and the alert silenced.</p></dd>
+    <dt class="fix">Fix</dt><dd><p>Raised the memory limit to 2 GiB as a mitigation, then shipped a bounded cache with normalised keys.</p></dd>
+    <dt>Prevention</dt><dd><p>Ticket on any OOM kill, expected restart rate per service, seven-day maximum on alert silences.</p></dd>
+  </dl>
+</div>
+
+<h3 id="c33-case-throttle">Case 2: The p99 cliff</h3>
+
+<p><strong>Context.</strong> <code>checkout</code> is the latency-critical order API, written in Go, with a p99 objective of 250 ms. Each container requests 1 CPU and 512 MiB and is limited to 2 CPUs and 512 MiB. It was built with Go 1.22 two years earlier and barely touched since, because it worked. Then a cost project consolidated the user node pool from 4-vCPU VMs (<code>Standard_D4ds_v5</code>) to 16-vCPU VMs (<code>Standard_D16ds_v5</code>): fewer, bigger nodes, less overhead per node. No application changed.</p>
+
+<h4>Timeline</h4>
+<dl class="kv">
+<dt>Tue 15:00</dt><dd>Node pool migration completes. Every checkout Pod now runs on a 16-vCPU node.</dd>
+<dt>Wed 12:10</dt><dd>Lunch peak. Checkout p99 climbs from 120 ms to 900 ms. p50 stays at 18 ms. The SLO burn-rate alert fires.</dd>
+<dt>12:25</dt><dd>The HPA reaches its maximum of 30 replicas. p99 barely moves.</dd>
+<dt>13:30</dt><dd>The peak passes and p99 recovers. The pattern repeats at the evening peak.</dd>
+<dt>Thu 10:40</dt><dd>Throttling identified; <code>GOMAXPROCS</code> set from the CPU limit. The lunch peak p99 is 110 ms.</dd>
+</dl>
+
+<h4>Wrong turns</h4>
+<p>The database was the first suspect, as it usually is for a slow order API. <code>orders-db</code> query latency was flat at 8 ms p99. The second idea was capacity, and the HPA had already acted on it: replicas went from 12 to 30 and the tail improved only slightly. The third idea was the new VM size itself, perhaps noisier hardware. Same CPU generation, same benchmark numbers.</p>
+<p>The idea that delayed the diagnosis most was a dashboard: average CPU per Pod was 0.9 cores against a 2-core limit, so "CPU cannot be the problem". That average was measured over a minute. The limit is enforced every 100 milliseconds.</p>
+
+<h4>Evidence</h4>
+<p>The throttling ratio, from the cAdvisor counters described in <a class="xref" href="#ch-10">Chapter 10</a>, settled it in one query: at peak, 40 to 60 percent of all scheduling periods for every checkout container ended throttled.</p>
+
+<pre class="code" data-lang="promql" data-title="checkout-throttling.promql"><code># fraction of CFS periods in which checkout was throttled, per Pod
+sum by (pod) (rate(container_cpu_cfs_throttled_periods_total{namespace="tidewater-prod", container="checkout"}[5m]))
+/
+sum by (pod) (rate(container_cpu_cfs_periods_total{namespace="tidewater-prod", container="checkout"}[5m]))</code></pre>
+
+<p>The second clue was in checkout's own startup log, which records the runtime's view of the machine:</p>
+
+<pre class="term"><code>$ kubectl logs -n tidewater-prod deploy/checkout | head -1
+{"level":"info","msg":"starting checkout","version":"1.8.2","go":"go1.22.6","gomaxprocs":16,"num_cpu":16}</code></pre>
+
+<h4>Why it happened</h4>
+<p>A 2-CPU limit becomes a CFS quota of 200 ms of CPU time per 100 ms period. Go before version 1.25 sizes its scheduler to the number of CPUs the process can see, which on the new nodes was 16, and ignores the cgroup limit. At peak, a burst of goroutines plus the garbage collector, which dedicates a quarter of <code>GOMAXPROCS</code> to background marking, ran 16 threads in parallel and spent the whole quota in about 12.5 ms. The kernel then throttled the container for the remaining 87.5 ms of the period. Any request that arrived in that window waited, as <a class="xref" href="#c33-fig-cfs-throttle"></a> shows, and a request that spanned several periods waited several times. On the old 4-vCPU nodes the worst case was 50 ms of running then 50 ms of waiting, and bursts that large were rare. The node change quadrupled the parallelism without anyone touching checkout.</p>
+
+<figure class="fig" id="c33-fig-cfs-throttle">
+<div class="fig-frame">
+<svg viewBox="0 0 960 352" role="img" aria-label="Two 100 millisecond CFS periods. With 16 threads and a 2-CPU limit the quota is spent in 12.5 ms and the container is throttled for 87.5 ms, so a request arriving at 20 ms finishes at 105 ms. With 2 threads the same quota lasts the whole period and the request finishes at 30 ms.">
+  <text class="t-sm t-mid" x="296" y="36">period 1: 200 ms of quota</text>
+  <text class="t-sm t-mid" x="696" y="36">period 2: 200 ms of quota</text>
+
+  <text class="t-b" x="96" y="70">16 threads, limit 2 CPUs</text>
+  <text class="t-sm" x="312" y="70">all 16 threads spend the quota in 12.5 ms</text>
+  <rect class="d-pod" x="96" y="84" width="50" height="40" rx="4"/>
+  <rect class="d-bad" x="146" y="84" width="350" height="40" rx="4"/>
+  <rect class="d-pod" x="496" y="84" width="50" height="40" rx="4"/>
+  <rect class="d-bad" x="546" y="84" width="350" height="40" rx="4"/>
+  <text class="t-xs t-mid" x="121" y="108">run</text>
+  <text class="t-xs t-mid" x="521" y="108">run</text>
+  <text class="t-sm t-mid" x="321" y="109">throttled 87.5 ms</text>
+  <text class="t-sm t-mid" x="721" y="109">throttled 87.5 ms</text>
+  <g class="d-step sig"><circle cx="176" cy="148" r="10"/><text x="176" y="152">R</text></g>
+  <line class="d-ln bad" x1="188" y1="148" x2="512" y2="148" marker-end="url(#ah-bad)"/>
+  <text class="t-sm t-bad t-mid" x="346" y="176">request arrives at 20 ms, finishes at 105 ms</text>
+
+  <text class="t-b" x="96" y="212">2 threads, limit 2 CPUs</text>
+  <text class="t-sm" x="304" y="212">2 threads spread the same quota over the whole period</text>
+  <rect class="d-pod" x="96" y="224" width="398" height="40" rx="4"/>
+  <rect class="d-pod" x="498" y="224" width="398" height="40" rx="4"/>
+  <text class="t-sm t-mid" x="295" y="249">2 × 100 ms = 200 ms, never throttled</text>
+  <text class="t-sm t-mid" x="697" y="249">2 × 100 ms = 200 ms, never throttled</text>
+  <g class="d-step sig"><circle cx="176" cy="288" r="10"/><text x="176" y="292">R</text></g>
+  <line class="d-ln acc" x1="188" y1="288" x2="212" y2="288" marker-end="url(#ah-acc)"/>
+  <text class="t-sm t-acc" x="228" y="292">finishes at 30 ms</text>
+
+  <line class="d-ln thin" x1="96" y1="312" x2="96" y2="318"/>
+  <line class="d-ln thin" x1="496" y1="312" x2="496" y2="318"/>
+  <line class="d-ln thin" x1="896" y1="312" x2="896" y2="318"/>
+  <text class="t-sm t-mid" x="96" y="336">0 ms</text>
+  <text class="t-sm t-mid" x="496" y="336">100 ms</text>
+  <text class="t-sm t-mid" x="896" y="336">200 ms</text>
+</svg>
+</div>
+<figcaption>CFS hands out quota per 100 ms period. Sixteen threads spend a 2-CPU quota in 12.5 ms and then wait, so a request that lands in the gap waits for the next period. Two threads spread the same quota across the whole period, and the average CPU graph looks identical in both cases.</figcaption>
+</figure>
+
+<aside class="note debug">
+<p class="note-t">Debug it: is it throttling?</p>
+<p><strong>Symptom:</strong> p99 rises at peak while p50 stays flat and average CPU sits well below the limit. <strong>Check:</strong> run the throttling ratio query above. In a container that has a shell, read <code>/sys/fs/cgroup/cpu.max</code> (quota and period in microseconds) and <code>/sys/fs/cgroup/cpu.stat</code> twice, ten seconds apart. <strong>Interpret:</strong> divide the change in <code>nr_throttled</code> by the change in <code>nr_periods</code>. For a latency-critical service, anything above a few percent deserves attention, and a rising <code>throttled_usec</code> that tracks your latency graph is a confession.</p>
+</aside>
+
+<h4>What changed</h4>
+<p>The immediate fix gave the Go runtime the right number. The downward API exposes the container's CPU limit; with a divisor of 1 the kubelet rounds a fractional limit up to a whole number, so a limit of <code>1500m</code> becomes 2:</p>
+
+<pre class="code" data-lang="yaml" data-title="checkout-deployment.yaml (container excerpt)" data-hl="18-23"><code>apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: checkout
+  namespace: tidewater-prod
+spec:
+  selector:
+    matchLabels:
+      app: checkout
+  template:
+    metadata:
+      labels:
+        app: checkout
+    spec:
+      containers:
+        - name: checkout
+          image: ghcr.io/tidewater/checkout:1.8.2
+          env:
+            - name: GOMAXPROCS
+              valueFrom:
+                resourceFieldRef:
+                  resource: limits.cpu
+                  divisor: "1"
+          resources:
+            requests:
+              cpu: "1"
+              memory: 512Mi
+            limits:
+              cpu: "2"
+              memory: 512Mi</code></pre>
+
+<p>The team debated removing the CPU limit entirely, the trade-off <a class="xref" href="#ch-10">Chapter 10</a> lays out, and kept it: with the runtime sized correctly, throttling fell below 1 percent and the limit still protected neighbours on the large nodes. Two guardrails followed. A throttling ratio above 10 percent for any latency-critical service now raises a warning. And node-shape changes went onto the change checklist as application changes, because Go, <code>nginx</code> with <code>worker_processes auto</code>, and any code that calls Python's <code>os.cpu_count()</code> size themselves from the host's CPU count, not from the container's limit.</p>
+
+<aside class="note gotcha">
+<p class="note-t">Gotcha: the fix has an expiry date</p>
+<p>Go 1.25 and later read the cgroup CPU limit and set <code>GOMAXPROCS</code> themselves, and keep it updated if the limit changes, for modules whose <code>go.mod</code> declares Go 1.25 or newer. Setting the <code>GOMAXPROCS</code> environment variable switches that behaviour off. When checkout moved to Go 1.25 a year later, the team removed the variable so the runtime could manage it.</p>
+</aside>
+
+<aside class="note deep">
+<p class="note-t">Under the hood: why throttling can happen below the quota</p>
+<p>CFS does not hand the whole quota to the cgroup at once. Each CPU's run queue pulls quota from the cgroup's global pool in slices, 5 ms by default (<code>sched_cfs_bandwidth_slice_us</code>). A thread can be throttled on one CPU while unspent slice time sits on another, so short, spiky, highly parallel workloads see some throttling even when their total use stays under the quota. cgroup v2 offers <code>cpu.max.burst</code> to bank unused quota for bursts, but the Pod spec has no field for it, which is one more reason to size runtime parallelism to the limit rather than hope the scheduler smooths it out.</p>
+</aside>
+
+<aside class="note lab">
+<p class="note-t">Try it: watch a container get throttled</p>
+<p>Apply this Pod to your kind cluster. It runs four busy loops under a 200m limit, so it needs 4 CPUs of work and gets 0.2.</p>
+<pre class="code" data-lang="yaml" data-title="throttle-lab.yaml"><code>apiVersion: v1
+kind: Pod
+metadata:
+  name: throttle-lab
+spec:
+  containers:
+    - name: burn
+      image: busybox:1.36
+      command: ["sh", "-c", "for i in 1 2 3 4; do (while :; do :; done) &amp; done; wait"]
+      resources:
+        requests:
+          cpu: 100m
+        limits:
+          cpu: 200m</code></pre>
+<p>Run <code>kubectl exec throttle-lab -- cat /sys/fs/cgroup/cpu.max</code> and you should see <code>20000 100000</code>: 20 ms of quota per 100 ms period. Then read <code>/sys/fs/cgroup/cpu.stat</code> twice, a few seconds apart. <code>nr_throttled</code> grows almost exactly as fast as <code>nr_periods</code>, while <code>kubectl top pod throttle-lab</code> reports a calm 200m. That gap between "using its share" and "throttled almost every period" is Case 2 in miniature. If <code>cpu.max</code> does not exist, your Docker host is still on cgroup v1. Delete the Pod when you are done.</p>
+</aside>
+
+<div class="incident">
+  <div class="inc-head"><p class="inc-title">Case 2: The p99 cliff</p><p class="inc-tag">Incident file</p></div>
+  <dl>
+    <dt>Symptom</dt><dd><p>Checkout p99 rose from 120 ms to 900 ms at every peak after a node pool migration; p50 and average CPU looked normal.</p></dd>
+    <dt>Investigation</dt><dd><p>Database and hardware ruled out; scaling out helped little. The throttling ratio was 40 to 60 percent and the runtime reported <code>gomaxprocs: 16</code> under a 2-CPU limit.</p></dd>
+    <dt class="rc">Root cause</dt><dd><p>Go 1.22 sized its parallelism to the 16-vCPU node, so bursts spent the CFS quota in 12.5 ms and stalled for the rest of each 100 ms period.</p></dd>
+    <dt class="fix">Fix</dt><dd><p><code>GOMAXPROCS</code> set from <code>limits.cpu</code> through the downward API; later, Go 1.25 with the variable removed.</p></dd>
+    <dt>Prevention</dt><dd><p>Throttling-ratio warning for latency-critical services; node-shape changes reviewed as application changes.</p></dd>
+  </dl>
+</div>

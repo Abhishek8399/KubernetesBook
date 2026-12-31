@@ -1,0 +1,118 @@
+<p>Chapter 33 ended with twelve incidents at Tidewater. Read them again and a pattern shows: almost none needed new knowledge to prevent. A probe without a dependency check, a PodDisruptionBudget, an alert on a growing etcd database, a stabilization window on an autoscaler. The knowledge was in the book. What was missing was a habit of checking for it before production found the gap. This last chapter turns the knowledge of the previous thirty-three chapters into those habits and tools: a readiness checklist with a reason behind every line, a gallery of anti-patterns with their fixes, the questions to ask of any design, a production platform for Tidewater built decision by decision, interview answers, a plan for the certification exams and for your next ninety days, a method for keeping up with a project that ships three releases a year, and finally one walk through the whole system from a commit to a customer's payment.</p>
+
+<h2 id="c34-what-ready">What production-ready means</h2>
+
+<p>A service is <dfn>production-ready</dfn> when it keeps meeting its users' expectations while the things around it fail, change and grow, and when the people who run it can see, fix and pay for it without heroics. That definition is deliberately about behaviour, not about YAML. A Deployment with a readiness probe is not ready if the probe returns 200 while the database is unreachable. A Deployment with a PodDisruptionBudget is not ready if the budget's selector matches no Pods. Every item in this chapter's checklist exists because a real cluster violated it and someone got paged.</p>
+
+<aside class="note analogy">
+<p class="note-t">Think of it like this</p>
+<p>Airline pilots run a written pre-flight checklist before every departure, including captains with twenty thousand hours. They know how to fly. The checklist exists because experts skip boring steps when they are tired, rushed or confident, and the boring steps are what crash planes. A production readiness checklist is the same tool for the same reason: it is not a test of what you know, it is protection against what you forget at 18:00 on release day.</p>
+</aside>
+
+<h3 id="c34-ready-properties">Readiness is a set of properties</h3>
+
+<p>Break "keeps working while everything changes" into properties you can check. Each one maps to chapters you have already read.</p>
+
+<dl class="kv">
+  <dt>Correctly specified</dt><dd>The scheduler, kubelet and autoscalers have the facts they need: requests, probes, labels, a security context. Without them every controller guesses (<a class="xref" href="#ch-06">Chapter 6</a>, <a class="xref" href="#ch-10">Chapter 10</a>).</dd>
+  <dt>Survives failure</dt><dd>Losing a container, a node or a zone degrades the service at most briefly, and voluntary disruptions such as drains never take it down (<a class="xref" href="#ch-23">Chapter 23</a>).</dd>
+  <dt>Secure by default</dt><dd>It runs with the least privilege that works: restricted Pod security, its own identity, no long-lived secrets, signed images, a default-deny network (<a class="xref" href="#ch-19">Chapters 19</a> to <a class="xref" href="#ch-21">21</a>).</dd>
+  <dt>Observable</dt><dd>When it misbehaves, a dashboard shows it before a customer does, an alert reaches the owning team, and logs, metrics and traces let you find the cause (<a class="xref" href="#ch-24">Chapter 24</a>).</dd>
+  <dt>Operable</dt><dd>It can be deployed, rolled back, upgraded, scaled and restored by someone other than its author, using documented, rehearsed steps (<a class="xref" href="#ch-26">Chapter 26</a>, <a class="xref" href="#ch-27">Chapter 27</a>).</dd>
+  <dt>Affordable</dt><dd>Its requests match what it uses, its cost is attributed to an owner, and idle capacity is a decision rather than an accident.</dd>
+</dl>
+
+<p>Notice what the list leaves out: "uses the latest tools" and "follows best practice". Neither is a property of a running service. A team can run a boring, well-understood stack and be fully production-ready, or install every CNCF project and be one bad deploy from an outage.</p>
+
+<h3 id="c34-enforce">A checklist only works when machines enforce it</h3>
+
+<p>A checklist that lives in a wiki decays. People copy last year's manifest, a Helm chart refactor renames a label, a new team never hears about the rules. The durable approach is to push each checklist item as early as it can go, into the place where a machine checks it on every change. <a class="xref" href="#c34-fig-enforcement"></a> shows the four places, and the split that decides where an item can live.</p>
+
+<figure class="fig" id="c34-fig-enforcement">
+<div class="fig-frame">
+<svg viewBox="0 0 960 364" role="img" aria-label="Four enforcement stages from left to right: authoring templates, CI checks, admission control and runtime audits. The first three check a single manifest; runtime checks need live cluster state. A feedback arrow returns runtime findings to the templates.">
+  <!-- brackets -->
+  <text class="t-sm t-acc t-mid" x="364" y="28">static checks: one manifest is enough</text>
+  <path class="d-ln acc thin" d="M32 46 V38 H696 V46"/>
+  <text class="t-sm t-sig t-mid" x="828" y="28">needs live cluster state</text>
+  <path class="d-ln sig thin" d="M728 46 V38 H928 V46"/>
+
+  <!-- stage headers -->
+  <rect class="d-cp" x="32" y="56" width="200" height="56" rx="8"/>
+  <g class="d-step"><circle cx="54" cy="84" r="10"/><text x="54" y="88">1</text></g>
+  <text class="t-b" x="74" y="80">Author</text>
+  <text class="t-sm" x="74" y="98">golden-path templates</text>
+
+  <rect class="d-cp" x="264" y="56" width="200" height="56" rx="8"/>
+  <g class="d-step"><circle cx="286" cy="84" r="10"/><text x="286" y="88">2</text></g>
+  <text class="t-b" x="306" y="80">CI</text>
+  <text class="t-sm" x="306" y="98">kubeconform, conftest</text>
+
+  <rect class="d-cp" x="496" y="56" width="200" height="56" rx="8"/>
+  <g class="d-step"><circle cx="518" cy="84" r="10"/><text x="518" y="88">3</text></g>
+  <text class="t-b" x="538" y="80">Admission</text>
+  <text class="t-sm" x="538" y="98">PSA, VAP, Kyverno</text>
+
+  <rect class="d-pod" x="728" y="56" width="200" height="56" rx="8"/>
+  <g class="d-step sig"><circle cx="750" cy="84" r="10"/><text x="750" y="88">4</text></g>
+  <text class="t-b" x="770" y="80">Runtime</text>
+  <text class="t-sm" x="770" y="98">audits, alerts, drills</text>
+
+  <line class="d-ln" x1="234" y1="84" x2="260" y2="84" marker-end="url(#ah)"/>
+  <line class="d-ln" x1="466" y1="84" x2="492" y2="84" marker-end="url(#ah)"/>
+  <line class="d-ln" x1="698" y1="84" x2="724" y2="84" marker-end="url(#ah)"/>
+
+  <!-- item panels -->
+  <rect class="d-soft" x="32" y="128" width="200" height="124" rx="8"/>
+  <text class="t-sm" x="48" y="154">requests from template</text>
+  <text class="t-sm" x="48" y="178">probes pre-wired</text>
+  <text class="t-sm" x="48" y="202">restricted securityContext</text>
+  <text class="t-sm" x="48" y="226">owner and cost labels</text>
+
+  <rect class="d-soft" x="264" y="128" width="200" height="124" rx="8"/>
+  <text class="t-sm" x="280" y="154">schema and API versions</text>
+  <text class="t-sm" x="280" y="178">missing requests, probes</text>
+  <text class="t-sm" x="280" y="202">image scan, SBOM, sign</text>
+  <text class="t-sm" x="280" y="226">removed APIs</text>
+
+  <rect class="d-soft" x="496" y="128" width="200" height="124" rx="8"/>
+  <text class="t-sm" x="512" y="154">Pod Security restricted</text>
+  <text class="t-sm" x="512" y="178">registry allowlist</text>
+  <text class="t-sm" x="512" y="202">signature verified</text>
+  <text class="t-sm" x="512" y="226">requests present</text>
+
+  <rect class="d-soft" x="728" y="128" width="200" height="124" rx="8"/>
+  <text class="t-sm" x="744" y="154">PDB matches its Pods</text>
+  <text class="t-sm" x="744" y="178">replicas actually spread</text>
+  <text class="t-sm" x="744" y="202">probes reflect health</text>
+  <text class="t-sm" x="744" y="226">restore drill passes</text>
+
+  <!-- feedback -->
+  <path class="d-ln sig dash" d="M828 252 V316 H132 V256" marker-end="url(#ah-sig)"/>
+  <text class="t-sm t-mid" x="480" y="340">every runtime finding becomes a template default or a policy</text>
+</svg>
+</div>
+<figcaption>Push each checklist item as far left as it can go. Anything visible in one manifest belongs in templates, CI and admission; anything that depends on live state, such as whether a PDB selects real Pods, can only be caught by a runtime audit.</figcaption>
+</figure>
+
+<p>The split matters. A rule like "every container has a memory request" is <em>static</em>: you can check it by reading one manifest, so it belongs in the golden-path template, in CI with <code>kubeconform</code> and <code>conftest</code> or the Kyverno CLI, and in admission control as a ValidatingAdmissionPolicy (<a class="xref" href="#ch-20">Chapter 20</a>). A rule like "the PodDisruptionBudget protects the checkout Pods" is <em>live</em>: the PDB and the Pods are separate objects, written at different times, possibly by different tools, and only the running cluster knows whether the selector matches. Live rules need a scheduled audit or an alert on cluster state, such as the kube-state-metrics series <code>kube_poddisruptionbudget_status_expected_pods</code>. The incident in <a class="xref" href="#c34-antipatterns"></a> is what happens when a team treats a live rule as if it were static.</p>
+
+<aside class="note prod">
+<p class="note-t">In production</p>
+<p>Roll out new admission rules in three steps: <code>Audit</code>, then <code>Warn</code>, then <code>Deny</code> (ValidatingAdmissionPolicy supports all three as <code>validationActions</code>). Two weeks in audit mode on a busy cluster shows you every workload that would break, and gives their owners time to fix them before enforcement turns a policy into an outage.</p>
+</aside>
+
+<h3 id="c34-review-process">Running a readiness review</h3>
+
+<p>A <dfn>production readiness review</dfn> (PRR) is a structured conversation, held before launch and repeated after major changes, in which the team that owns a service walks a reviewer through the checklist and shows evidence for each item. Evidence means output, not assertions: a dashboard link, a <code>kubectl get pdb</code> showing allowed disruptions, the date of the last restore drill. Three rules keep reviews useful:</p>
+
+<ol>
+  <li><strong>Classify items as must or should.</strong> A must blocks launch (no requests, no readiness probe, no owner on the pager). A should becomes a ticket with a date.</li>
+  <li><strong>Exceptions expire.</strong> "No PDB because the service is a singleton" is a legitimate decision. Record it with an owner and an expiry date, so it is revisited rather than forgotten.</li>
+  <li><strong>Review the template, not every service.</strong> If forty services come from one golden-path chart, review the chart once and spot-check the services for drift. Reviewer time goes to the services that deviate.</li>
+</ol>
+
+<aside class="note deep">
+<p class="note-t">Under the hood: Kubernetes reviews itself the same way</p>
+<p>The Kubernetes project runs its own production readiness review. Every Kubernetes Enhancement Proposal (KEP, covered in <a class="xref" href="#c34-staying-current"></a>) must pass a PRR before a feature can graduate to the next stage. The KEP template asks the author how to enable and roll back the feature, what happens during a mixed-version upgrade, which metrics show the feature is healthy, what it depends on, how it scales and how to troubleshoot it. Those questions transfer almost word for word to your own services, and reading a few PRR sections of real KEPs is a cheap education in how the people who build Kubernetes think about failure.</p>
+</aside>

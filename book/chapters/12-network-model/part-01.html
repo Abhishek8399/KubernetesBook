@@ -1,0 +1,156 @@
+<p>When Tidewater's <code>checkout</code> service calls <code>catalog</code>, a TCP packet leaves one Pod and arrives in another, often on a different machine. No Kubernetes component touches that packet. Kubernetes only writes down a contract that says what a Pod's network must look like. Separate programs, called network plugins, make the contract true by programming the Linux kernel on every node. This chapter teaches the contract and the machinery underneath it, down to the routing table entry and the 50-byte tunnel header. Every networking problem you will meet later, in Services, DNS, ingress or policy, sits on top of this layer.</p>
+
+<h2 id="c12-four-problems">Four problems and three rules</h2>
+
+<p>The Kubernetes documentation splits cluster networking into four problems. Keeping them apart is your first debugging skill: "the network is broken" tells you nothing, while "Pod-to-Service works but external-to-Service does not" points at the component to inspect.</p>
+
+<h3 id="c12-the-four">The four problems</h3>
+
+<ol>
+  <li><strong>Container-to-container.</strong> Containers in one Pod share a <dfn>network namespace</dfn> (a private copy of the Linux network stack, explained in <a class="xref" href="#c12-linux-primer"></a>), so they share one IP address and one set of ports and talk over <code>localhost</code>. Chapter 6 showed how the Pod sandbox sets this up.</li>
+  <li><strong>Pod-to-Pod.</strong> Any Pod must reach any other Pod by its IP address, on the same node or a different one. This is the core problem of this chapter, and the job of the network plugin.</li>
+  <li><strong>Pod-to-Service.</strong> Pods come and go, so clients call a stable virtual IP instead. Something on every node rewrites that virtual IP into a real Pod IP. That something is kube-proxy, or a replacement built on eBPF (programs loaded into the kernel, <a class="xref" href="#c12-ebpf"></a>), covered in <a class="xref" href="#ch-13">Chapter 13</a>.</li>
+  <li><strong>External-to-Service.</strong> Traffic from outside the cluster must find a node and then a Pod. NodePort and LoadBalancer Services (<a class="xref" href="#ch-13">Chapter 13</a>) and Ingress and Gateway API (<a class="xref" href="#ch-15">Chapter 15</a>) solve it.</li>
+</ol>
+
+<figure class="fig" id="c12-fig-four-problems">
+<div class="fig-frame">
+<svg viewBox="0 0 960 440" role="img" aria-label="Four panels: containers in one Pod talk over localhost; a Pod on one node reaches a Pod on another node by its IP without NAT; a Pod calls a Service virtual IP that is rewritten to one backend Pod; an external client reaches a Pod through a cloud load balancer and a node.">
+  <rect class="d-soft" x="24" y="24" width="440" height="192" rx="10"/>
+  <rect class="d-soft" x="496" y="24" width="440" height="192" rx="10"/>
+  <rect class="d-soft" x="24" y="232" width="440" height="192" rx="10"/>
+  <rect class="d-soft" x="496" y="232" width="440" height="192" rx="10"/>
+
+  <!-- panel 1: container to container -->
+  <g class="d-step"><circle cx="52" cy="52" r="10"/><text x="52" y="56">1</text></g>
+  <text class="t-b" x="72" y="57">Container to container</text>
+  <rect class="d-pod" x="56" y="72" width="376" height="96" rx="8"/>
+  <text class="t-sm t-mono" x="72" y="92">checkout Pod: one IP, one port space</text>
+  <rect class="d-box" x="96" y="108" width="104" height="40" rx="6"/>
+  <text class="t-mid" x="148" y="133">app</text>
+  <rect class="d-box" x="296" y="108" width="104" height="40" rx="6"/>
+  <text class="t-mid" x="348" y="133">sidecar</text>
+  <line class="d-ln acc" x1="204" y1="128" x2="292" y2="128" marker-end="url(#ah-acc)"/>
+  <text class="t-sm t-mid" x="248" y="120">localhost</text>
+  <text class="t-sm" x="52" y="196">Solved by the Pod's shared network namespace</text>
+
+  <!-- panel 2: pod to pod -->
+  <g class="d-step"><circle cx="524" cy="52" r="10"/><text x="524" y="56">2</text></g>
+  <text class="t-b" x="544" y="57">Pod to Pod</text>
+  <rect class="d-zone" x="520" y="72" width="160" height="96" rx="10"/>
+  <text class="t-cap" x="532" y="90">Node 1</text>
+  <rect class="d-pod" x="532" y="104" width="136" height="48" rx="6"/>
+  <text class="t-mono t-mid" x="600" y="133">10.244.1.4</text>
+  <rect class="d-zone" x="752" y="72" width="160" height="96" rx="10"/>
+  <text class="t-cap" x="764" y="90">Node 2</text>
+  <rect class="d-pod" x="764" y="104" width="136" height="48" rx="6"/>
+  <text class="t-mono t-mid" x="832" y="133">10.244.2.3</text>
+  <line class="d-ln acc" x1="668" y1="128" x2="760" y2="128" marker-end="url(#ah-acc)"/>
+  <text class="t-sm t-mid" x="716" y="118">no NAT</text>
+  <text class="t-sm" x="524" y="196">Solved by the CNI plugin on every node</text>
+
+  <!-- panel 3: pod to service -->
+  <g class="d-step"><circle cx="52" cy="260" r="10"/><text x="52" y="264">3</text></g>
+  <text class="t-b" x="72" y="265">Pod to Service</text>
+  <rect class="d-pod" x="44" y="300" width="104" height="48" rx="6"/>
+  <text class="t-mid" x="96" y="329">checkout</text>
+  <rect class="d-net" x="184" y="300" width="128" height="48" rx="6"/>
+  <text class="t-b t-mid" x="248" y="320">catalog VIP</text>
+  <text class="t-sm t-mono t-mid" x="248" y="338">10.96.0.40</text>
+  <rect class="d-pod" x="352" y="284" width="96" height="32" rx="6"/>
+  <text class="t-sm t-mono t-mid" x="400" y="305">10.244.2.3</text>
+  <rect class="d-pod" x="352" y="332" width="96" height="32" rx="6"/>
+  <text class="t-sm t-mono t-mid" x="400" y="353">10.244.3.7</text>
+  <line class="d-ln acc" x1="148" y1="324" x2="180" y2="324" marker-end="url(#ah-acc)"/>
+  <path class="d-ln acc" d="M312 324 H332 V300 H348" marker-end="url(#ah-acc)"/>
+  <path class="d-ln thin dash" d="M332 324 V348 H348" marker-end="url(#ah)"/>
+  <text class="t-sm" x="52" y="404">Solved by kube-proxy or eBPF rewriting the VIP</text>
+
+  <!-- panel 4: external to service -->
+  <g class="d-step"><circle cx="524" cy="260" r="10"/><text x="524" y="264">4</text></g>
+  <text class="t-b" x="544" y="265">External to Service</text>
+  <rect class="d-box" x="520" y="300" width="104" height="48" rx="6"/>
+  <text class="t-mid" x="572" y="329">client</text>
+  <rect class="d-net" x="656" y="300" width="112" height="48" rx="6"/>
+  <text class="t-mid" x="712" y="329">cloud LB</text>
+  <rect class="d-zone" x="792" y="280" width="128" height="88" rx="10"/>
+  <text class="t-cap" x="804" y="298">Node</text>
+  <rect class="d-pod" x="808" y="308" width="96" height="40" rx="6"/>
+  <text class="t-sm t-mid" x="856" y="332">storefront</text>
+  <line class="d-ln acc" x1="624" y1="324" x2="652" y2="324" marker-end="url(#ah-acc)"/>
+  <line class="d-ln acc" x1="768" y1="328" x2="804" y2="328" marker-end="url(#ah-acc)"/>
+  <text class="t-sm" x="524" y="404">Solved by NodePort, LoadBalancer, Ingress, Gateway</text>
+</svg>
+</div>
+<figcaption>Each of the four problems has a different owner. When traffic fails, first decide which of the four paths is broken; that tells you which component to inspect.</figcaption>
+</figure>
+
+<div class="tbl-wrap">
+<table>
+<thead><tr><th>Problem</th><th>Tidewater example</th><th>Solved by</th><th>Deep dive</th></tr></thead>
+<tbody>
+<tr><td>Container to container</td><td><code>checkout</code> scrapes its sidecar on <code>localhost:9090</code></td><td>Shared Pod network namespace</td><td>Chapter 6</td></tr>
+<tr><td>Pod to Pod</td><td><code>checkout</code> connects to <code>10.244.2.3:8080</code></td><td>CNI plugin</td><td>This chapter</td></tr>
+<tr><td>Pod to Service</td><td><code>checkout</code> calls <code>catalog.tidewater.svc</code></td><td>kube-proxy or eBPF, plus CoreDNS</td><td>Chapters 13 and 14</td></tr>
+<tr><td>External to Service</td><td>A shopper loads the <code>storefront</code></td><td>LoadBalancer, Ingress, Gateway API</td><td>Chapters 13 and 15</td></tr>
+</tbody>
+</table>
+</div>
+
+<h3 id="c12-three-rules">The three rules of the model</h3>
+
+<p>Kubernetes never says <em>how</em> Pod-to-Pod networking must work. It states rules and lets anyone implement them. The <dfn>Kubernetes network model</dfn> is this short list:</p>
+
+<ol>
+  <li><strong>Every Pod gets its own IP address</strong>, unique across the cluster. All containers in the Pod share it.</li>
+  <li><strong>Every Pod can reach every other Pod without NAT</strong>, on any node. <dfn>NAT</dfn> (network address translation) means rewriting a packet's source or destination address in flight. The rule says the receiver sees the sender's real Pod IP as the source.</li>
+  <li><strong>Agents on a node can reach every Pod on that node.</strong> The kubelet and system daemons run in the node's own network namespace and must be able to open connections to local Pods.</li>
+</ol>
+
+<p>The reason for these rules is the world before them. Docker's default network gave each container a private address hidden behind its host. To reach a container from elsewhere you published a port (<code>docker run -p 8080:80</code>), so every service needed a unique host port, discovery had to track host and port pairs, and an application that reported its own address reported one nobody else could use. That last point breaks real software: a Kafka broker advertises its listener address to clients, and a PostgreSQL replica registers its address with the primary. If NAT sits in between, the advertised address is wrong.</p>
+
+<p>IP-per-Pod removes all of that. A Pod behaves like a small virtual machine on a flat network: it can listen on port 8080 without coordinating with anyone, and the address it sees on its own <code>eth0</code> is the address everyone else uses.</p>
+
+<aside class="note analogy">
+<p class="note-t">Think of it like this</p>
+<p>Docker's port mapping is a hotel switchboard. The hotel has one public phone number, and you reach a guest by asking for extension 8080; the guest cannot give anyone their own number, because they do not have one. Kubernetes gives every Pod its own direct line, like flats in an apartment block where each has its own street address. Anyone can call anyone directly, and the number on caller ID is the real one.</p>
+</aside>
+
+<p>Rule 3 exists for health checks. The kubelet sends liveness and readiness probes from the node's network namespace to the Pod's IP. That is also why most NetworkPolicy implementations always allow traffic from a node to its own Pods (<a class="xref" href="#ch-16">Chapter 16</a>).</p>
+
+<p>The rules are just as important for what they leave out:</p>
+
+<ul>
+  <li><strong>No isolation.</strong> All Pods can reach all Pods by default. Restricting that is the job of NetworkPolicy (<a class="xref" href="#ch-16">Chapter 16</a>).</li>
+  <li><strong>No encryption.</strong> Pod traffic crosses the wire in the clear unless the plugin or a service mesh encrypts it (<a class="xref" href="#ch-17">Chapter 17</a>).</li>
+  <li><strong>Nothing about egress.</strong> Traffic to the internet is usually translated to a node or cloud NAT address; rule 2 covers only Pod-to-Pod traffic (<a class="xref" href="#c12-egress"></a>).</li>
+  <li><strong>No promise that outsiders can reach Pod IPs.</strong> With an overlay network, which tunnels Pod traffic between nodes (<a class="xref" href="#c12-routing-models"></a>), a VM outside the cluster cannot route to <code>10.244.2.3</code> at all.</li>
+  <li><strong>No mandated technology.</strong> Bridges, routes, tunnels and cloud fabrics all qualify.</li>
+</ul>
+
+<p>One extension appears in the official docs: on platforms that support it, a Pod running in the host's network namespace (<code>hostNetwork: true</code>, see <a class="xref" href="#c12-host-networking"></a>) still reaches all Pods on all nodes without NAT.</p>
+
+<h3 id="c12-who-does-what">Who implements the model</h3>
+
+<p>No single component owns the network. Five parties share the work, and knowing who does what tells you where to look.</p>
+
+<dl class="kv">
+  <dt>kubelet</dt><dd>Asks the container runtime to create the Pod sandbox, then records the IP it gets back in <code>status.podIP</code> and <code>status.podIPs</code>.</dd>
+  <dt>Container runtime</dt><dd>containerd or CRI-O creates the Pod's network namespace and calls the network plugin to wire it up.</dd>
+  <dt>CNI plugin</dt><dd>An executable that follows the <dfn>Container Network Interface</dfn> (CNI) specification: it gives the namespace an interface and an IP, and connects it to the node and the rest of the cluster. Most plugins also run an agent DaemonSet, such as <code>calico-node</code>, <code>cilium</code> or <code>kube-flannel</code>, that programs routes and tunnels.</dd>
+  <dt>kube-proxy</dt><dd>Turns Service virtual IPs into Pod IPs on every node. eBPF plugins can replace it (<a class="xref" href="#ch-13">Chapter 13</a>).</dd>
+  <dt>cloud-controller-manager</dt><dd>On some platforms it programs cloud route tables for Pod ranges and creates cloud load balancers.</dd>
+</dl>
+
+<p>The dependency on the plugin is hard. A node has no Pod network until a CNI configuration exists, and the runtime reports that to the kubelet, which keeps the node <code>NotReady</code>. On a fresh kubeadm cluster, or a kind cluster created with <code>networking.disableDefaultCNI: true</code>, this is the first thing you see, and CoreDNS stays <code>Pending</code> for the same reason:</p>
+
+<pre class="term"><code>$ kubectl get nodes
+NAME                  STATUS     ROLES           AGE   VERSION
+codex-control-plane   NotReady   control-plane   94s   v1.36.0
+$ kubectl describe node codex-control-plane | grep NetworkReady
+  Ready            False   ...   KubeletNotReady   container runtime network not ready: NetworkReady=false reason:NetworkPluginNotReady message:Network plugin returns error: cni plugin not initialized</code></pre>
+
+<aside class="note gotcha">
+<p class="note-t">Gotcha: you cannot ping a Service</p>
+<p>A Service ClusterIP belongs to the Pod-to-Service problem, not the Pod-to-Pod one. It is not assigned to any interface; it exists only as rules that rewrite TCP and UDP packets, so <code>ping 10.96.0.40</code> times out even when the Service works perfectly. Test a Service with <code>curl</code> or <code>nc</code> on its port. (In kube-proxy's IPVS mode the VIPs are bound to a dummy interface and do answer ping, which confuses people moving between clusters.)</p>
+</aside>

@@ -1,0 +1,95 @@
+<h2 id="c22-karpenter">Karpenter and AKS Node Auto Provisioning</h2>
+
+<p>The Cluster Autoscaler can only choose among node groups you defined in advance. If your groups are 4-core and 16-core VMs and a Pending batch needs 9 cores, you get a 16-core node and pay for 7 idle cores. If spot capacity for your one VM size runs out in a zone, the group is stuck. Karpenter removes the groups. It looks at the Pending Pods, works out what machine would fit them best, and launches exactly that machine, directly through the cloud's compute API.</p>
+
+<p><dfn>Karpenter</dfn> is an open-source node autoscaler, originally built by AWS and now a Kubernetes SIG Autoscaling subproject, with providers for AWS and Azure. On Azure it is offered as a managed feature called <dfn>Node Auto Provisioning</dfn> (NAP): AKS runs and upgrades Karpenter in the control plane for you.</p>
+
+<h3 id="c22-karpenter-model">NodePools, NodeClasses and NodeClaims</h3>
+
+<p>Karpenter has three object types:</p>
+
+<dl class="kv">
+  <dt>NodePool</dt><dd>A <dfn>NodePool</dfn> holds the cloud-neutral rules: which instance families, sizes, zones, architectures and capacity types (spot or on-demand) are allowed; taints and labels for its nodes; total CPU and memory limits; and how Karpenter may disrupt nodes. You usually have a few NodePools, not one per VM size.</dd>
+  <dt>NodeClass</dt><dd>The cloud-specific half: OS image, subnet, disk size. On AWS it is an <code>EC2NodeClass</code>; on AKS an <code>AKSNodeClass</code>. Each NodePool points at one.</dd>
+  <dt>NodeClaim</dt><dd>A <dfn>NodeClaim</dfn> is Karpenter's record of one machine it has decided to launch. It exists before the VM does, so you can watch a node being born with <code>kubectl get nodeclaims</code>.</dd>
+</dl>
+
+<p>When Pods go Pending, Karpenter waits briefly to collect a batch (one second of quiet, at most ten seconds by default), then simulates scheduling. It intersects each NodePool's requirements with the Pods' node selectors, affinities, tolerations and topology spread rules, filters the cloud's instance types down to those that fit, and launches the cheapest. For spot capacity it asks the cloud to choose among many fitting sizes at once, which both lowers price and reduces the chance of an interruption. Here is a NAP NodePool for Tidewater's interruptible workers such as <code>email-worker</code>:</p>
+
+<pre class="code" data-lang="yaml" data-title="nodepool-workers-spot.yaml"><code>apiVersion: karpenter.sh/v1
+kind: NodePool
+metadata:
+  name: workers-spot
+spec:
+  template:
+    metadata:
+      labels:
+        tidewater.io/pool: workers
+    spec:
+      nodeClassRef:
+        group: karpenter.azure.com
+        kind: AKSNodeClass
+        name: default
+      requirements:
+        - key: karpenter.sh/capacity-type
+          operator: In
+          values: ["spot", "on-demand"]    # NAP prefers spot when both are allowed
+        - key: karpenter.azure.com/sku-family
+          operator: In
+          values: ["D", "F"]
+        - key: kubernetes.io/arch
+          operator: In
+          values: ["amd64"]
+      taints:
+        - key: tidewater.io/interruptible  # only Pods that tolerate this land here
+          effect: NoSchedule
+      expireAfter: 720h                    # replace every node at least every 30 days
+  limits:
+    cpu: "200"                             # hard ceiling for the whole pool
+    memory: 800Gi
+  disruption:
+    consolidationPolicy: WhenEmptyOrUnderutilized
+    consolidateAfter: 5m
+    budgets:
+      - nodes: "10%"                       # never disrupt more than 10% at once
+      - nodes: "0"                         # and not at all during the Friday sale
+        schedule: "0 11 * * fri"
+        duration: 3h</code></pre>
+
+<h3 id="c22-karpenter-disruption">Consolidation, drift and disruption budgets</h3>
+
+<p>Karpenter also removes and replaces nodes, for three reasons. <dfn>Consolidation</dfn> deletes a node whose Pods fit on other nodes, or replaces it with a cheaper one; <code>WhenEmpty</code> only removes empty nodes, <code>WhenEmptyOrUnderutilized</code> also repacks, and <code>consolidateAfter</code> sets how long a node must be a candidate first. <em>Drift</em> replaces nodes whose configuration no longer matches their NodePool or NodeClass, for example after you change the OS image. <em>Expiration</em> replaces nodes older than <code>expireAfter</code>, which keeps nodes patched.</p>
+
+<p>Every disruption drains the node through the Eviction API, honouring PDBs. A <dfn>disruption budget</dfn> on the NodePool caps how many nodes may be disrupted at once, optionally only during a cron-scheduled window. Without one, Karpenter allows 10% of a pool's nodes at a time. A Pod annotated <code>karpenter.sh/do-not-disrupt: "true"</code> blocks voluntary disruption of its node, which is the right tool for a long batch job and the wrong one for a web service.</p>
+
+<aside class="note gotcha">
+<p class="note-t">Gotcha: consolidation churn</p>
+<p>Aggressive consolidation saves money by moving Pods, and every move is a restart. A cluster with <code>consolidateAfter: 0s</code> and many small, short-lived scale events can reshuffle <code>payments</code> Pods several times an hour, each time paying a 60-second JVM warm-up. Give latency-sensitive workloads PDBs, set a <code>consolidateAfter</code> of several minutes, and use scheduled budgets to block disruption during peak hours.</p>
+</aside>
+
+<p>Spot capacity is cheap because the cloud can take it back. On AWS, Karpenter reads interruption warnings, which arrive two minutes ahead, from an SQS queue, then cordons and drains the node and launches a replacement before the instance disappears. On Azure, a spot eviction can come with as little as 30 seconds' notice. Only put work there that tolerates a sudden stop: queue consumers that re-deliver unacknowledged messages, batch jobs that checkpoint, extra replicas above a protected on-demand baseline.</p>
+
+<div class="tbl-wrap">
+<table>
+<thead><tr><th></th><th>Cluster Autoscaler</th><th>Karpenter / NAP</th></tr></thead>
+<tbody>
+<tr><td>Unit of scaling</td><td>Predefined node groups of identical VMs</td><td>Individual nodes of any allowed size</td></tr>
+<tr><td>Who picks the VM size</td><td>You, in advance, per group</td><td>Karpenter, per batch of Pending Pods</td></tr>
+<tr><td>Scale-up path</td><td>Resize a VMSS or Auto Scaling group</td><td>Launch instances directly; usually faster</td></tr>
+<tr><td>Scale-down</td><td>Below 50% requested, unneeded for 10 min</td><td>Consolidation: delete, or replace with a cheaper node</td></tr>
+<tr><td>Spot</td><td>Separate groups plus the priority expander</td><td>A requirement on <code>karpenter.sh/capacity-type</code>, with interruption handling</td></tr>
+<tr><td>Node maintenance</td><td>Separate upgrade process</td><td>Drift and expiration replace nodes continuously</td></tr>
+<tr><td>Cloud support</td><td>Almost every provider</td><td>AWS and Azure, plus community providers</td></tr>
+</tbody>
+</table>
+</div>
+
+<aside class="note cloud">
+<p class="note-t">On AKS, EKS and GKE</p>
+<p>Enable NAP on AKS with <code>az aks create</code> or <code>az aks update</code> and <code>--node-provisioning-mode Auto</code>. Microsoft's documented setup uses Azure CNI overlay with the Cilium data plane, and NAP creates two NodePools for you: <code>default</code> for general workloads and <code>system-surge</code> for critical add-ons. NAP manages only the nodes it creates (you can list them with <code>kubectl get nodes -l karpenter.sh/nodepool</code>); classic node pools keep their own scaling settings. AKS Automatic clusters have NAP enabled by default. On EKS you install Karpenter yourself, or use EKS Auto Mode, which runs Karpenter-based provisioning for you. GKE has no Karpenter offering; its equivalent is node auto-provisioning inside the cluster autoscaler, which creates and deletes whole node pools to fit Pending Pods.</p>
+</aside>
+
+<aside class="note prod">
+<p class="note-t">In production</p>
+<p>Keep NodePool requirements broad. A spot NodePool limited to one VM size in one zone behaves like a fragile node group and loses most of Karpenter's advantage; allowing two or three families and every zone lets it find capacity when one pool is exhausted. Set <code>limits</code> on every NodePool so a runaway Deployment cannot buy 500 VMs, and watch NodeClaims that stay un-launched: <code>kubectl get nodeclaims</code> with a <code>Launched</code> condition of <code>False</code> usually means quota or capacity errors at the cloud.</p>
+</aside>

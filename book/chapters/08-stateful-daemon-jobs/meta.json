@@ -1,0 +1,8 @@
+{
+  "lede": "A database wants its own disk back. A log collector wants one copy per machine. A report wants to finish and stop. Pick a controller by the promise it must keep.",
+  "learn": [
+    "Choose stable identity or interchangeable copies",
+    "Explain node-local work",
+    "Make repeatable batch jobs safe"
+  ]
+}

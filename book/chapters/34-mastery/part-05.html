@@ -1,0 +1,211 @@
+<h2 id="c34-aks-platform">Designing Tidewater's production platform on AKS</h2>
+
+<p>Now put the checklist and the review questions to work on a real design. Tidewater is moving its production workloads to a new AKS cluster, <code>aks-tidewater-prod-weu</code> in West Europe, with North Europe as the recovery region. The platform team has six engineers and supports about fifteen application developers. That headcount matters more than any technology choice: every component the team runs itself is a component it must upgrade, monitor and debug at 03:00. The guiding rule for the design is therefore <em>managed where it is good enough, self-run only where it buys something specific</em>.</p>
+
+<p>A <dfn>reference architecture</dfn> is a design that names each component, the reason it was chosen and how the pieces connect, so that new clusters and new teams start from a known-good baseline instead of a blank page. Tidewater's is shown in <a class="xref" href="#c34-fig-aks-reference"></a> and defended decision by decision in the table that follows.</p>
+
+<figure class="fig" id="c34-fig-aks-reference">
+<div class="fig-frame">
+<svg viewBox="0 0 960 540" role="img" aria-label="Tidewater reference architecture: customers reach Azure Front Door, which forwards to Application Gateway for Containers inside the VNet and on to Pods in a three-zone AKS cluster with system, user and spot node pools. Egress leaves through Azure Firewall to the payment provider. Argo CD pulls from Git, images come from a private ACR, Pods reach PostgreSQL and Key Vault over private endpoints, telemetry flows to Azure Monitor, and North Europe holds a standby cluster and database replica.">
+  <!-- left column -->
+  <rect class="d-box" x="16" y="40" width="160" height="48" rx="8"/>
+  <text class="t-b t-mid" x="96" y="69">Customers</text>
+  <rect class="d-net" x="16" y="128" width="160" height="56" rx="8"/>
+  <text class="t-b t-mid" x="96" y="152">Azure Front Door</text>
+  <text class="t-sm t-mid" x="96" y="170">WAF, global failover</text>
+  <rect class="d-box" x="16" y="296" width="160" height="56" rx="8"/>
+  <text class="t-b t-mid" x="96" y="320">Git (GitOps)</text>
+  <text class="t-sm t-mid" x="96" y="338">pulled by Argo CD</text>
+  <rect class="d-box" x="16" y="380" width="160" height="56" rx="8"/>
+  <text class="t-b t-mid" x="96" y="404">CI pipeline</text>
+  <text class="t-sm t-mid" x="96" y="422">build, scan, sign</text>
+  <rect class="d-store" x="16" y="468" width="160" height="56" rx="8"/>
+  <text class="t-b t-mid" x="96" y="492">ACR Premium</text>
+  <text class="t-sm t-mid" x="96" y="510">private endpoint</text>
+
+  <!-- VNet -->
+  <rect class="d-zone" x="208" y="24" width="512" height="488" rx="10"/>
+  <text class="t-cap" x="224" y="46">VNet · West Europe</text>
+  <rect class="d-net" x="232" y="64" width="240" height="56" rx="8"/>
+  <text class="t-b t-mid" x="352" y="88">App Gateway for Containers</text>
+  <text class="t-sm t-mid" x="352" y="106">Gateway API, L7</text>
+  <rect class="d-net" x="496" y="64" width="200" height="56" rx="8"/>
+  <text class="t-b t-mid" x="596" y="88">Azure Firewall</text>
+  <text class="t-sm t-mid" x="596" y="106">egress allowlist</text>
+
+  <!-- cluster -->
+  <rect class="d-zone-fill" x="232" y="144" width="464" height="280" rx="10"/>
+  <text class="t-cap" x="248" y="166">AKS cluster</text>
+  <text class="t-sm t-mid" x="312" y="190">zone 1</text>
+  <text class="t-sm t-mid" x="464" y="190">zone 2</text>
+  <text class="t-sm t-mid" x="616" y="190">zone 3</text>
+  <rect class="d-cp" x="248" y="200" width="128" height="40" rx="6"/>
+  <text class="t-sm t-mid" x="312" y="225">system pool</text>
+  <rect class="d-cp" x="400" y="200" width="128" height="40" rx="6"/>
+  <text class="t-sm t-mid" x="464" y="225">system pool</text>
+  <rect class="d-cp" x="552" y="200" width="128" height="40" rx="6"/>
+  <text class="t-sm t-mid" x="616" y="225">system pool</text>
+  <rect class="d-pod" x="248" y="256" width="128" height="56" rx="6"/>
+  <text class="t-b t-mid" x="312" y="280">user pool</text>
+  <text class="t-sm t-mid" x="312" y="298">Tidewater apps</text>
+  <rect class="d-pod" x="400" y="256" width="128" height="56" rx="6"/>
+  <text class="t-b t-mid" x="464" y="280">user pool</text>
+  <text class="t-sm t-mid" x="464" y="298">Tidewater apps</text>
+  <rect class="d-pod" x="552" y="256" width="128" height="56" rx="6"/>
+  <text class="t-b t-mid" x="616" y="280">user pool</text>
+  <text class="t-sm t-mid" x="616" y="298">Tidewater apps</text>
+  <rect class="d-soft" x="248" y="328" width="128" height="56" rx="6"/>
+  <text class="t-b t-mid" x="312" y="352">spot pool</text>
+  <text class="t-sm t-mid" x="312" y="370">batch, workers</text>
+  <rect class="d-soft" x="400" y="328" width="128" height="56" rx="6"/>
+  <text class="t-b t-mid" x="464" y="352">spot pool</text>
+  <text class="t-sm t-mid" x="464" y="370">batch, workers</text>
+  <rect class="d-soft" x="552" y="328" width="128" height="56" rx="6"/>
+  <text class="t-b t-mid" x="616" y="352">spot pool</text>
+  <text class="t-sm t-mid" x="616" y="370">batch, workers</text>
+  <text class="t-xs" x="248" y="408">CNI Overlay + Cilium · Argo CD · Workload Identity</text>
+
+  <!-- private PaaS -->
+  <rect class="d-store" x="232" y="440" width="224" height="56" rx="8"/>
+  <text class="t-b t-mid" x="344" y="464">PostgreSQL Flexible</text>
+  <text class="t-sm t-mid" x="344" y="482">zone-redundant HA</text>
+  <rect class="d-store" x="472" y="440" width="224" height="56" rx="8"/>
+  <text class="t-b t-mid" x="584" y="464">Key Vault</text>
+  <text class="t-sm t-mid" x="584" y="482">private endpoint</text>
+
+  <!-- right column -->
+  <rect class="d-cp" x="752" y="40" width="192" height="56" rx="8"/>
+  <text class="t-b t-mid" x="848" y="64">Microsoft Entra ID</text>
+  <text class="t-sm t-mid" x="848" y="82">humans and workloads</text>
+  <rect class="d-box" x="752" y="136" width="192" height="48" rx="8"/>
+  <text class="t-b t-mid" x="848" y="165">Payment provider</text>
+  <rect class="d-box" x="752" y="232" width="192" height="96" rx="8"/>
+  <text class="t-b t-mid" x="848" y="256">Azure Monitor</text>
+  <text class="t-sm t-mid" x="848" y="276">Managed Prometheus</text>
+  <text class="t-sm t-mid" x="848" y="294">Managed Grafana</text>
+  <text class="t-sm t-mid" x="848" y="312">Log Analytics</text>
+  <rect class="d-zone" x="752" y="376" width="192" height="136" rx="10"/>
+  <text class="t-cap" x="768" y="398">North Europe (DR)</text>
+  <text class="t-sm" x="768" y="428">standby AKS (IaC + Git)</text>
+  <text class="t-sm" x="768" y="452">PostgreSQL replica</text>
+  <text class="t-sm" x="768" y="476">ACR geo-replica</text>
+
+  <!-- request path -->
+  <line class="d-ln acc" x1="96" y1="88" x2="96" y2="124" marker-end="url(#ah-acc)"/>
+  <path class="d-ln acc" d="M176 156 H196 V92 H228" marker-end="url(#ah-acc)"/>
+  <path class="d-ln acc" d="M388 120 V284 H396" marker-end="url(#ah-acc)"/>
+  <!-- egress -->
+  <line class="d-ln plum" x1="616" y1="144" x2="616" y2="124" marker-end="url(#ah-plum)"/>
+  <path class="d-ln plum" d="M696 92 H728 V160 H748" marker-end="url(#ah-plum)"/>
+  <!-- delivery -->
+  <line class="d-ln" x1="96" y1="380" x2="96" y2="356" marker-end="url(#ah)"/>
+  <line class="d-ln brass" x1="96" y1="436" x2="96" y2="464" marker-end="url(#ah-brass)"/>
+  <path class="d-ln sig dash" d="M176 324 H228" marker-end="url(#ah-sig)"/>
+  <path class="d-ln brass" d="M176 496 H216 V392 H228" marker-end="url(#ah-brass)"/>
+  <!-- data and telemetry -->
+  <line class="d-ln" x1="344" y1="424" x2="344" y2="436" marker-end="url(#ah)"/>
+  <line class="d-ln" x1="584" y1="424" x2="584" y2="436" marker-end="url(#ah)"/>
+  <line class="d-ln dash" x1="696" y1="280" x2="748" y2="280" marker-end="url(#ah)"/>
+</svg>
+</div>
+<figcaption>Requests (teal) enter through Front Door and Application Gateway for Containers; outbound calls (plum) leave only through the firewall. Nothing pushes into the cluster: Argo CD pulls desired state from Git (blue, dashed) and nodes pull images from a private registry (brass).</figcaption>
+</figure>
+
+<h3 id="c34-aks-decisions">The decisions and why</h3>
+
+<div class="tbl-wrap">
+<table>
+<thead><tr><th>Area</th><th>Tidewater's choice</th><th>Why</th><th>Main alternative</th></tr></thead>
+<tbody>
+<tr><td>Cluster and tier</td><td>One production cluster per region on the Standard tier, three availability zones; separate staging cluster</td><td>Standard gives a financially backed API server SLA (99.95% with zones). Separate clusters keep staging experiments out of production's blast radius.</td><td>Premium tier when you need Long-Term Support versions; AKS Automatic, which presets many of these choices</td></tr>
+<tr><td>Node pools</td><td>System pool (3 nodes, tainted <code>CriticalAddonsOnly=true:NoSchedule</code>), autoscaled user pool, autoscaled spot pool; Azure Linux nodes</td><td>CoreDNS and other add-ons never compete with apps. Spot runs <code>nightly-report</code> and <code>email-worker</code>, which tolerate eviction.</td><td>Node Auto Provisioning (AKS's managed Karpenter) instead of fixed pools</td></tr>
+<tr><td>Pod networking</td><td>Azure CNI Overlay with the Cilium dataplane</td><td>Pod IPs come from a private overlay range, so the VNet only needs addresses for nodes; Chapter 33's IP-exhaustion case cannot recur. Cilium's eBPF datapath replaces kube-proxy and enforces NetworkPolicy.</td><td>Flat Azure CNI with a Pod subnet, when outside systems must reach Pod IPs directly</td></tr>
+<tr><td>Ingress</td><td>Azure Front Door with WAF in front of Application Gateway for Containers, configured with Gateway API</td><td>Gateway API splits ownership: the platform team owns the Gateway, app teams own their HTTPRoutes. The proxy runs outside the cluster, and ingress-nginx was retired in March 2026.</td><td>The AKS application routing add-on's Gateway API implementation, which runs Istio-based gateways in the cluster</td></tr>
+<tr><td>Egress</td><td>User-defined routing through Azure Firewall with an FQDN allowlist and several public IPs</td><td><code>payments</code> is in PCI scope and needs audited, allow-listed egress. More public IPs mean more SNAT ports (Chapter 33's SNAT case).</td><td>NAT Gateway: cheaper and simpler, but no FQDN filtering</td></tr>
+<tr><td>API access</td><td>Entra ID integration, Azure RBAC for Kubernetes authorization, local accounts disabled, private API server through API Server VNet Integration</td><td>No static admin credentials exist to leak. Engineers get elevated roles just in time through Entra Privileged Identity Management; nobody holds standing cluster-admin.</td><td>Public endpoint restricted with authorized IP ranges</td></tr>
+<tr><td>Workload identity</td><td>Microsoft Entra Workload ID for every app that calls Azure; kubelet identity with AcrPull for image pulls</td><td>No client secrets anywhere in the cluster (<a class="xref" href="#ch-19">Chapter 19</a>).</td><td>None worth considering for new designs</td></tr>
+<tr><td>Secrets</td><td>Key Vault through the Secrets Store CSI driver add-on, rotation enabled</td><td>A managed add-on; secrets arrive as files; Git holds only references.</td><td>External Secrets Operator, when many consumers need native Kubernetes Secrets or several vaults are involved</td></tr>
+<tr><td>Policy</td><td>Pod Security Admission <code>restricted</code>; ValidatingAdmissionPolicy for requests, probes, registry and tag rules; Kyverno only for image signature verification</td><td>Chapter 33's first case file showed a webhook outage freezing the cluster. In-process CEL policies cannot go down; the one webhook left is scoped to <code>tidewater-*</code> namespaces and runs three replicas with a PDB.</td><td>Azure Policy for AKS (Gatekeeper-based), which also reports compliance at subscription level</td></tr>
+<tr><td>Observability</td><td>Azure Monitor managed Prometheus, Managed Grafana, Container Insights logs, OpenTelemetry to Application Insights, events exported</td><td>Nobody on the team wants to operate Prometheus storage. SLO burn-rate alerts route to the owning team's on-call.</td><td>Self-run Prometheus, Loki and Tempo when cost or retention needs justify the operational load</td></tr>
+<tr><td>Delivery</td><td>CI with OIDC federation to Azure builds, scans, signs and pushes to ACR; Argo CD pulls from an environment repo; Argo Rollouts canaries for <code>checkout</code> and <code>payments</code></td><td>CI never holds cluster credentials. Every production change is a Git commit, so rollback is a revert and audit is <code>git log</code> (<a class="xref" href="#ch-27">Chapter 27</a>).</td><td>Flux through the AKS GitOps extension, which Microsoft manages</td></tr>
+<tr><td>Data</td><td><code>orders-db</code> on Azure Database for PostgreSQL flexible server with zone-redundant high availability and a cross-region read replica; <code>cache</code> stays an in-cluster Redis</td><td>The team has no database specialists, and Chapter 33's zone-outage case showed what a zonal StatefulSet costs. A cache can be lost and rebuilt.</td><td>CloudNativePG operator with zone-spread replicas, for teams with database operations skills</td></tr>
+<tr><td>Upgrades</td><td>Production on the <code>patch</code> auto-upgrade channel and <code>NodeImage</code> node OS channel inside planned maintenance windows; minor versions upgraded by hand each release, staging two weeks first</td><td>Patches and node images are low-risk and frequent; minor versions change behaviour and deserve a human and a soak period (<a class="xref" href="#ch-26">Chapter 26</a>).</td><td>Azure Kubernetes Fleet Manager update runs once there are several clusters</td></tr>
+<tr><td>Disaster recovery</td><td>Warm standby in North Europe: same Terraform, same Git, scaled down; PostgreSQL replica promoted on failover; Front Door shifts traffic. Target RTO 60 min, RPO 5 min</td><td>GitOps makes the cluster disposable; the data is the hard part, and it is replicated by a managed service. Drills every quarter measure the real RTO.</td><td>Active-active in two regions, which doubles cost and needs a multi-writer data design</td></tr>
+</tbody>
+</table>
+</div>
+
+<h3 id="c34-aks-build">The cluster as code</h3>
+
+<p>Tidewater keeps the cluster in Terraform, but the equivalent Azure CLI call is the clearest way to read the decisions, because almost every flag maps to one row of the table. The subnet and identity IDs come from the network layer of the infrastructure code.</p>
+
+<pre class="code" data-lang="bash" data-title="create-aks-tidewater-prod.sh"><code>az aks create \
+  --resource-group rg-tidewater-prod-weu \
+  --name aks-tidewater-prod-weu \
+  --location westeurope \
+  --tier standard \
+  --kubernetes-version 1.36 \
+  --zones 1 2 3 \
+  --nodepool-name system \
+  --node-vm-size Standard_D4ds_v5 \
+  --node-count 3 \
+  --nodepool-taints CriticalAddonsOnly=true:NoSchedule \
+  --os-sku AzureLinux \
+  --network-plugin azure \
+  --network-plugin-mode overlay \
+  --network-dataplane cilium \
+  --pod-cidr 10.244.0.0/16 \
+  --vnet-subnet-id "$NODE_SUBNET_ID" \
+  --outbound-type userDefinedRouting \
+  --enable-apiserver-vnet-integration \
+  --apiserver-subnet-id "$APISERVER_SUBNET_ID" \
+  --enable-private-cluster \
+  --enable-aad \
+  --enable-azure-rbac \
+  --disable-local-accounts \
+  --enable-oidc-issuer \
+  --enable-workload-identity \
+  --assign-identity "$CLUSTER_IDENTITY_ID" \
+  --attach-acr acrtidewater \
+  --enable-addons azure-keyvault-secrets-provider \
+  --enable-secret-rotation \
+  --enable-azure-monitor-metrics \
+  --auto-upgrade-channel patch \
+  --node-os-upgrade-channel NodeImage
+
+# user pool for the applications, spread over three zones
+az aks nodepool add \
+  --resource-group rg-tidewater-prod-weu --cluster-name aks-tidewater-prod-weu \
+  --name apps --mode User --node-vm-size Standard_D8ds_v5 --os-sku AzureLinux \
+  --zones 1 2 3 --enable-cluster-autoscaler --min-count 3 --max-count 24 \
+  --max-surge 33%
+
+# spot pool for batch and queue workers; AKS taints it automatically
+az aks nodepool add \
+  --resource-group rg-tidewater-prod-weu --cluster-name aks-tidewater-prod-weu \
+  --name spot --mode User --priority Spot --eviction-policy Delete --spot-max-price -1 \
+  --node-vm-size Standard_D8ds_v5 --zones 1 2 3 \
+  --enable-cluster-autoscaler --min-count 0 --max-count 10</code></pre>
+
+<p>AKS adds the taint <code>kubernetes.azure.com/scalesetpriority=spot:NoSchedule</code> to every spot node, so only workloads that explicitly tolerate it, here <code>nightly-report</code> and <code>email-worker</code>, ever land there. The <code>--max-surge 33%</code> on the user pool means a node image upgrade adds a third more nodes at a time, which speeds upgrades at the price of temporary capacity; the IP plan must have room for it.</p>
+
+<aside class="note gotcha">
+<p class="note-t">Gotcha: disabling local accounts removes your last resort</p>
+<p>With <code>--disable-local-accounts</code>, <code>az aks get-credentials --admin</code> stops working, which is the point. It also means an Entra ID outage or a broken group assignment locks everyone out. Design break-glass before you need it: an emergency Entra account excluded from conditional access rules that would block it, holding an Azure role that grants cluster admin, with its use alerting the whole team.</p>
+</aside>
+
+<aside class="note debug">
+<p class="note-t">Debug it: does the cluster still match the design?</p>
+<p><strong>Symptom:</strong> the platform behaves unlike its ADRs, for example Pods getting VNet addresses or upgrades landing outside the maintenance window. <strong>Check:</strong> query the live configuration rather than trusting the code.</p>
+<pre class="term"><code>$ az aks show -g rg-tidewater-prod-weu -n aks-tidewater-prod-weu --query \
+  "{tier:sku.tier, upgrade:autoUpgradeProfile.upgradeChannel, nodeOs:autoUpgradeProfile.nodeOsUpgradeChannel, plugin:networkProfile.networkPlugin, mode:networkProfile.networkPluginMode, dataplane:networkProfile.networkDataplane, outbound:networkProfile.outboundType}" -o table
+Tier      Upgrade    NodeOs     Plugin    Mode     Dataplane    Outbound
+--------  ---------  ---------  --------  -------  -----------  ------------------
+Standard  patch      NodeImage  azure     overlay  cilium       userDefinedRouting</code></pre>
+<p><strong>Interpretation:</strong> any column that differs from the ADR is drift. Then run <code>terraform plan</code>: if it shows no change, someone changed the code without updating the ADR; if it shows a change, someone changed the cluster outside the code.</p>
+</aside>
+
+<aside class="note cloud">
+<p class="note-t">On AKS, EKS and GKE</p>
+<p>The same decision list works on every managed service; only the product names change. On EKS: the VPC CNI or Cilium for Pod networking, the AWS Load Balancer Controller for ingress, EKS Pod Identity for workload identity, the Secrets Store CSI driver with the AWS provider, and Amazon Managed Service for Prometheus. On GKE: GKE Dataplane V2 (built on Cilium), the GKE Gateway controller, Workload Identity Federation for GKE, the Secret Manager add-on and Google Cloud Managed Service for Prometheus. Whichever cloud you use, the questions are the ones from <a class="xref" href="#c34-arch-review"></a>.</p>
+</aside>

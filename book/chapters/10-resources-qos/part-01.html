@@ -1,0 +1,223 @@
+<p>Chapters 6 to 9 built Tidewater's Pods, the controllers that keep them alive and the configuration they read. None of those chapters answered a question every node asks thousands of times a day: how much CPU and memory may this container use, and what happens when every container wants more than the machine has? Kubernetes answers with two numbers per resource, a request and a limit, plus a set of rules that turn those numbers into placement decisions, Linux cgroup settings and, when things go wrong, decisions about which process dies. This chapter follows those numbers from your manifest to the kernel and back, and ends with a method for choosing them.</p>
+
+<h2 id="c10-two-numbers">Requests and limits: two numbers, two jobs</h2>
+
+<p>A node is a shared computer. Twenty or a hundred containers from different teams run on it at once, and each of them would happily use the whole machine. Kubernetes needs to know two things about each container before it can share the machine fairly: how much it needs to work properly, and the most it should ever be allowed to take.</p>
+
+<p>The first number is the <dfn>request</dfn>: the amount of a resource the container is promised. The scheduler places a Pod only on a node that still has that much unpromised capacity, and the kubelet turns the CPU request into the container's share of the processor when the node is busy. The second number is the <dfn>limit</dfn>: the most the container may use. The Linux kernel enforces it. A container may use anything between zero and its limit; the request only describes what is reserved for it.</p>
+
+<aside class="note analogy">
+<p class="note-t">Think of it like this</p>
+<p>A request is a table reservation at a restaurant. The host (the scheduler) seats a party only where reserved seats remain, and counts reservations, not how much anyone actually eats. Once seated, a party may spread onto empty tables nearby, as long as nobody holding a reservation needs them. A limit is the most seats one party may ever occupy, however empty the room is. When a party hits that ceiling for CPU, the staff make it wait. When it hits the ceiling for memory, the staff throw it out.</p>
+</aside>
+
+<p>Here is the <code>checkout</code> Deployment from <a class="xref" href="#ch-07">Chapter 7</a> with resources added. The <code>resources</code> block sits on each container, because each container gets its own cgroup.</p>
+
+<pre class="code" data-lang="yaml" data-title="checkout-deployment.yaml" data-hl="19-25"><code>apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: checkout
+  namespace: tidewater
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: checkout
+  template:
+    metadata:
+      labels:
+        app: checkout
+    spec:
+      containers:
+        - name: checkout
+          image: ghcr.io/tidewater/checkout:1.8.2
+          resources:
+            requests:
+              cpu: 500m        # half a CPU reserved for scheduling and weight
+              memory: 512Mi    # 512 MiB reserved
+            limits:
+              cpu: "1"         # never more than one CPU of time per period
+              memory: 512Mi    # killed if it needs more than 512 MiB</code></pre>
+
+<p>Each of the four values lands in a different place and is read by a different program. <a class="xref" href="#c10-fig-two-numbers"></a> follows them. The scheduler reads only the requests. The kubelet reads all four to decide the Pod's class and its kill priority, then asks the container runtime to write cgroup files. The kernel enforces what is in those files and knows nothing about Pods.</p>
+
+<figure class="fig" id="c10-fig-two-numbers">
+<div class="fig-frame">
+<svg viewBox="0 0 960 328" role="img" aria-label="The four resource values flow from the Pod spec to the scheduler, which uses only requests for placement, to the kubelet, which derives the QoS class and oom_score_adj, to the cgroup files written by the runtime, where the kernel shares CPU by weight, throttles at the quota and OOM-kills at memory.max.">
+  <rect class="d-pod" x="24" y="24" width="220" height="128" rx="8"/>
+  <text class="t-b t-mid" x="134" y="50">Pod spec</text>
+  <text class="t-mono" x="40" y="74">requests.cpu: 500m</text>
+  <text class="t-mono" x="40" y="94">requests.memory: 512Mi</text>
+  <text class="t-mono" x="40" y="114">limits.cpu: 1</text>
+  <text class="t-mono" x="40" y="134">limits.memory: 512Mi</text>
+  <text class="t-xs t-mid" x="134" y="180">no request? copied from limit</text>
+
+  <rect class="d-cp" x="276" y="24" width="188" height="128" rx="8"/>
+  <text class="t-b t-mid" x="370" y="50">kube-scheduler</text>
+  <text class="t-sm t-mid" x="370" y="74">reads requests only</text>
+  <text class="t-sm t-mid" x="370" y="94">fits if Σ requests</text>
+  <text class="t-sm t-mid" x="370" y="114">≤ node allocatable</text>
+  <text class="t-sm t-mid" x="370" y="134">ignores limits and usage</text>
+
+  <rect class="d-cp" x="496" y="24" width="188" height="128" rx="8"/>
+  <text class="t-b t-mid" x="590" y="50">kubelet</text>
+  <text class="t-sm t-mid" x="590" y="74">QoS class: Burstable</text>
+  <text class="t-sm t-mid" x="590" y="94">oom_score_adj from</text>
+  <text class="t-sm t-mid" x="590" y="114">requests.memory</text>
+  <text class="t-sm t-mid" x="590" y="134">cgroup values via CRI</text>
+
+  <rect class="d-box" x="716" y="24" width="220" height="128" rx="8"/>
+  <text class="t-b t-mid" x="826" y="50">Linux cgroup v2</text>
+  <text class="t-mono" x="732" y="74">cpu.weight: from 500m</text>
+  <text class="t-mono" x="732" y="94">cpu.max: 100000 100000</text>
+  <text class="t-mono" x="732" y="114">memory.max: 536870912</text>
+  <text class="t-mono" x="732" y="134">memory.oom.group: 1</text>
+
+  <line class="d-ln acc" x1="244" y1="88" x2="272" y2="88" marker-end="url(#ah-acc)"/>
+  <line class="d-ln acc" x1="464" y1="88" x2="492" y2="88" marker-end="url(#ah-acc)"/>
+  <line class="d-ln acc" x1="684" y1="88" x2="712" y2="88" marker-end="url(#ah-acc)"/>
+
+  <line class="d-ln" x1="370" y1="152" x2="370" y2="196" marker-end="url(#ah)"/>
+  <line class="d-ln" x1="590" y1="152" x2="590" y2="196" marker-end="url(#ah)"/>
+  <line class="d-ln bad" x1="826" y1="152" x2="826" y2="196" marker-end="url(#ah-bad)"/>
+
+  <rect class="d-soft" x="276" y="200" width="188" height="104" rx="8"/>
+  <text class="t-b t-mid" x="370" y="226">Placement</text>
+  <text class="t-sm t-mid" x="370" y="248">Pending when no node</text>
+  <text class="t-sm t-mid" x="370" y="268">has enough room left</text>
+
+  <rect class="d-soft" x="496" y="200" width="188" height="104" rx="8"/>
+  <text class="t-b t-mid" x="590" y="226">Under node pressure</text>
+  <text class="t-sm t-mid" x="590" y="248">evicts Pods using more</text>
+  <text class="t-sm t-mid" x="590" y="268">than they requested first</text>
+
+  <rect class="d-bad" x="716" y="200" width="220" height="104" rx="8"/>
+  <text class="t-b t-mid" x="826" y="226">At runtime</text>
+  <text class="t-sm t-mid" x="826" y="248">contention: split by weight</text>
+  <text class="t-sm t-mid" x="826" y="268">quota spent: throttled</text>
+  <text class="t-sm t-mid" x="826" y="288">over memory.max: OOM kill</text>
+</svg>
+</div>
+<figcaption>Requests decide placement and priority; limits decide enforcement. No component ever compares a container's actual usage with its request at scheduling time, which is why requests must be honest.</figcaption>
+</figure>
+
+<div class="tbl-wrap">
+<table>
+<thead><tr><th></th><th>Request controls</th><th>Limit controls</th></tr></thead>
+<tbody>
+<tr><td>CPU</td><td>Scheduling; the container's <code>cpu.weight</code>, its share when CPUs are contended</td><td><code>cpu.max</code>, a time quota per 100 ms period; the container is throttled when it runs out</td></tr>
+<tr><td>Memory</td><td>Scheduling; the eviction order under node pressure; the kernel's OOM kill priority</td><td><code>memory.max</code>; the kernel kills the container when it cannot stay below it</td></tr>
+<tr><td>Ephemeral storage</td><td>Scheduling against the node's disk</td><td>The kubelet evicts the Pod when its disk use exceeds the limit</td></tr>
+<tr><td>Left unset</td><td>Copied from the limit if a limit is set; otherwise zero</td><td>No ceiling: the container may use whatever the node has</td></tr>
+</tbody>
+</table>
+</div>
+
+<h3 id="c10-one-number">When you set only one number</h3>
+
+<p>Three combinations come up constantly. If you set a limit and no request, the API server copies the limit into the request, so <code>limits.memory: 1Gi</code> alone means "request 1 GiB, limit 1 GiB". If you set a request and no limit, the container has no ceiling: it may use any spare CPU or memory on the node, and it competes for it with everyone else. If you set neither, the container reserves nothing and has no ceiling; the scheduler treats it as free, and it is the first thing killed when memory runs short. <a class="xref" href="#c10-qos"></a> names these three situations precisely, and <a class="xref" href="#c10-guardrails"></a> shows how a namespace can fill in missing values automatically.</p>
+
+<h3 id="c10-units">Units: millicores, Mi and M</h3>
+
+<p>CPU is measured in CPUs. One CPU is one vCPU on a cloud VM, one core or one hyperthread on bare metal: whatever the operating system counts as one logical processor. You can write fractions as decimals (<code>0.5</code>) or in <dfn>millicores</dfn>, thousandths of a CPU (<code>500m</code>). The smallest unit is <code>1m</code>. A CPU amount is time, not a particular core: <code>500m</code> means "half a second of CPU time per second of wall-clock time", and those 500 ms can be spread over any cores the container's threads happen to run on.</p>
+
+<p>Memory and ephemeral storage are measured in bytes. Kubernetes accepts two families of suffixes, and mixing them up is a classic way to be a few percent off:</p>
+
+<div class="tbl-wrap">
+<table>
+<thead><tr><th>You write</th><th>It means</th><th>Bytes</th></tr></thead>
+<tbody>
+<tr><td><code>512Mi</code></td><td>512 mebibytes (powers of 2)</td><td>536,870,912</td></tr>
+<tr><td><code>512M</code></td><td>512 megabytes (powers of 10)</td><td>512,000,000</td></tr>
+<tr><td><code>2Gi</code></td><td>2 gibibytes</td><td>2,147,483,648</td></tr>
+<tr><td><code>2G</code></td><td>2 gigabytes</td><td>2,000,000,000</td></tr>
+<tr><td><code>400m</code></td><td>0.4 bytes (the <code>m</code> suffix means milli)</td><td>almost certainly a typo</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Use the binary suffixes (<code>Ki</code>, <code>Mi</code>, <code>Gi</code>) everywhere. They match what the kernel, <code>kubectl top</code> and most dashboards display, and they keep a Java heap of <code>-Xmx384m</code> (which the JVM reads as mebibytes) consistent with a container limit of <code>512Mi</code>.</p>
+
+<aside class="note gotcha">
+<p class="note-t">Gotcha: memory: 400m</p>
+<p>The API server accepts <code>memory: 400m</code> without complaint, because <code>m</code> is a valid quantity suffix. It means 0.4 bytes. As a request it reserves nothing; as a limit it is a ceiling no process can live within. Someone meant <code>400Mi</code>. Lint manifests in CI with a rule that rejects memory quantities ending in a lowercase <code>m</code>.</p>
+</aside>
+
+<h2 id="c10-scheduling">How requests drive placement</h2>
+
+<p>The scheduler (<a class="xref" href="#ch-11">Chapter 11</a> covers it in full) decides which node each Pod runs on. For resources it applies one rule, implemented by a plugin called NodeResourcesFit. For every resource the Pod requests, the Pod's request plus the requests of every Pod already on the node must not exceed the node's allocatable amount. <dfn>Allocatable</dfn> is the node's capacity minus what is held back for the operating system, the kubelet and an eviction safety margin; <a class="xref" href="#c10-allocatable"></a> computes it for a real AKS node.</p>
+
+<p>Two consequences follow, and both surprise people. First, actual usage plays no part. A node whose CPUs are 95% busy but only 40% requested will accept more Pods. An idle node whose requests add up to 100% accepts none. Second, limits play no part either. The scheduler lets the sum of limits on a node exceed its allocatable capacity by any amount. That state is called <dfn>overcommit</dfn>: every container could legally ask for more than the node has at the same time. Overcommit of CPU costs you speed. Overcommit of memory costs you processes, as <a class="xref" href="#c10-memory"></a> shows.</p>
+
+<p><code>kubectl describe node</code> shows the scheduler's view. The interesting part is near the end:</p>
+
+<pre class="term"><code>$ kubectl describe node aks-user-27384910-vmss000002
+...
+Allocatable:
+  cpu:                3860m
+  ephemeral-storage:  119703055367
+  hugepages-1Gi:      0
+  hugepages-2Mi:      0
+  memory:             12178328Ki
+  pods:               250
+...
+Allocated resources:
+  (Total limits may be over 100 percent, i.e., overcommitted.)
+  Resource           Requests      Limits
+  --------           --------      ------
+  cpu                3250m (84%)   7 (181%)
+  memory             9216Mi (77%)  21Gi (180%)
+  ephemeral-storage  0 (0%)        0 (0%)
+  hugepages-1Gi      0 (0%)        0 (0%)
+  hugepages-2Mi      0 (0%)        0 (0%)</code></pre>
+
+<p>Read it like the scheduler does. This node has 610 millicores and about 2.6 GiB of memory left to promise. A Pod requesting <code>1</code> CPU will not land here, however idle the CPUs are. The limits column says the containers here may, together, try to use 181% of the node's CPU and 180% of its memory. The CPU part is harmless; the kernel will share the processors by weight. The memory part is a bet that not everyone peaks at once.</p>
+
+<h3 id="c10-effective-request">The effective request of a whole Pod</h3>
+
+<p>A Pod can have init containers, regular containers and native sidecars (<a class="xref" href="#ch-06">Chapter 6</a>), and they do not all run at once. The scheduler therefore computes one <dfn>effective request</dfn> per resource for the whole Pod:</p>
+
+<ol>
+<li>Init containers run one at a time, so the Pod needs at least the largest single init container's request.</li>
+<li>Regular containers run together, so the Pod needs at least the sum of their requests. Native sidecars keep running alongside them, so their requests are added to this sum, and also to every init container that starts after them.</li>
+<li>The effective request is the larger of those two numbers, plus any Pod overhead that the Pod's RuntimeClass declares (sandboxed runtimes such as Kata use it to account for the VM around the Pod).</li>
+</ol>
+
+<p>A database migration init container that requests 2 CPUs, in front of an application container that requests 250m, makes the whole Pod request 2 CPUs. The scheduler reserves those 2 CPUs on the node for the Pod's entire life, long after the init container has exited.</p>
+
+<aside class="note gotcha">
+<p class="note-t">Gotcha: a greedy init container reserves forever</p>
+<p>Because the effective request is a maximum over the Pod's lifetime, a heavy init container inflates the Pod's reservation for as long as the Pod exists. If an init step needs a lot of CPU for a few seconds, give it a small request and no CPU limit. It will still get the spare CPU it needs, and the node will not hold capacity for it all day.</p>
+</aside>
+
+<p>The scheduler also enforces the node's <code>pods</code> allocatable value, the maximum number of Pods the kubelet will run. On AKS that number is set per node pool, and it changes how much memory the node reserves for itself, as <a class="xref" href="#c10-allocatable"></a> shows.</p>
+
+<aside class="note debug">
+<p class="note-t">Debug it: Pending with plenty of idle nodes</p>
+<p><strong>Symptom:</strong> a new <code>catalog</code> Pod stays <code>Pending</code>, but dashboards show every node below 50% CPU and memory.</p>
+<pre class="term"><code>$ kubectl describe pod catalog-5f7c9d8b6-q8w2n -n tidewater | tail -4
+Events:
+  Type     Reason            Age   From               Message
+  ----     ------            ----  ----               -------
+  Warning  FailedScheduling  41s   default-scheduler  0/3 nodes are available: 3 Insufficient memory. preemption: 0/3 nodes are available: 3 No preemption victims found for incoming pod.
+$ kubectl describe nodes | grep -A 6 "Allocated resources" | grep memory
+  memory             11264Mi (94%)  23Gi (198%)
+  memory             10752Mi (90%)  19Gi (163%)
+  memory             11520Mi (96%)  22Gi (189%)</code></pre>
+<p><strong>Interpretation:</strong> the nodes are full of promises, not of usage. Each node has less unrequested memory than the new Pod asks for. Compare requests with real usage (<a class="xref" href="#c10-right-sizing"></a>): if the Pods on these nodes request far more than they use, lower their requests. If the requests are honest, you need more nodes; the Cluster Autoscaler adds them automatically when it sees Pods in this state (<a class="xref" href="#ch-22">Chapter 22</a>).</p>
+</aside>
+
+<aside class="note deep">
+<p class="note-t">Under the hood: zero is not zero when scoring</p>
+<p>A container with no requests adds nothing to a node's requested total, so the fit check always passes for it. When the scheduler <em>scores</em> nodes to choose the best one, though, it pretends such a container requests 100m CPU and 200 MiB of memory. Without that rule, every request-less Pod would score every node identically and pile onto the first one. The pretend values are used only for scoring; they never reserve anything.</p>
+</aside>
+
+<aside class="note gotcha">
+<p class="note-t">Gotcha: nodeName skips the scheduler, not the check</p>
+<p>A Pod created with <code>spec.nodeName</code> already set bypasses the scheduler. The kubelet on that node still runs its own admission check. If the Pod does not fit, the kubelet rejects it, and the Pod ends in phase <code>Failed</code> with a reason such as <code>OutOfcpu</code> or <code>OutOfmemory</code>. A controller that recreates such Pods in a loop can generate thousands of failed Pod objects in minutes.</p>
+</aside>
+
+<aside class="note prod">
+<p class="note-t">In production</p>
+<p>Requests are how you pay. Node count follows the sum of requests, not usage, and most cost tools allocate cluster cost to teams by their requests. A team that requests 4 CPUs and uses 300m costs the company roughly thirteen times what it needs. A team that requests 100m and uses 2 CPUs steals from its neighbours whenever the node gets busy. Both problems have the same cure: requests set from measured usage, reviewed regularly.</p>
+</aside>

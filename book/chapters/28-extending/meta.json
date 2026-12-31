@@ -1,0 +1,8 @@
+{
+  "lede": "A team asks for a database by declaring its size and recovery tier. A controller must turn that request into one database, even if it crashes midway.",
+  "learn": [
+    "Separate a schema from behavior",
+    "Design a repeatable reconcile loop",
+    "Handle deletion and version changes"
+  ]
+}

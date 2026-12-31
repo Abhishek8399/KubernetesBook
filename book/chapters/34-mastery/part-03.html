@@ -1,0 +1,179 @@
+<h2 id="c34-antipatterns">The anti-pattern gallery</h2>
+
+<p>An <dfn>anti-pattern</dfn> is a practice that looks reasonable, often saves time on the day, and reliably causes trouble later. The checklist tells you what to do; the gallery shows what people actually do instead, so you can recognise it in a code review or an inherited cluster. Each entry names the pattern, the failure it causes and the fix. The chapter in brackets owns the full treatment.</p>
+
+<h3 id="c34-ap-workload">Workload anti-patterns</h3>
+
+<div class="tbl-wrap">
+<table>
+<thead><tr><th>Anti-pattern</th><th>What goes wrong</th><th>Fix</th></tr></thead>
+<tbody>
+<tr><td>1. No requests ("it worked in dev")</td><td>BestEffort Pods are packed onto busy nodes, evicted first under pressure, and invisible to the HPA, which cannot compute utilization without a request.</td><td>Set requests from observed p95 usage; enforce at admission (Ch 10).</td></tr>
+<tr><td>2. <code>:latest</code> or other mutable tags</td><td>Nodes cache different images under one tag; a rollback redeploys whatever the tag points to today.</td><td>Immutable semver tags plus digests; registry allowlist (Ch 21).</td></tr>
+<tr><td>3. Liveness probe that checks dependencies</td><td>The database stalls for 20 s, every replica fails liveness, the kubelet restarts them all, and cold starts stampede the recovering database.</td><td>Liveness checks only that the process can make progress; dependencies belong in readiness, if anywhere (Ch 6, 23).</td></tr>
+<tr><td>4. Identical liveness and readiness probes</td><td>Under load the app answers slowly; readiness should shed traffic, but liveness fires at the same moment and kills the Pod.</td><td>Separate endpoints; liveness with a longer period and higher <code>failureThreshold</code>.</td></tr>
+<tr><td>5. Shell-form entrypoint that swallows SIGTERM</td><td><code>sh -c</code> runs as PID 1 and does not forward signals. Every Pod waits the full grace period and is SIGKILLed mid-request.</td><td>Exec-form <code>ENTRYPOINT</code>, a SIGTERM handler, a preStop sleep (Ch 2, 23).</td></tr>
+<tr><td>6. CPU limits on a multi-threaded latency-critical service</td><td>A Go or JVM service burns its CFS quota in the first milliseconds of each 100 ms period and waits out the rest: p99 cliffs at 30% average CPU.</td><td>Remove the CPU limit or size runtime threads to it; alert on throttling ratio (Ch 10, 25).</td></tr>
+<tr><td>7. JVM heap sized without regard to the container</td><td>A fixed <code>-Xmx</code> near the memory limit leaves no room for metaspace, threads and buffers; the kernel OOM-kills the container with exit code 137.</td><td><code>-XX:MaxRAMPercentage=75</code> and a limit equal to the request (Ch 25).</td></tr>
+<tr><td>8. Secrets baked into images or plain ConfigMaps</td><td>Every image pull, layer cache and <code>kubectl get configmap</code> leaks them, and rotation needs a rebuild.</td><td>Vault-backed Secrets mounted as files; workload identity where possible (Ch 9).</td></tr>
+</tbody>
+</table>
+</div>
+
+<h3 id="c34-ap-reliability">Reliability and delivery anti-patterns</h3>
+
+<div class="tbl-wrap">
+<table>
+<thead><tr><th>Anti-pattern</th><th>What goes wrong</th><th>Fix</th></tr></thead>
+<tbody>
+<tr><td>9. Single replica for a "non-critical" service</td><td>It turns out to be on the checkout path. Every node upgrade is an outage.</td><td>Two or more replicas with a PDB, or a documented, accepted downtime.</td></tr>
+<tr><td>10. PDB with <code>minAvailable</code> equal to the replica count</td><td>Zero allowed disruptions: drains hang, node upgrades stall, autoscaler scale-down stops.</td><td><code>maxUnavailable: 1</code>, which keeps working as replicas change (Ch 23).</td></tr>
+<tr><td>11. PDB whose selector matches nothing</td><td>It shows in every audit as present while protecting no Pods. See the incident below.</td><td>Alert when <code>expectedPods</code> is 0; generate PDB labels from the same template values as the Pods.</td></tr>
+<tr><td>12. Soft spreading only</td><td>After a scale-down or a zone shortage, all replicas end up on one node or in one zone.</td><td>Zone spread with <code>DoNotSchedule</code>; hostname spread may stay soft (Ch 11).</td></tr>
+<tr><td>13. Hand edits in production</td><td><code>kubectl edit</code> fixes stay invisible until the next sync reverts them, usually during the next incident.</td><td>GitOps with self-heal; humans read-only, with break-glass for emergencies (Ch 27).</td></tr>
+<tr><td>14. Pipelines that stop at <code>kubectl apply</code></td><td>The API server accepted the object; nothing checked that it runs. Broken releases report green.</td><td>Gate on <code>kubectl rollout status --timeout</code> or use canary analysis (Ch 7, 23).</td></tr>
+</tbody>
+</table>
+</div>
+
+<h3 id="c34-ap-security">Security anti-patterns</h3>
+
+<div class="tbl-wrap">
+<table>
+<thead><tr><th>Anti-pattern</th><th>What goes wrong</th><th>Fix</th></tr></thead>
+<tbody>
+<tr><td>15. <code>cluster-admin</code> for CI pipelines and developers</td><td>One leaked pipeline token or laptop kubeconfig owns the entire cluster.</td><td>GitOps pull model; namespace-scoped roles; just-in-time elevation (Ch 19).</td></tr>
+<tr><td>16. Privileged containers and hostPath "to make it work"</td><td>A compromised app becomes root on the node, then reaches the kubelet's credentials and every Pod on the node.</td><td>PSA <code>restricted</code>; reviewed, expiring exemptions for real node agents (Ch 20, 21).</td></tr>
+<tr><td>17. Default ServiceAccount token mounted in every Pod</td><td>Remote code execution in any app hands the attacker an API token.</td><td><code>automountServiceAccountToken: false</code> unless the app calls the API.</td></tr>
+<tr><td>18. Cloud keys stored in Secrets</td><td>Long-lived credentials leak through backups, logs and over-broad RBAC, and are rarely rotated.</td><td>Workload identity federation (Ch 19).</td></tr>
+<tr><td>19. Flat network with no policies</td><td>Lateral movement from the storefront to <code>orders-db</code> is one TCP connection.</td><td>Default deny per namespace, then explicit allows (Ch 16).</td></tr>
+</tbody>
+</table>
+</div>
+
+<h3 id="c34-ap-platform">Platform and operations anti-patterns</h3>
+
+<div class="tbl-wrap">
+<table>
+<thead><tr><th>Anti-pattern</th><th>What goes wrong</th><th>Fix</th></tr></thead>
+<tbody>
+<tr><td>20. Admission webhook with <code>failurePolicy: Fail</code> covering <code>kube-system</code></td><td>The webhook's Pods die, every create in the cluster fails, including the webhook's own replacement Pods.</td><td>Exclude system namespaces, run three replicas with a PDB, short timeouts, or move simple rules to ValidatingAdmissionPolicy (Ch 20).</td></tr>
+<tr><td>21. Zonal disks with <code>Immediate</code> binding</td><td>The disk lands in a zone with no room for the Pod, which stays Pending with a volume node affinity conflict.</td><td><code>WaitForFirstConsumer</code> (Ch 18).</td></tr>
+<tr><td>22. Primary database in the cluster without an operator or restore tests</td><td>The first real failure is also the first restore attempt.</td><td>A managed database, or a mature operator such as CloudNativePG plus monthly restore drills (Ch 8, 28).</td></tr>
+<tr><td>23. Falling behind on versions</td><td>The cluster reaches end of support, and the forced upgrade crosses several removed APIs at once.</td><td>Upgrade every release or two; scan for removed APIs in CI (Ch 26).</td></tr>
+<tr><td>24. Alerting on causes instead of symptoms</td><td>"Node CPU above 80%" pages someone nightly; real customer impact gets lost in the noise.</td><td>SLO burn-rate alerts on user-facing symptoms; causes go on dashboards (Ch 24).</td></tr>
+<tr><td>25. One cluster for everything, development included</td><td>A developer's runaway Job, CRD experiment or webhook takes production with it.</td><td>Separate production and non-production clusters at minimum (Ch 29).</td></tr>
+<tr><td>26. A custom operator for every problem</td><td>Hot-looping controllers flood the API server and fill etcd; the team now maintains a distributed system nobody asked for.</td><td>Prefer Helm or Kustomize until you need continuous reconciliation of external state (Ch 28).</td></tr>
+</tbody>
+</table>
+</div>
+
+<aside class="note gotcha">
+<p class="note-t">Gotcha: an anti-pattern inside a correct template</p>
+<p>Many anti-patterns arrive through shared templates rather than individual mistakes. A Helm chart that defaults <code>livenessProbe</code> to the same path as <code>readinessProbe</code>, or sets <code>minAvailable: 100%</code> "for safety", copies the problem into every service that uses it. When you find an anti-pattern in one service, grep the templates and the other services before you close the ticket.</p>
+</aside>
+
+<p>Anti-pattern 11 deserves a closer look, because it fools the people who are trying hardest. A team that adds PDBs to every service and checks for them in review has done the right thing, and can still be completely unprotected.</p>
+
+<div class="incident">
+  <div class="inc-head"><p class="inc-title">The PodDisruptionBudget that protected nothing</p><p class="inc-tag">Incident file</p></div>
+  <dl>
+    <dt>Symptom</dt><dd><p>At 02:14 on a Tuesday, during the weekly node image upgrade of <code>aks-tidewater-prod-weu</code>, the storefront showed empty product pages for about two minutes. The <code>catalog</code> error rate went from 0 to 100% and back. The readiness review from a month earlier listed a PDB for <code>catalog</code>.</p></dd>
+    <dt>Investigation</dt><dd><p>The PDB existed and looked protective:</p>
+<pre class="term"><code>$ kubectl get pdb catalog -n tidewater-prod
+NAME      MIN AVAILABLE   MAX UNAVAILABLE   ALLOWED DISRUPTIONS   AGE
+catalog   2               N/A               0                     211d</code></pre>
+<p>Zero allowed disruptions should have blocked the drain entirely, yet all three Pods were evicted within four seconds. <code>kubectl describe</code> showed why:</p>
+<pre class="term"><code>$ kubectl describe pdb catalog -n tidewater-prod
+Name:           catalog
+Namespace:      tidewater-prod
+Min available:  2
+Selector:       app=catalog
+Status:
+    Allowed disruptions:  0
+    Current:              0
+    Desired:              2
+    Total:                0
+Events:
+  Type     Reason  Age                From               Message
+  ----     ------  ----               ----               -------
+  Warning  NoPods  3m (x412 over 6d)  controllermanager  No matching pods found</code></pre>
+<p>Six days earlier the catalog team had migrated its Helm chart to the recommended <code>app.kubernetes.io/name</code> label. The Deployment template was updated; the PDB template still selected <code>app=catalog</code>. A cluster autoscaler scale-down two days before had also moved all three Pods onto one node, because the chart's spread constraint used <code>ScheduleAnyway</code>.</p></dd>
+    <dt class="rc">Root cause</dt><dd><p>The Eviction API checks only the PDBs whose selector matches the Pod being evicted. No PDB matched the catalog Pods, so every eviction was allowed. With all replicas on one node, draining that node removed the whole service at once, and the replacement Pods needed about 70 s to load the product cache before turning Ready.</p></dd>
+    <dt class="fix">Fix</dt><dd><p>Corrected the PDB selector to <code>app.kubernetes.io/name: catalog</code> and switched it to <code>maxUnavailable: 1</code>. Changed the zone spread constraint to <code>DoNotSchedule</code> and added a startup probe so the cache load does not count against liveness.</p></dd>
+    <dt>Prevention</dt><dd><p>The chart now renders the Deployment selector, the Pod labels and the PDB selector from one shared helper, so they cannot diverge. A Prometheus alert fires when <code>kube_poddisruptionbudget_status_expected_pods == 0</code> for more than ten minutes, and the readiness review's PDB item now requires <code>kubectl describe</code> evidence, not just the object's existence.</p></dd>
+  </dl>
+</div>
+
+<figure class="fig" id="c34-fig-pdb-nomatch">
+<div class="fig-frame">
+<svg viewBox="0 0 960 448" role="img" aria-label="Two panels. Left: the PDB selects app=catalog but the Pods carry app.kubernetes.io/name=catalog, so the Eviction API finds no matching budget and all three Pods on the draining node are evicted. Right: the selector matches, one eviction succeeds and the other two are refused with HTTP 429 until the replacement is Ready.">
+  <!-- left panel -->
+  <rect class="d-soft" x="24" y="12" width="440" height="420" rx="10"/>
+  <text class="t-cap" x="40" y="34">Before: selector misses</text>
+  <rect class="d-cp" x="40" y="48" width="408" height="64" rx="8"/>
+  <text class="t-b" x="56" y="72">PDB catalog</text>
+  <text class="t-sm t-bad t-end" x="432" y="72">expectedPods: 0</text>
+  <text class="t-mono" x="56" y="96">selector: app=catalog</text>
+  <rect class="d-cp" x="144" y="148" width="200" height="44" rx="8"/>
+  <text class="t-b t-mid" x="244" y="175">Eviction API</text>
+  <line class="d-ln dash" x1="244" y1="148" x2="244" y2="116" marker-end="url(#ah)"/>
+  <text class="t-sm" x="256" y="136">which PDBs select this Pod?</text>
+  <text class="t-sm t-bad" x="356" y="175">3 × allowed</text>
+  <rect class="d-zone" x="40" y="224" width="408" height="168" rx="10"/>
+  <rect class="d-bad" x="60" y="272" width="112" height="52" rx="6"/>
+  <text class="t-b t-mid" x="116" y="294">catalog</text>
+  <text class="t-mono t-mid" x="116" y="313">…-k2x9p</text>
+  <rect class="d-bad" x="188" y="272" width="112" height="52" rx="6"/>
+  <text class="t-b t-mid" x="244" y="294">catalog</text>
+  <text class="t-mono t-mid" x="244" y="313">…-q8w4m</text>
+  <rect class="d-bad" x="316" y="272" width="112" height="52" rx="6"/>
+  <text class="t-b t-mid" x="372" y="294">catalog</text>
+  <text class="t-mono t-mid" x="372" y="313">…-7tn2d</text>
+  <text class="t-cap" x="56" y="352">node aks-user-27384910-vmss000004</text>
+  <text class="t-mono" x="56" y="376">Pod labels: app.kubernetes.io/name=catalog</text>
+  <path class="d-ln bad" d="M244 192 V208 H116 V268" marker-end="url(#ah-bad)"/>
+  <line class="d-ln bad" x1="244" y1="192" x2="244" y2="268" marker-end="url(#ah-bad)"/>
+  <path class="d-ln bad" d="M244 192 V208 H372 V268" marker-end="url(#ah-bad)"/>
+  <text class="t-sm t-bad" x="40" y="416">all three evicted in seconds: outage</text>
+
+  <!-- right panel -->
+  <rect class="d-soft" x="496" y="12" width="440" height="420" rx="10"/>
+  <text class="t-cap" x="512" y="34">After: selector matches</text>
+  <rect class="d-cp" x="512" y="48" width="408" height="64" rx="8"/>
+  <text class="t-b" x="528" y="72">PDB catalog</text>
+  <text class="t-sm t-acc t-end" x="904" y="72">expectedPods: 3</text>
+  <text class="t-mono" x="528" y="96">selector: app.kubernetes.io/name=catalog</text>
+  <rect class="d-cp" x="616" y="148" width="200" height="44" rx="8"/>
+  <text class="t-b t-mid" x="716" y="175">Eviction API</text>
+  <line class="d-ln dash" x1="716" y1="148" x2="716" y2="116" marker-end="url(#ah)"/>
+  <text class="t-sm" x="728" y="136">which PDBs select this Pod?</text>
+  <text class="t-sm t-acc" x="828" y="175">1 allowed</text>
+  <rect class="d-zone" x="512" y="224" width="408" height="168" rx="10"/>
+  <rect class="d-pod" x="532" y="272" width="112" height="52" rx="6"/>
+  <text class="t-b t-mid" x="588" y="294">catalog</text>
+  <text class="t-mono t-mid" x="588" y="313">…-k2x9p</text>
+  <rect class="d-pod" x="660" y="272" width="112" height="52" rx="6"/>
+  <text class="t-b t-mid" x="716" y="294">catalog</text>
+  <text class="t-mono t-mid" x="716" y="313">…-q8w4m</text>
+  <rect class="d-pod" x="788" y="272" width="112" height="52" rx="6"/>
+  <text class="t-b t-mid" x="844" y="294">catalog</text>
+  <text class="t-mono t-mid" x="844" y="313">…-7tn2d</text>
+  <text class="t-cap" x="528" y="352">node aks-user-27384910-vmss000004</text>
+  <text class="t-mono" x="528" y="376">Pod labels: app.kubernetes.io/name=catalog</text>
+  <path class="d-ln acc" d="M716 192 V208 H588 V268" marker-end="url(#ah-acc)"/>
+  <line class="d-ln bad dash" x1="716" y1="192" x2="716" y2="268" marker-end="url(#ah-bad)"/>
+  <path class="d-ln bad dash" d="M716 192 V208 H844 V268" marker-end="url(#ah-bad)"/>
+  <text class="t-sm t-acc" x="596" y="256">200</text>
+  <text class="t-sm t-bad" x="724" y="256">429</text>
+  <text class="t-sm t-bad" x="852" y="256">429</text>
+  <text class="t-sm t-acc" x="512" y="416">one at a time; the rest wait for Ready</text>
+</svg>
+</div>
+<figcaption>The Eviction API never asks "does this Deployment have a PDB?" It asks "which PDBs select this Pod?" A budget whose selector misses the Pods is invisible to it, however strict its numbers look.</figcaption>
+</figure>
+
+<aside class="note debug">
+<p class="note-t">Debug it: a drain that should have blocked did not</p>
+<p><strong>Symptom:</strong> a node drain or upgrade evicted more replicas at once than the PDB allows. <strong>Check:</strong> <code>kubectl describe pdb &lt;name&gt; -n &lt;ns&gt;</code> and read <code>Total</code> and the events; then compare selectors with <code>kubectl get pdb &lt;name&gt; -o jsonpath='{.spec.selector}'</code> and <code>kubectl get pods --show-labels</code>. <strong>Interpretation:</strong> <code>Total: 0</code> with a <code>NoPods</code> event means the selector matches nothing, so the Eviction API ignored the budget. If <code>Total</code> is correct, look at who bypassed eviction: a <code>kubectl delete</code>, a force delete, or a node that died rather than drained. PDBs protect only against voluntary evictions.</p>
+</aside>

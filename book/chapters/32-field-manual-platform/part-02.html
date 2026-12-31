@@ -1,0 +1,196 @@
+<h2 id="c32-dns">DNS: slow, wrong or missing answers</h2>
+
+<p>Every Pod with the default <code>dnsPolicy: ClusterFirst</code> sends its queries to the <code>kube-dns</code> Service (10.0.0.10 on Tidewater's AKS cluster), backed by CoreDNS Pods. Its <code>/etc/resolv.conf</code> carries a search list and <code>options ndots:5</code>. <a class="xref" href="#ch-14">Chapter 14</a> explains every line of that file. DNS failures rarely look like DNS failures: the app logs a slow request, a connect timeout or an unknown host. Time the lookup on its own before you believe anything else.</p>
+
+<figure class="fig" id="c32-fig-dns-race">
+<div class="fig-frame">
+<svg viewBox="0 0 960 368" role="img" aria-label="A Pod sends A and AAAA queries from one UDP socket at the same instant; conntrack on the node accepts the first and drops the second because of an insert clash; the Pod waits five seconds, retries the AAAA query and only then finishes the lookup.">
+  <rect class="d-pod" x="40" y="24" width="176" height="56" rx="8"/>
+  <text class="t-b t-mid" x="128" y="48">client Pod</text>
+  <text class="t-sm t-mid" x="128" y="66">glibc, one UDP socket</text>
+  <rect class="d-net" x="392" y="24" width="176" height="56" rx="8"/>
+  <text class="t-b t-mid" x="480" y="48">node conntrack</text>
+  <text class="t-sm t-mid" x="480" y="66">DNAT to CoreDNS</text>
+  <rect class="d-cp" x="744" y="24" width="176" height="56" rx="8"/>
+  <text class="t-b t-mid" x="832" y="48">CoreDNS Pod</text>
+  <text class="t-sm t-mid" x="832" y="66">behind 10.0.0.10</text>
+
+  <line class="d-ln dash thin" x1="128" y1="80" x2="128" y2="352"/>
+  <line class="d-ln dash thin" x1="480" y1="80" x2="480" y2="352"/>
+  <line class="d-ln dash thin" x1="832" y1="80" x2="832" y2="352"/>
+
+  <line class="d-ln acc" x1="128" y1="112" x2="476" y2="112" marker-end="url(#ah-acc)"/>
+  <text class="t-sm t-mid" x="300" y="104">A query, port 41562</text>
+  <line class="d-ln acc" x1="480" y1="112" x2="828" y2="112" marker-end="url(#ah-acc)"/>
+  <text class="t-sm t-mid" x="656" y="104">DNAT, entry inserted</text>
+
+  <line class="d-ln bad" x1="128" y1="144" x2="468" y2="144" marker-end="url(#ah-bad)"/>
+  <text class="t-sm t-mid" x="300" y="136">AAAA query, same tuple</text>
+  <path class="d-ln bad" d="M472 136 L488 152 M488 136 L472 152"/>
+  <text class="t-sm t-bad" x="500" y="149">insert_failed: dropped</text>
+
+  <line class="d-ln" x1="832" y1="184" x2="132" y2="184" marker-end="url(#ah)"/>
+  <text class="t-sm t-mid" x="656" y="176">A answer</text>
+
+  <rect class="d-bad" x="120" y="200" width="16" height="84" rx="4"/>
+  <text class="t-b t-bad t-end" x="108" y="238">waits 5 s</text>
+  <text class="t-sm t-end" x="108" y="256">timeout:5</text>
+
+  <line class="d-ln sig" x1="128" y1="304" x2="476" y2="304" marker-end="url(#ah-sig)"/>
+  <text class="t-sm t-mid" x="300" y="296">AAAA retry at 5 s</text>
+  <line class="d-ln sig" x1="480" y1="304" x2="828" y2="304" marker-end="url(#ah-sig)"/>
+  <text class="t-sm t-mid" x="656" y="296">new entry, forwarded</text>
+
+  <line class="d-ln" x1="832" y1="336" x2="132" y2="336" marker-end="url(#ah)"/>
+  <text class="t-sm t-mid" x="656" y="328">AAAA answer</text>
+  <text class="t-sm t-mid" x="300" y="328">lookup done at 5.0 s</text>
+</svg>
+</div>
+<figcaption>The lookup is not slow; one of its two packets was lost inside the node. The resolver cannot tell loss from a slow server, so it waits its full timeout before retrying, and the app sees a lookup of exactly five seconds.</figcaption>
+</figure>
+
+<div class="playbook">
+<h3 id="c32-pb-dns-5s">Intermittent five-second DNS delays</h3>
+<p><span class="sym">;; communications error to 10.0.0.10#53: timed out</span></p>
+<h4>What you see</h4>
+<p>p50 latency is normal and p99 sits at just over 5 s. Measure the lookup on its own:</p>
+<pre class="term"><code>$ kubectl exec -n tidewater-prod deploy/checkout -c checkout -- sh -c \
+  'for i in $(seq 200); do curl -s -o /dev/null -w "%{time_namelookup}\n" http://catalog:8080/healthz; done | sort -n | tail -3'
+5.004823
+5.005112
+5.006907
+$ conntrack -S | head -2        # from a node shell on the client Pod's node
+cpu=0   found=0 invalid=118 insert=0 insert_failed=341 drop=341 early_drop=0 error=0 search_restart=7 clash_resolve=2210 chaintoolong=0
+cpu=1   found=0 invalid=96 insert=0 insert_failed=288 drop=288 early_drop=0 error=0 search_restart=4 clash_resolve=1874 chaintoolong=0</code></pre>
+<h4>Diagnose</h4>
+<ol>
+<li>Confirm the step in the latency distribution. A fixed value equal to the resolver timeout (5 s for glibc's default <code>timeout:5</code>) means a lost packet, not a slow server. Images built on musl, such as Alpine, use their own retry schedule, so look for their step instead.</li>
+<li>On the client's node, watch <code>conntrack -S</code> for a minute. A rising <code>insert_failed</code> count that tracks the slow lookups confirms the race in <a class="xref" href="#c32-fig-dns-race"></a>.</li>
+<li>Check the CoreDNS side before blaming the kernel: <code>coredns_dns_request_duration_seconds</code> p99 and CoreDNS CPU throttling. If CoreDNS itself is slow, go to the CoreDNS playbook.</li>
+<li>Check whether NodeLocal DNSCache is installed: <code>kubectl get ds -n kube-system node-local-dns</code>.</li>
+</ol>
+<h4>Likely causes</h4>
+<ol>
+<li><strong>The <dfn>conntrack race</dfn>:</strong> the resolver sends the A and AAAA queries in parallel from one UDP socket, so both packets share a source port. The two conntrack inserts collide and the kernel drops one.</li>
+<li><strong>CoreDNS dropping queries</strong> under load or CPU throttling.</li>
+<li><strong>Slow upstream</strong> for external names only. CoreDNS forwards them, so their latency is the upstream's latency.</li>
+</ol>
+<h4>Fix</h4>
+<p>Install NodeLocal DNSCache. It runs a cache on every node at the link-local address 169.254.20.10, bypasses conntrack for the Pod's query, and talks to CoreDNS over TCP. That removes the race and most cross-node DNS traffic. For a quick per-workload mitigation on glibc images, add <code>single-request-reopen</code>, which sends the second query from a new socket:</p>
+<pre class="code" data-lang="yaml" data-title="checkout Pod spec (excerpt)"><code># spec.template.spec of the checkout Deployment
+dnsConfig:
+  options:
+    - name: single-request-reopen
+    - name: ndots
+      value: "2"</code></pre>
+<p>musl ignores <code>single-request-reopen</code>, so for Alpine images the node-level cache is the real fix.</p>
+<h4>Prevent</h4>
+<ul>
+<li>Run NodeLocal DNSCache by default on clusters with many Pods or heavy DNS traffic.</li>
+<li>Track lookup latency separately from request latency in your client libraries, and alert on <code>insert_failed</code> growth from node-exporter's conntrack collector.</li>
+</ul>
+</div>
+
+<aside class="note deep">
+<p class="note-t">Under the hood: why two packets collide</p>
+<p>Netfilter creates a conntrack entry when a flow's first packet arrives, but only <em>confirms</em> it (inserts it into the global hash table) when the packet leaves the netfilter hooks. If two packets of the same flow are processed in parallel on different CPUs, both create unconfirmed entries; the second to finish finds the tuple already present, the insert fails, and the packet is dropped with <code>insert_failed</code> incremented. With a Service in the path it is worse: each packet may be DNATed to a <em>different</em> CoreDNS Pod, so the two entries disagree. Kernel changes since about 5.0 resolve many of these clashes (the <code>clash_resolve</code> counter shows them being handled), so modern nodes hit the race far less often. It has not vanished from every kernel and datapath, which is why you measure <code>insert_failed</code> instead of assuming.</p>
+</aside>
+
+<div class="playbook">
+<h3 id="c32-pb-nxdomain">NXDOMAIN for external names and ndots amplification</h3>
+<p><span class="sym">curl: (6) Could not resolve host: fraud.dc1.tidewater.internal</span></p>
+<h4>What you see</h4>
+<pre class="term"><code>$ kubectl exec -n tidewater-prod deploy/payments -- cat /etc/resolv.conf
+search tidewater-prod.svc.cluster.local svc.cluster.local cluster.local wmz3k1ghtkxe3fpbdrsw2aqxah.ax.internal.cloudapp.net
+nameserver 10.0.0.10
+options ndots:5
+$ kubectl logs -n kube-system -l k8s-app=kube-dns --since=1m | grep fraud
+[INFO] 10.244.3.21:51234 - 4021 "A IN fraud.dc1.tidewater.internal.tidewater-prod.svc.cluster.local. udp 79 false 512" NXDOMAIN qr,aa,rd 172 0.000143s
+[INFO] 10.244.3.21:51234 - 6610 "AAAA IN fraud.dc1.tidewater.internal.tidewater-prod.svc.cluster.local. udp 79 false 512" NXDOMAIN qr,aa,rd 172 0.000143s
+[INFO] 10.244.3.21:40981 - 2217 "A IN fraud.dc1.tidewater.internal.svc.cluster.local. udp 64 false 512" NXDOMAIN qr,aa,rd 157 0.000098s
+[INFO] 10.244.3.21:40981 - 9135 "AAAA IN fraud.dc1.tidewater.internal.svc.cluster.local. udp 64 false 512" NXDOMAIN qr,aa,rd 157 0.000098s
+[INFO] 10.244.3.21:58830 - 3301 "A IN fraud.dc1.tidewater.internal.cluster.local. udp 60 false 512" NXDOMAIN qr,aa,rd 153 0.000091s
+[INFO] 10.244.3.21:58830 - 7742 "AAAA IN fraud.dc1.tidewater.internal.cluster.local. udp 60 false 512" NXDOMAIN qr,aa,rd 153 0.000091s
+[INFO] 10.244.3.21:36004 - 1180 "A IN fraud.dc1.tidewater.internal.wmz3k1ghtkxe3fpbdrsw2aqxah.ax.internal.cloudapp.net. udp 98 false 512" NXDOMAIN qr,rd,ra 205 0.002312s
+[INFO] 10.244.3.21:36004 - 5529 "AAAA IN fraud.dc1.tidewater.internal.wmz3k1ghtkxe3fpbdrsw2aqxah.ax.internal.cloudapp.net. udp 98 false 512" NXDOMAIN qr,rd,ra 205 0.002312s
+[INFO] 10.244.3.21:44120 - 8810 "A IN fraud.dc1.tidewater.internal. udp 46 false 512" NXDOMAIN qr,rd,ra 121 0.001874s
+[INFO] 10.244.3.21:44120 - 1093 "AAAA IN fraud.dc1.tidewater.internal. udp 46 false 512" NXDOMAIN qr,rd,ra 121 0.001874s</code></pre>
+<p>The CoreDNS <code>log</code> plugin, switched on temporarily, shows ten queries for one lookup. The name has three dots, fewer than <code>ndots:5</code>, so the resolver tries every search domain first and the bare name last. All ten fail, because no server CoreDNS asks knows the on-premises zone.</p>
+<h4>Diagnose</h4>
+<ol>
+<li>Read the Pod's <code>/etc/resolv.conf</code>: the search list, the nameserver and <code>ndots</code>.</li>
+<li>Query the absolute name (trailing dot) through CoreDNS, then the server that owns the zone, from the netshoot Pod: <code>dig +short fraud.dc1.tidewater.internal. @10.0.0.10</code>, then <code>dig +short fraud.dc1.tidewater.internal. @10.20.0.4</code>. An answer only from the second means CoreDNS does not forward that zone.</li>
+<li>For names that resolve to the <em>wrong</em> address, look for a wildcard record in one of the search domains, which answers before the bare name is ever tried.</li>
+<li>To see real query names and response codes, add <code>log</code> to the Corefile for a few minutes, as in the lab below.</li>
+</ol>
+<h4>Likely causes</h4>
+<ol>
+<li><strong>Private zone not forwarded.</strong> On-premises zones and custom private zones need a forward rule in CoreDNS or a VNet DNS server that knows them.</li>
+<li><strong>Short names across namespaces.</strong> <code>catalog</code> resolves only inside <code>catalog</code>'s own namespace; from elsewhere you need <code>catalog.tidewater-prod</code>.</li>
+<li><strong><dfn>Search-list amplification</dfn></strong>: every external name costs up to ten queries, eight of them guaranteed to fail. It multiplies CoreDNS load and turns a slow upstream into a very slow lookup.</li>
+<li><strong>Wildcard records</strong> in a search domain hijacking external names.</li>
+</ol>
+<h4>Fix</h4>
+<p>Forward the private zone. On AKS, put a server block in the <code>coredns-custom</code> ConfigMap; AKS merges keys ending in <code>.server</code> into CoreDNS's configuration:</p>
+<pre class="code" data-lang="yaml" data-title="coredns-custom.yaml"><code>apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: coredns-custom
+  namespace: kube-system
+data:
+  tidewater-internal.server: |
+    dc1.tidewater.internal:53 {
+        errors
+        cache 30
+        forward . 10.20.0.4 10.20.0.5
+    }</code></pre>
+<p>For amplification, use fully qualified names with a trailing dot in configuration (<code>fraud.dc1.tidewater.internal.</code>) or lower <code>ndots</code> to 2 for workloads that mostly call external names, as in the <code>dnsConfig</code> example above. With <code>ndots:2</code>, a name with two or more dots is tried as-is first.</p>
+<h4>Prevent</h4>
+<ul>
+<li>Synthetic lookups from inside the cluster for every critical external and on-premises name, alerting on NXDOMAIN or latency.</li>
+<li>A dashboard of CoreDNS responses by code (<code>coredns_dns_responses_total</code>); a sudden NXDOMAIN share is the earliest sign of amplification.</li>
+</ul>
+</div>
+
+<aside class="note lab">
+<p class="note-t">Try it: watch one lookup become many</p>
+<p>In the <code>codex</code> cluster, run <code>kubectl -n kube-system edit configmap coredns</code> and add a line containing only <code>log</code> inside the <code>.:53 {</code> block. The <code>reload</code> plugin picks up the change within about 30 seconds. In one terminal, run <code>kubectl logs -n kube-system -l k8s-app=kube-dns -f</code>. In another, run <code>kubectl run t -n tidewater --rm -it --image=nicolaka/netshoot:v0.13 -- nslookup www.example.com</code>. Count the NXDOMAIN lines before the final answer. Repeat with <code>www.example.com.</code> (trailing dot) and watch the count drop to the queries for the name itself. Remove the <code>log</code> line afterwards; logging every query is expensive on a real cluster.</p>
+</aside>
+
+<div class="playbook">
+<h3 id="c32-pb-coredns">CoreDNS crashlooping or overloaded</h3>
+<p><span class="sym">[FATAL] plugin/loop: Loop (127.0.0.1:55953 -&gt; :53) detected for zone ".", see https://coredns.io/plugins/loop#troubleshooting. Query: "HINFO 4547991504243258144.3688648895315093531."</span></p>
+<h4>What you see</h4>
+<pre class="term"><code>$ kubectl get pods -n kube-system -l k8s-app=kube-dns
+NAME                       READY   STATUS             RESTARTS      AGE
+coredns-7c65d6cfc9-9xk2p   0/1     CrashLoopBackOff   6 (58s ago)   9m
+coredns-7c65d6cfc9-tq4wd   0/1     CrashLoopBackOff   6 (51s ago)   9m
+$ kubectl debug node/kubeadm-worker-1 -it --profile=sysadmin --image=nicolaka/netshoot:v0.13 -- cat /host/etc/resolv.conf
+nameserver 127.0.0.53
+options edns0 trust-ad</code></pre>
+<p>That node belongs to a kubeadm cluster built on Ubuntu VMs, the kind <a class="xref" href="#ch-26">Chapter 26</a> builds. The overloaded variant looks different: CoreDNS stays Running, but its logs fill with upstream timeouts and clients see SERVFAIL or slow answers.</p>
+<pre class="term"><code>$ kubectl logs -n kube-system coredns-7c65d6cfc9-9xk2p | tail -2
+[ERROR] plugin/errors: 2 login.microsoftonline.com. AAAA: read udp 10.244.1.4:39524-&gt;168.63.129.16:53: i/o timeout
+[ERROR] plugin/errors: 2 api.github.com. A: read udp 10.244.1.4:51872-&gt;168.63.129.16:53: i/o timeout</code></pre>
+<h4>Diagnose</h4>
+<ol>
+<li>Read the crashed container's log with <code>kubectl logs --previous</code>. The <code>loop</code> plugin sends a random <code>HINFO</code> query and exits if the same query comes back to it, which proves that CoreDNS is forwarding to itself.</li>
+<li>Find where the loop closes. CoreDNS's default <code>forward . /etc/resolv.conf</code> uses the node's resolver list. On nodes running systemd-resolved, that file points at <code>127.0.0.53</code>, a stub on the node; inside the CoreDNS Pod, 127.0.0.53 is CoreDNS's own loopback.</li>
+<li>For overload, check <code>kubectl top pods -n kube-system -l k8s-app=kube-dns</code>, CPU throttling, replica count against node count, and the SERVFAIL rate.</li>
+<li>For upstream timeouts, query the upstream directly from a node: <code>dig @168.63.129.16 login.microsoftonline.com</code>. 168.63.129.16 is Azure's platform DNS address.</li>
+</ol>
+<h4>Likely causes</h4>
+<ol>
+<li><strong><dfn>Forwarding loop</dfn></strong> through a local stub resolver, or through a corporate DNS server that forwards the cluster domain back to CoreDNS.</li>
+<li><strong>Too few replicas or CPU limits</strong> throttling CoreDNS during query bursts, often caused by search-list amplification.</li>
+<li><strong>Upstream throttling.</strong> Azure-provided DNS limits query traffic per VM, and a cluster that sends every external lookup ten times hits the limit.</li>
+<li><strong>Memory pressure</strong> on very large clusters, since CoreDNS caches every Service and EndpointSlice it watches.</li>
+</ol>
+<h4>Fix</h4>
+<p>Point the kubelet at the real upstream list: <code>resolvConf: /run/systemd/resolve/resolv.conf</code> in the kubelet configuration, then restart CoreDNS. Do not delete the <code>loop</code> plugin; it detects the loop, it does not cause it. For overload, add replicas (AKS runs a CoreDNS autoscaler; elsewhere use the cluster-proportional autoscaler), remove CPU limits from CoreDNS, install NodeLocal DNSCache, and cut amplification at the source.</p>
+<h4>Prevent</h4>
+<ul>
+<li>Alert on CoreDNS restarts, SERVFAIL rate and p99 request duration.</li>
+<li>Bake the kubelet <code>resolvConf</code> setting into node images; test DNS in node image upgrade pipelines.</li>
+</ul>
+</div>

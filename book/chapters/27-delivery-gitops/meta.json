@@ -1,0 +1,8 @@
+{
+  "lede": "A production fix lasts four minutes and then vanishes. Find the writer that put the old value back.",
+  "learn": [
+    "Choose packaging tools",
+    "Trace one immutable release",
+    "Recover without fighting reconciliation"
+  ]
+}

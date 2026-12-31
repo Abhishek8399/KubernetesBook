@@ -1,0 +1,11 @@
+{
+  "lede": "Twenty-four playbooks for the failures that wake you up: Pods that never schedule, crash, run out of memory or never pull, rollouts that stall, autoscalers that sit still, and nodes that go dark. Each one goes from the exact error string to the fix.",
+  "learn": [
+    "Decode a FailedScheduling message node by node and fix the placement rule behind it",
+    "Tell an application crash, a liveness kill and an OOM kill apart in under a minute",
+    "Size JVM and Node.js memory so the runtime and the cgroup limit agree",
+    "Find out why a rollout, Job, CronJob, HPA or Cluster Autoscaler is not doing its job",
+    "Diagnose NotReady nodes, evictions, PID exhaustion and noisy neighbours from the node up",
+    "Unblock drains held by PodDisruptionBudgets and Pods stuck Terminating without causing a second outage"
+  ]
+}

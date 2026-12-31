@@ -1,0 +1,8 @@
+{
+  "lede": "A Pod’s address changes when it is replaced. The shop needs a name customers inside the cluster can keep using.",
+  "learn": [
+    "Trace a request to a ready backend",
+    "Choose a Service type",
+    "Separate selection from forwarding"
+  ]
+}

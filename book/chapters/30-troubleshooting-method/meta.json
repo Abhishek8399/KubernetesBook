@@ -1,0 +1,8 @@
+{
+  "lede": "At 14:07 a customer reports a spinning checkout page. Your job is to learn which boundary failed while preserving the evidence needed to recover.",
+  "learn": [
+    "Scope an incident",
+    "Choose a test that separates explanations",
+    "Verify mitigation and prevention"
+  ]
+}

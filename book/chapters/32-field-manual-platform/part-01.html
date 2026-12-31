@@ -1,0 +1,355 @@
+<p><a class="xref" href="#ch-31">Chapter 31</a> covered failures you can see on a Pod: it will not schedule, it crashes, it runs out of memory. This chapter covers the failures that live between Pods and beneath them. A packet disappears on the way to a Service. A name resolves in five seconds instead of five milliseconds. A disk refuses to follow its Pod to a new node. A webhook nobody remembers installing blocks every deploy in the cluster.</p>
+
+<p>These failures are harder for one reason: <strong>the error appears far from its cause</strong>. The application logs <code>i/o timeout</code>; the real cause is a missing firewall rule three hops away. The gateway returns <code>502</code>; the real cause is a keep-alive setting inside the app. So every playbook here starts with the same question: which component actually produced the error you are looking at?</p>
+
+<h2 id="c32-using">How to use this field manual</h2>
+
+<p>The playbooks have the same shape as in Chapter 31. Each <dfn>playbook</dfn> is a checklist for one symptom: the exact error string in a red box, what you see, ordered diagnostic commands, likely causes ranked by how often they explain the symptom in real clusters, the fix, and the guardrail that prevents a repeat. Production examples use the <code>tidewater-prod</code> namespace on the AKS cluster <code>aks-tidewater-prod-weu</code>. Exercises use the <code>tidewater</code> namespace on the kind cluster <code>codex</code>.</p>
+
+<h3 id="c32-error-origin">Find the hop that wrote the error</h3>
+
+<p>A request from a browser to the <code>checkout</code> service meets five machines that can each fail it: the DNS server, the cloud load balancer, the gateway proxy, the Service rules on the node, and the Pod itself. Each one produces its own kind of error, and each error reaches the client looking like a problem with the app. The <dfn>error origin</dfn> is the hop that generated the error. Finding it first cuts the search space by four fifths.</p>
+
+<figure class="fig" id="c32-fig-error-origin">
+<div class="fig-frame">
+<svg viewBox="0 0 960 336" role="img" aria-label="A request passes CoreDNS, a cloud load balancer, a gateway proxy, Service rules and the Pod; under each hop are the errors that hop generates, and underneath all of them run shared kernel resources: conntrack, SNAT ports and path MTU.">
+  <g class="d-step"><circle cx="234" cy="28" r="10"/><text x="234" y="32">1</text></g>
+  <g class="d-step"><circle cx="390" cy="28" r="10"/><text x="390" y="32">2</text></g>
+  <g class="d-step"><circle cx="546" cy="28" r="10"/><text x="546" y="32">3</text></g>
+  <g class="d-step"><circle cx="702" cy="28" r="10"/><text x="702" y="32">4</text></g>
+  <g class="d-step"><circle cx="858" cy="28" r="10"/><text x="858" y="32">5</text></g>
+
+  <rect class="d-box" x="34" y="52" width="112" height="56" rx="8"/>
+  <text class="t-b t-mid" x="90" y="76">Client</text>
+  <text class="t-sm t-mid" x="90" y="94">browser, app</text>
+
+  <rect class="d-net" x="166" y="52" width="136" height="56" rx="8"/>
+  <text class="t-b t-mid" x="234" y="76">CoreDNS</text>
+  <text class="t-sm t-mid" x="234" y="94">name lookup</text>
+
+  <rect class="d-net" x="322" y="52" width="136" height="56" rx="8"/>
+  <text class="t-b t-mid" x="390" y="76">Cloud LB</text>
+  <text class="t-sm t-mid" x="390" y="94">L4 flows</text>
+
+  <rect class="d-net" x="478" y="52" width="136" height="56" rx="8"/>
+  <text class="t-b t-mid" x="546" y="76">Gateway</text>
+  <text class="t-sm t-mid" x="546" y="94">L7 proxy</text>
+
+  <rect class="d-net" x="634" y="52" width="136" height="56" rx="8"/>
+  <text class="t-b t-mid" x="702" y="76">Service rules</text>
+  <text class="t-sm t-mid" x="702" y="94">kube-proxy, CNI</text>
+
+  <rect class="d-pod" x="790" y="52" width="136" height="56" rx="8"/>
+  <text class="t-b t-mid" x="858" y="76">Pod</text>
+  <text class="t-sm t-mid" x="858" y="94">kernel + app</text>
+
+  <line class="d-ln acc" x1="146" y1="80" x2="162" y2="80" marker-end="url(#ah-acc)"/>
+  <line class="d-ln acc" x1="302" y1="80" x2="318" y2="80" marker-end="url(#ah-acc)"/>
+  <line class="d-ln acc" x1="458" y1="80" x2="474" y2="80" marker-end="url(#ah-acc)"/>
+  <line class="d-ln acc" x1="614" y1="80" x2="630" y2="80" marker-end="url(#ah-acc)"/>
+  <line class="d-ln acc" x1="770" y1="80" x2="786" y2="80" marker-end="url(#ah-acc)"/>
+
+  <line class="d-ln dash thin" x1="234" y1="108" x2="234" y2="132"/>
+  <line class="d-ln dash thin" x1="390" y1="108" x2="390" y2="132"/>
+  <line class="d-ln dash thin" x1="546" y1="108" x2="546" y2="132"/>
+  <line class="d-ln dash thin" x1="702" y1="108" x2="702" y2="132"/>
+  <line class="d-ln dash thin" x1="858" y1="108" x2="858" y2="132"/>
+
+  <rect class="d-soft" x="166" y="132" width="136" height="112" rx="8"/>
+  <rect class="d-soft" x="322" y="132" width="136" height="112" rx="8"/>
+  <rect class="d-soft" x="478" y="132" width="136" height="112" rx="8"/>
+  <rect class="d-soft" x="634" y="132" width="136" height="112" rx="8"/>
+  <rect class="d-soft" x="790" y="132" width="136" height="112" rx="8"/>
+
+  <text class="t-sm t-mono t-mid t-bad" x="234" y="162">NXDOMAIN</text>
+  <text class="t-sm t-mono t-mid t-bad" x="234" y="192">SERVFAIL</text>
+  <text class="t-sm t-mono t-mid t-bad" x="234" y="222">5 s stall</text>
+
+  <text class="t-sm t-mono t-mid t-bad" x="390" y="162">IP &lt;pending&gt;</text>
+  <text class="t-sm t-mono t-mid t-bad" x="390" y="192">idle reset</text>
+  <text class="t-sm t-mono t-mid t-bad" x="390" y="222">SNAT timeout</text>
+
+  <text class="t-sm t-mono t-mid t-bad" x="546" y="162">404 no route</text>
+  <text class="t-sm t-mono t-mid t-bad" x="546" y="192">502 / 503</text>
+  <text class="t-sm t-mono t-mid t-bad" x="546" y="222">504 timeout</text>
+
+  <text class="t-sm t-mono t-mid t-bad" x="702" y="162">REJECT: no pods</text>
+  <text class="t-sm t-mono t-mid t-bad" x="702" y="192">DROP: policy</text>
+  <text class="t-sm t-mono t-mid t-bad" x="702" y="222">DNAT to dead Pod</text>
+
+  <text class="t-sm t-mono t-mid t-bad" x="858" y="162">RST: wrong port</text>
+  <text class="t-sm t-mono t-mid t-bad" x="858" y="192">RST: idle close</text>
+  <text class="t-sm t-mono t-mid t-bad" x="858" y="222">app 4xx / 5xx</text>
+
+  <text class="t-sm t-mid" x="90" y="162">the client only</text>
+  <text class="t-sm t-mid" x="90" y="180">reports what</text>
+  <text class="t-sm t-mid" x="90" y="198">one hop</text>
+  <text class="t-sm t-mid" x="90" y="216">generated</text>
+
+  <rect class="d-zone" x="166" y="268" width="760" height="48" rx="10"/>
+  <text class="t-sm t-mid" x="546" y="297">Under every hop: conntrack entries, SNAT ports, path MTU</text>
+</svg>
+</div>
+<figcaption>Hops in the order a request meets them. Each error label is produced at that hop, not by the application, so the first diagnostic job is to work out which column you are in.</figcaption>
+</figure>
+
+<p>Three habits make the origin obvious:</p>
+
+<ul>
+<li><strong>Time the failure.</strong> A refusal arrives in about a millisecond. A timeout takes exactly as long as somebody's timer. The duration is a fingerprint: 5 s points at a DNS resolver, 60 s at a proxy's read timeout, 4 minutes at a cloud idle timer.</li>
+<li><strong>Read who signed the response.</strong> Proxies add headers (<code>server: envoy</code>, <code>x-envoy-upstream-service-time</code>) and write their own error bodies (<code>no healthy upstream</code>, the plain nginx error page). An app error page with your company's styling came from the app.</li>
+<li><strong>Bypass hops one at a time.</strong> Call the Pod IP directly, then the ClusterIP, then the gateway. The first hop that fails is where to look.</li>
+</ul>
+
+<h3 id="c32-kit">The debug kit</h3>
+
+<p>Most playbooks use three tools. Have them ready before the incident, because pulling images during an outage is slow and some clusters block public registries.</p>
+
+<pre class="term"><code># 1. A throwaway Pod with network tools (curl, dig, ss, tcpdump, conntrack, mtr)
+$ kubectl run netshoot -n tidewater-prod --rm -it --image=nicolaka/netshoot:v0.13 -- bash
+# 2. The same tools inside a running Pod's namespaces (shares its network and processes)
+$ kubectl debug -it checkout-6c9b7d5f4-7d9fq -n tidewater-prod --image=nicolaka/netshoot:v0.13 --target=checkout
+# 3. A privileged shell on a node: host network, host PIDs, node filesystem at /host
+$ kubectl debug node/aks-user-27384910-vmss000002 -it --profile=sysadmin --image=nicolaka/netshoot:v0.13</code></pre>
+
+<p>The netshoot Pod tests the network the way a Pod sees it. The ephemeral container (<code>--target</code>) shows what the app itself sees: its sockets, its <code>/etc/resolv.conf</code>, its routes. The node shell answers questions about the kernel: conntrack tables, iptables rules, kubelet logs. <a class="xref" href="#ch-30">Chapter 30</a> covers all three tools in depth.</p>
+
+<h3 id="c32-index">Find your playbook</h3>
+
+<div class="tbl-wrap">
+<table>
+<thead><tr><th>What you see</th><th>Playbook</th><th>Where</th></tr></thead>
+<tbody>
+<tr><td><code>no healthy upstream</code>, 503, endpoints list empty</td><td><a class="xref" href="#c32-pb-no-endpoints">Service has no endpoints</a></td><td><a class="xref" href="#c32-services"></a></td></tr>
+<tr><td><code>connection refused</code> or <code>i/o timeout</code> to a ClusterIP</td><td><a class="xref" href="#c32-pb-refused-timeout">Refused versus timed out</a></td><td><a class="xref" href="#c32-services"></a></td></tr>
+<tr><td>Lookups take exactly 5 s now and then</td><td><a class="xref" href="#c32-pb-dns-5s">Five-second DNS delays</a></td><td><a class="xref" href="#c32-dns"></a></td></tr>
+<tr><td><code>Could not resolve host</code>, NXDOMAIN, CoreDNS query storms</td><td><a class="xref" href="#c32-pb-nxdomain">NXDOMAIN and ndots amplification</a></td><td><a class="xref" href="#c32-dns"></a></td></tr>
+<tr><td>CoreDNS in <code>CrashLoopBackOff</code>, <code>plugin/loop</code>, SERVFAIL</td><td><a class="xref" href="#c32-pb-coredns">CoreDNS crashlooping or overloaded</a></td><td><a class="xref" href="#c32-dns"></a></td></tr>
+<tr><td>502 or 503 spikes during every rollout</td><td><a class="xref" href="#c32-pb-deploy-502">502/503 during deployments</a></td><td><a class="xref" href="#c32-traffic-in"></a></td></tr>
+<tr><td>504 after a fixed time; random 502 on idle connections</td><td><a class="xref" href="#c32-pb-timeouts">504s and keep-alive mismatches</a></td><td><a class="xref" href="#c32-traffic-in"></a></td></tr>
+<tr><td>404 from the gateway; route <code>Accepted: False</code></td><td><a class="xref" href="#c32-pb-404">Ingress or Gateway 404</a></td><td><a class="xref" href="#c32-traffic-in"></a></td></tr>
+<tr><td><code>EXTERNAL-IP &lt;pending&gt;</code></td><td><a class="xref" href="#c32-pb-lb-pending">LoadBalancer stuck pending</a></td><td><a class="xref" href="#c32-traffic-in"></a></td></tr>
+<tr><td>Certificate <code>READY False</code>; <code>certificate has expired</code></td><td><a class="xref" href="#c32-pb-tls">Certificate not issued or expired</a></td><td><a class="xref" href="#c32-traffic-in"></a></td></tr>
+<tr><td>Timeouts right after a NetworkPolicy change</td><td><a class="xref" href="#c32-pb-netpol">NetworkPolicy blocking traffic</a></td><td><a class="xref" href="#c32-packet"></a></td></tr>
+<tr><td><code>nf_conntrack: table full, dropping packet</code></td><td><a class="xref" href="#c32-pb-conntrack">Conntrack table full</a></td><td><a class="xref" href="#c32-packet"></a></td></tr>
+<tr><td>Outbound connects to one external API time out under load</td><td><a class="xref" href="#c32-pb-snat">SNAT port exhaustion</a></td><td><a class="xref" href="#c32-packet"></a></td></tr>
+<tr><td>Small requests work, large ones hang</td><td><a class="xref" href="#c32-pb-mtu">MTU black hole</a></td><td><a class="xref" href="#c32-packet"></a></td></tr>
+<tr><td>Inter-zone transfer on the bill, extra latency</td><td><a class="xref" href="#c32-pb-cross-zone">Cross-zone traffic</a></td><td><a class="xref" href="#c32-packet"></a></td></tr>
+<tr><td>PVC <code>Pending</code></td><td><a class="xref" href="#c32-pb-pvc-pending">PVC Pending</a></td><td><a class="xref" href="#c32-storage"></a></td></tr>
+<tr><td><code>Multi-Attach error for volume</code></td><td><a class="xref" href="#c32-pb-multi-attach">Multi-Attach after node failure</a></td><td><a class="xref" href="#c32-storage"></a></td></tr>
+<tr><td><code>ContainerCreating</code> for minutes, <code>FailedMount</code></td><td><a class="xref" href="#c32-pb-failedmount">FailedMount and slow fsGroup</a></td><td><a class="xref" href="#c32-storage"></a></td></tr>
+<tr><td><code>No space left on device</code> on a PV</td><td><a class="xref" href="#c32-pb-disk-full">Disk full on a PV</a></td><td><a class="xref" href="#c32-storage"></a></td></tr>
+<tr><td>Every create fails with <code>failed calling webhook</code></td><td><a class="xref" href="#c32-pb-webhook">Admission webhook down</a></td><td><a class="xref" href="#c32-control-plane"></a></td></tr>
+<tr><td>429 responses, client-side throttling, slow <code>kubectl</code></td><td><a class="xref" href="#c32-pb-apf">API server 429 or slow</a></td><td><a class="xref" href="#c32-control-plane"></a></td></tr>
+<tr><td><code>mvcc: database space exceeded</code></td><td><a class="xref" href="#c32-pb-etcd-space">etcd database full</a></td><td><a class="xref" href="#c32-control-plane"></a></td></tr>
+<tr><td>Namespace stuck in <code>Terminating</code></td><td><a class="xref" href="#c32-pb-ns-terminating">Namespace stuck Terminating</a></td><td><a class="xref" href="#c32-control-plane"></a></td></tr>
+<tr><td><code>Error from server (Forbidden)</code></td><td><a class="xref" href="#c32-pb-forbidden">Forbidden errors decoded</a></td><td><a class="xref" href="#c32-identity"></a></td></tr>
+<tr><td><code>x509: certificate has expired</code> from <code>kubectl</code></td><td><a class="xref" href="#c32-pb-cp-certs">Control plane certificates expired</a></td><td><a class="xref" href="#c32-identity"></a></td></tr>
+</tbody>
+</table>
+</div>
+
+<h2 id="c32-services">Services: no endpoints, refused, timed out</h2>
+
+<p>A Service is a promise kept by three parties: the EndpointSlice controller, which lists ready Pods that match the selector; kube-proxy or the CNI datapath on each node, which turns the ClusterIP into one of those Pod IPs; and the Pod, which must accept the connection on the target port. When a Service call fails, one of the three broke its part. <a class="xref" href="#ch-13">Chapter 13</a> explains the mechanism; these two playbooks find the broken party.</p>
+
+<div class="playbook">
+<h3 id="c32-pb-no-endpoints">Service has no endpoints</h3>
+<p><span class="sym">no healthy upstream</span></p>
+<p>Every caller fails at once. Through an Envoy-based gateway you get a 503 with the body <code>no healthy upstream</code>. Through ingress-nginx you get <code>503 Service Temporarily Unavailable</code>. A Pod calling the ClusterIP directly gets <code>connection refused</code> within a millisecond, because kube-proxy (in iptables and nftables modes) installs a REJECT rule for a Service with no endpoints.</p>
+<h4>What you see</h4>
+<pre class="term"><code>$ kubectl get endpointslices -n tidewater-prod -l kubernetes.io/service-name=checkout \
+    -o jsonpath='{range .items[*].endpoints[*]}{.addresses[0]}{"\t"}{.conditions.ready}{"\t"}{.targetRef.name}{"\n"}{end}'
+$ kubectl get svc checkout -n tidewater-prod -o jsonpath='{.spec.selector}{"\n"}'
+{"app":"checkout","tier":"api"}
+$ kubectl get pods -n tidewater-prod -l app=checkout --show-labels
+NAME                       READY   STATUS    RESTARTS   AGE   LABELS
+checkout-6c9b7d5f4-7d9fq   1/1     Running   0          14m   app=checkout,pod-template-hash=6c9b7d5f4
+checkout-6c9b7d5f4-k2x8m   1/1     Running   0          14m   app=checkout,pod-template-hash=6c9b7d5f4</code></pre>
+<p>The first command prints nothing: no endpoint at all, ready or not. The Service selects <code>tier=api</code>, and no Pod carries that label.</p>
+<h4>Diagnose</h4>
+<ol>
+<li>List endpoints with their readiness (the first command above). No lines means nothing matched or no port resolved. Lines ending in <code>false</code> mean Pods matched but are not Ready.</li>
+<li>Run the Service's exact selector as a label query: <code>kubectl get pods -n tidewater-prod -l app=checkout,tier=api</code>. <code>No resources found</code> proves a selector mismatch.</li>
+<li>If Pods match but are not Ready, read their events: <code>kubectl describe pod</code> shows <code>Readiness probe failed</code> with the probe's output. Chapter 31's probe playbooks take it from there.</li>
+<li>If <code>targetPort</code> is a name such as <code>http</code>, check that the container declares a port with that exact name. The EndpointSlice controller skips a Pod whose named port it cannot resolve.</li>
+<li>Check that the Service has a selector at all. A Service without one gets no automatic EndpointSlices; something must create them by hand.</li>
+</ol>
+<h4>Likely causes</h4>
+<ol>
+<li><strong>Selector and labels drifted apart.</strong> A chart refactor added <code>tier: api</code> to the Service but not to the Pod template, or a Kustomize label transformer changed one side only.</li>
+<li><strong>No Pod is Ready.</strong> The readiness probe fails because it checks a dependency that is down, or because startup is slower than the probe allows.</li>
+<li><strong>Named <code>targetPort</code> missing</strong> from the container's <code>ports</code> list after someone renamed it.</li>
+<li><strong>Wrong namespace.</strong> A selector only matches Pods in the Service's own namespace.</li>
+<li><strong>Selector-less Service</strong> created to point at an external database, with the EndpointSlice never created.</li>
+</ol>
+<h4>Fix</h4>
+<p>Change the Service selector to match the Pods; it is mutable and takes effect in seconds. Do not change the Deployment's <code>spec.selector</code>, which is immutable (Chapter 31 has that playbook). For readiness failures, fix the probe or the app, never by removing the probe. Add the missing port name to the container spec.</p>
+<h4>Prevent</h4>
+<ul>
+<li>A CI check that renders the manifests and fails when a Service selector matches no Pod template in the same release.</li>
+<li>An alert on Services with zero ready endpoints for more than a minute, from kube-state-metrics or a synthetic probe.</li>
+<li>Readiness probes that test the Pod's own ability to serve, not its dependencies (<a class="xref" href="#ch-23">Chapter 23</a>).</li>
+</ul>
+</div>
+
+<aside class="note gotcha">
+<p class="note-t">Gotcha: the EndpointSlice table shows unready Pods too</p>
+<p>The deprecated <code>kubectl get endpoints</code> listed only ready addresses, so a non-empty <code>ENDPOINTS</code> column meant traffic could flow. <code>kubectl get endpointslices</code> prints every address in the slice, ready or not, because readiness lives in each endpoint's <code>conditions</code>. A Service whose Pods all fail readiness still shows IPs in that column. Always read <code>conditions.ready</code>, as the jsonpath query above does.</p>
+</aside>
+
+<p>Before the next playbook, look at what a client sees in each failure mode. The difference between a refusal and a timeout tells you which party failed.</p>
+
+<figure class="fig" id="c32-fig-refused-timeout">
+<div class="fig-frame">
+<svg viewBox="0 0 960 400" role="img" aria-label="Three cases: a Service with no ready endpoints is rejected by a kube-proxy rule with ICMP unreachable; a Pod listening only on 127.0.0.1 answers with a TCP reset; a dropped packet gets no reply and the client times out.">
+  <text class="t-cap" x="24" y="24">Client</text>
+  <text class="t-cap" x="280" y="24">Service path</text>
+  <text class="t-cap" x="560" y="24">Backend</text>
+  <text class="t-cap" x="776" y="24">Client sees</text>
+
+  <g class="d-step"><circle cx="34" cy="52" r="10"/><text x="34" y="56">1</text></g>
+  <text class="t-b" x="52" y="57">No ready endpoints</text>
+  <rect class="d-pod" x="24" y="68" width="112" height="56" rx="8"/>
+  <text class="t-b t-mid" x="80" y="92">checkout</text>
+  <text class="t-sm t-mid" x="80" y="110">client Pod</text>
+  <rect class="d-net" x="280" y="68" width="176" height="56" rx="8"/>
+  <text class="t-b t-mid" x="368" y="92">kube-proxy rule</text>
+  <text class="t-sm t-mid" x="368" y="110">REJECT, no endpoints</text>
+  <rect class="d-zone" x="560" y="68" width="160" height="56" rx="8"/>
+  <text class="t-sm t-mid" x="640" y="101">no ready Pod</text>
+  <rect class="d-bad" x="776" y="68" width="160" height="56" rx="8"/>
+  <text class="t-b t-mid" x="856" y="92">refused</text>
+  <text class="t-sm t-mid" x="856" y="110">in about 1 ms</text>
+  <line class="d-ln acc" x1="136" y1="84" x2="276" y2="84" marker-end="url(#ah-acc)"/>
+  <text class="t-sm t-mid" x="208" y="76">SYN</text>
+  <line class="d-ln bad" x1="280" y1="108" x2="140" y2="108" marker-end="url(#ah-bad)"/>
+  <text class="t-sm t-mid t-bad" x="208" y="124">ICMP unreachable</text>
+
+  <line class="d-ln thin" x1="24" y1="152" x2="936" y2="152"/>
+
+  <g class="d-step"><circle cx="34" cy="180" r="10"/><text x="34" y="184">2</text></g>
+  <text class="t-b" x="52" y="185">Wrong bind address or targetPort</text>
+  <rect class="d-pod" x="24" y="196" width="112" height="56" rx="8"/>
+  <text class="t-b t-mid" x="80" y="220">checkout</text>
+  <text class="t-sm t-mid" x="80" y="238">client Pod</text>
+  <rect class="d-net" x="280" y="196" width="176" height="56" rx="8"/>
+  <text class="t-b t-mid" x="368" y="220">Service DNAT</text>
+  <text class="t-sm t-mono t-mid" x="368" y="238">to 10.244.2.9:8080</text>
+  <rect class="d-pod" x="560" y="196" width="160" height="56" rx="8"/>
+  <text class="t-b t-mid" x="640" y="220">catalog Pod</text>
+  <text class="t-sm t-mid" x="640" y="238">listens 127.0.0.1</text>
+  <rect class="d-bad" x="776" y="196" width="160" height="56" rx="8"/>
+  <text class="t-b t-mid" x="856" y="220">refused</text>
+  <text class="t-sm t-mid" x="856" y="238">in about 1 ms</text>
+  <line class="d-ln acc" x1="136" y1="212" x2="276" y2="212" marker-end="url(#ah-acc)"/>
+  <text class="t-sm t-mid" x="208" y="204">SYN</text>
+  <line class="d-ln acc" x1="456" y1="212" x2="556" y2="212" marker-end="url(#ah-acc)"/>
+  <text class="t-sm t-mid" x="508" y="204">SYN :8080</text>
+  <line class="d-ln bad" x1="560" y1="236" x2="460" y2="236" marker-end="url(#ah-bad)"/>
+  <text class="t-sm t-mid t-bad" x="508" y="252">TCP RST</text>
+  <line class="d-ln bad" x1="280" y1="236" x2="140" y2="236" marker-end="url(#ah-bad)"/>
+  <text class="t-sm t-mid t-bad" x="208" y="252">TCP RST</text>
+
+  <line class="d-ln thin" x1="24" y1="280" x2="936" y2="280"/>
+
+  <g class="d-step"><circle cx="34" cy="308" r="10"/><text x="34" y="312">3</text></g>
+  <text class="t-b" x="52" y="313">Packet dropped on the way</text>
+  <rect class="d-pod" x="24" y="324" width="112" height="56" rx="8"/>
+  <text class="t-b t-mid" x="80" y="348">checkout</text>
+  <text class="t-sm t-mid" x="80" y="366">client Pod</text>
+  <rect class="d-bad" x="280" y="324" width="176" height="56" rx="8"/>
+  <text class="t-b t-mid" x="368" y="348">silent drop</text>
+  <text class="t-sm t-mid" x="368" y="366">policy, route, backlog</text>
+  <rect class="d-zone" x="560" y="324" width="160" height="56" rx="8"/>
+  <text class="t-sm t-mid" x="640" y="357">never sees the SYN</text>
+  <rect class="d-bad" x="776" y="324" width="160" height="56" rx="8"/>
+  <text class="t-b t-mid" x="856" y="348">timed out</text>
+  <text class="t-sm t-mid" x="856" y="366">after a timer</text>
+  <line class="d-ln acc" x1="136" y1="340" x2="276" y2="340" marker-end="url(#ah-acc)"/>
+  <text class="t-sm t-mid" x="208" y="332">SYN, retried</text>
+  <text class="t-sm t-mid t-bad" x="208" y="370">no reply</text>
+</svg>
+</div>
+<figcaption>A refusal is an answer: some component actively said no, so the path up to it works. A timeout is silence: something between the client and the backend discarded the packet, and the client waited until a timer expired.</figcaption>
+</figure>
+
+<div class="playbook">
+<h3 id="c32-pb-refused-timeout">Connection refused versus timeout to a Service</h3>
+<p><span class="sym">dial tcp 10.0.142.17:80: connect: connection refused</span></p>
+<h4>What you see</h4>
+<pre class="term"><code>$ kubectl logs deploy/checkout -n tidewater-prod --since=5m | grep price | tail -2
+2026-12-04T14:02:11Z ERROR get price: Get "http://catalog/v1/price/8812": dial tcp 10.0.142.17:80: connect: connection refused
+2026-12-04T14:02:12Z ERROR get price: Get "http://catalog/v1/price/8813": dial tcp 10.0.142.17:80: connect: connection refused
+$ kubectl get endpointslices -n tidewater-prod -l kubernetes.io/service-name=catalog \
+    -o jsonpath='{range .items[*].endpoints[*]}{.addresses[0]}{"\t"}{.conditions.ready}{"\n"}{end}'
+10.244.2.9	true
+10.244.5.31	true
+$ kubectl debug -it catalog-5f7b8c9d4-qp2lx -n tidewater-prod --image=nicolaka/netshoot:v0.13 --target=catalog -- ss -ltnp
+State   Recv-Q  Send-Q   Local Address:Port   Peer Address:Port  Process
+LISTEN  0       4096         127.0.0.1:8080        0.0.0.0:*      users:(("gunicorn",pid=1,fd=5))</code></pre>
+<p>Endpoints are ready, yet connections are refused. The socket table explains it: the app listens on <code>127.0.0.1</code>, so it accepts connections only from inside its own Pod.</p>
+<h4>Diagnose</h4>
+<ol>
+<li><strong>Time it.</strong> Refused in milliseconds means a component actively rejected the connection. A timeout after seconds means a packet was dropped (<a class="xref" href="#c32-fig-refused-timeout"></a>).</li>
+<li><strong>Refused:</strong> check endpoints first (previous playbook). If they are ready, call a Pod IP and the target port directly from the netshoot Pod: <code>curl -sS --connect-timeout 3 http://10.244.2.9:8080/healthz</code>. A refusal here too puts the problem inside the Pod.</li>
+<li>List the Pod's listening sockets with an ephemeral container (<code>ss -ltnp</code>, as above). <code>127.0.0.1</code> or <code>[::1]</code> is a loopback-only bind; a different port number is a <code>targetPort</code> mismatch.</li>
+<li><strong>Timeout:</strong> call the Pod IP directly. If that also times out, a packet is dropped on the way: check NetworkPolicy, the CNI agent on both nodes, and MTU (later playbooks). If the Pod IP works but the ClusterIP times out, suspect the Service datapath on the client's node.</li>
+<li>If it fails only from some nodes, compare those nodes: CNI agent Pod health, routes, kube-proxy logs.</li>
+</ol>
+<h4>Likely causes</h4>
+<ol>
+<li><strong>Refused, app bound to loopback.</strong> Development defaults: <code>python -m http.server --bind 127.0.0.1</code>, Node.js <code>listen(port, 'localhost')</code>, Spring Boot <code>server.address=127.0.0.1</code>.</li>
+<li><strong>Refused, <code>targetPort</code> wrong.</strong> The app moved from 8080 to 8000 and the Service did not follow.</li>
+<li><strong>Refused, no endpoints</strong>, so kube-proxy's REJECT rule answered.</li>
+<li><strong>Timeout, NetworkPolicy</strong> drops the SYN. Policies drop silently; they never refuse.</li>
+<li><strong>Timeout, the app is overloaded</strong> and its listen backlog is full, so the kernel drops new SYNs.</li>
+</ol>
+<h4>Fix</h4>
+<p>Bind to all interfaces (<code>0.0.0.0</code>, or <code>::</code> for dual-stack). Name container ports and reference the name in <code>targetPort</code>, so a port change happens in one place. For timeouts, go to the NetworkPolicy, MTU or conntrack playbooks below.</p>
+<h4>Prevent</h4>
+<ul>
+<li>Readiness probes against the serving port. A loopback-only app then never becomes Ready, and the failure shows up at deploy time instead of in production traffic.</li>
+<li>Named ports everywhere; a lint rule that rejects numeric <code>targetPort</code> values.</li>
+</ul>
+</div>
+
+<aside class="note lab">
+<p class="note-t">Try it: break a Service three ways</p>
+<p>In the <code>codex</code> cluster, apply the manifest below. The app binds to loopback on purpose, and it has no readiness probe, so its endpoints show Ready even though nothing outside the Pod can connect.</p>
+<pre class="code" data-lang="yaml" data-title="echo-broken.yaml" data-hl="18"><code>apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: echo
+  namespace: tidewater
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: echo
+  template:
+    metadata:
+      labels:
+        app: echo
+    spec:
+      containers:
+        - name: echo
+          command: ["python", "-m", "http.server", "8080", "--bind", "127.0.0.1"]
+          image: python:3.13-slim
+          ports:
+            - name: http
+              containerPort: 8080
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: echo
+  namespace: tidewater
+spec:
+  selector:
+    app: echo
+  ports:
+    - port: 80
+      targetPort: http</code></pre>
+<p>Run <code>kubectl run t -n tidewater --rm -it --image=nicolaka/netshoot:v0.13 -- curl -sS --connect-timeout 3 http://echo</code> and note the instant refusal: a TCP reset from the Pod. Change the bind address to <code>0.0.0.0</code>, re-apply, and the same command returns a directory listing. Now patch the selector to <code>app: echoo</code> and repeat: still refused, but now from kube-proxy. Prove it with <code>docker exec codex-worker iptables-save | grep 'has no endpoints'</code>, which shows a <code>REJECT</code> rule with the comment <code>tidewater/echo has no endpoints</code>.</p>
+</aside>

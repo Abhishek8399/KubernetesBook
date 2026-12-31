@@ -1,0 +1,223 @@
+<h2 id="c25-connections">Connections: SNAT, keep-alive and gRPC</h2>
+
+<p>How a service manages its connections often matters more than the network underneath. Opening a TCP connection costs a round trip, a TLS handshake costs one or two more plus CPU, and every connection consumes a conntrack entry and, for traffic leaving the cluster, a scarce SNAT port. Connections that live too long cause the opposite problem: they pin traffic to whichever backend they first reached. This section covers both ends.</p>
+
+<h3 id="c25-snat">SNAT port exhaustion on Azure</h3>
+
+<p>When <code>payments</code> calls the payment provider (PSP) at <code>203.0.113.50:443</code>, the packet is translated twice. On the node, the ip-masq-agent masquerades the Pod IP to the node IP, because the destination is outside the VNet. At the edge, Azure Load Balancer's outbound rule (the default AKS egress, <code>outboundType: loadBalancer</code>) translates the node IP to the load balancer's public IP and picks a source port. This is <dfn>source network address translation</dfn> (SNAT), and the source port it picks is a <dfn>SNAT port</dfn>.</p>
+
+<p>Each public IP offers 64,000 SNAT ports, and the load balancer pre-allocates them to backend nodes. By default AKS leaves <code>allocatedOutboundPorts</code> at 0, which means the default allocation by pool size: 1,024 ports per node for 1–50 nodes, 512 for 51–100, 256 for 101–200, falling to 32 per node at 801–1,000 nodes. A port can be reused for connections to different destinations, but each concurrent TCP connection from one node to the <em>same</em> destination IP and port needs its own SNAT port. <a class="xref" href="#c25-fig-snat"></a> shows what happens when a node's allocation to one destination runs out.</p>
+
+<figure class="fig" id="c25-fig-snat">
+<div class="fig-frame">
+<svg viewBox="0 0 960 384" role="img" aria-label="Three payments Pods on a node send traffic through node SNAT to the Azure Load Balancer, which translates the node IP to its public IP using a per-node block of 1,024 ports. All 1,024 ports to the payment provider's IP and port are in use, so a new SYN is dropped, while the same ports remain reusable for other destinations.">
+  <!-- node -->
+  <rect class="d-zone" x="16" y="16" width="320" height="248" rx="10"/>
+  <text class="t-cap" x="32" y="40">Node · 10.224.0.6</text>
+  <rect class="d-pod" x="40" y="64" width="120" height="40" rx="8"/>
+  <text class="t-mono t-mid" x="100" y="89">payments-a</text>
+  <rect class="d-pod" x="40" y="120" width="120" height="40" rx="8"/>
+  <text class="t-mono t-mid" x="100" y="145">payments-b</text>
+  <rect class="d-pod" x="40" y="176" width="120" height="40" rx="8"/>
+  <text class="t-mono t-mid" x="100" y="201">payments-c</text>
+  <rect class="d-net" x="200" y="96" width="120" height="88" rx="8"/>
+  <text class="t-b t-mid" x="260" y="124">SNAT 1</text>
+  <text class="t-sm t-mid" x="260" y="144">ip-masq-agent</text>
+  <text class="t-sm t-mid" x="260" y="162">Pod IP → node IP</text>
+  <path class="d-ln" d="M160 84 H180 V116 H196" marker-end="url(#ah)"/>
+  <line class="d-ln" x1="160" y1="140" x2="196" y2="140" marker-end="url(#ah)"/>
+  <path class="d-ln" d="M160 196 H180 V164 H196" marker-end="url(#ah)"/>
+
+  <!-- node to LB -->
+  <line class="d-ln acc" x1="320" y1="120" x2="476" y2="120" marker-end="url(#ah-acc)"/>
+  <text class="t-sm" x="344" y="110">1,024 open flows</text>
+  <line class="d-ln bad dash" x1="320" y1="164" x2="476" y2="164" marker-end="url(#ah-bad)"/>
+  <text class="t-sm t-bad" x="344" y="188">new SYN dropped</text>
+
+  <!-- LB -->
+  <rect class="d-net" x="480" y="56" width="264" height="232" rx="8"/>
+  <text class="t-b" x="496" y="82">Azure LB outbound rule</text>
+  <text class="t-sm" x="496" y="102">SNAT 2: node IP → 20.50.10.4</text>
+  <text class="t-sm" x="496" y="134">this node's block: 1,024 ports</text>
+  <rect class="d-bad" x="496" y="144" width="232" height="24" rx="4"/>
+  <text class="t-sm t-mid" x="612" y="161">1,024 of 1,024 in use</text>
+  <text class="t-sm" x="496" y="188">to 203.0.113.50:443</text>
+  <text class="t-sm" x="496" y="220">same ports, other destinations</text>
+  <rect class="d-box" x="496" y="230" width="232" height="24" rx="4"/>
+  <rect class="d-pod" x="496" y="230" width="56" height="24" rx="4"/>
+  <text class="t-sm" x="564" y="247">free to reuse</text>
+
+  <!-- PSP -->
+  <line class="d-ln acc" x1="744" y1="140" x2="788" y2="140" marker-end="url(#ah-acc)"/>
+  <rect class="d-box" x="792" y="108" width="144" height="64" rx="8"/>
+  <text class="t-b t-mid" x="864" y="134">PSP API</text>
+  <text class="t-mono t-mid" x="864" y="156">203.0.113.50:443</text>
+
+  <!-- fixes -->
+  <rect class="d-soft" x="16" y="312" width="928" height="56" rx="8"/>
+  <text class="t-sm" x="40" y="336">NAT Gateway on the node subnet: 64,512 ports per public IP, up to 16 IPs, allocated on demand per destination.</text>
+  <text class="t-sm" x="40" y="354">Connection pooling cuts the number of flows; Private Link avoids SNAT entirely for Azure PaaS services.</text>
+</svg>
+</div>
+<figcaption>SNAT capacity is per node and per destination. A node can hold at most 1,024 concurrent connections to the PSP's single IP and port, however idle the rest of the public IP's 64,000 ports are, and once they are in use new connections to that destination fail while everything else works.</figcaption>
+</figure>
+
+<p>The arithmetic explains the symptoms. If <code>payments</code> opens a new connection per request and each lives about 2 seconds, one node's 1,024 ports support roughly 500 new PSP connections per second. If connections are leaked open and idle, each holds its port until the load balancer's idle timeout (4 minutes by default), and the same 1,024 ports sustain only about 4 new connections per second. Exhaustion looks like intermittent connection timeouts to one external destination, from some nodes and not others, while calls to every other destination succeed. <a class="xref" href="#ch-33">Chapter 33</a> tells the full story of a Tidewater incident with exactly this shape.</p>
+
+<aside class="note debug">
+<p class="note-t">Debug it: timeouts to one external API</p>
+<p><strong>Symptom:</strong> <code>payments</code> logs <code>dial tcp 203.0.113.50:443: i/o timeout</code> for a few percent of calls; calls to Azure Storage from the same Pods are fine. <strong>Check:</strong> in Azure Monitor, the load balancer's <em>SNAT Connection Count</em> metric filtered to state <em>Failed</em>, and <em>Used SNAT Ports</em> against <em>Allocated SNAT Ports</em> per backend IP. In the Pod, <code>ss -tan state established '( dport = :443 )' | wc -l</code> and <code>ss -tan state time-wait | wc -l</code> show how many connections it holds and churns. <strong>Interpret:</strong> failed SNAT connections plus used ports at the allocation on the affected nodes confirm exhaustion; thousands of TIME_WAIT sockets point at a client that does not reuse connections.</p>
+</aside>
+
+<p>Fix it at both ends. In the application, reuse connections (next section). On the platform, give egress more ports:</p>
+
+<ul>
+<li><strong>Use a NAT Gateway</strong> for cluster egress (<code>--outbound-type managedNATGateway</code> or <code>userAssignedNATGateway</code>). It allocates ports on demand from 64,512 per public IP, scales to 16 IPs, and supports up to 50,000 concurrent flows to the same destination per IP. Microsoft recommends it over load-balancer SNAT for production egress.</li>
+<li><strong>Or set the load balancer allocation explicitly</strong>: more outbound IPs and a fixed port count per node, for example <code>az aks update --load-balancer-managed-outbound-ip-count 4 --load-balancer-outbound-ports 8000</code>. The cluster can then grow to at most 4 × 64,000 / 8,000 = 32 nodes, so plan the numbers against your maximum node count, including surge nodes during upgrades.</li>
+<li><strong>Avoid SNAT where possible</strong>: Private Link for Azure PaaS services, and more destination IPs (many APIs publish several) to spread flows.</li>
+</ul>
+
+<aside class="note cloud">
+<p class="note-t">On AKS, EKS and GKE</p>
+<p>The same limit exists everywhere under different names. An AWS NAT gateway supports up to 55,000 simultaneous connections to each unique destination per IP address, and EKS clusters usually egress through one NAT gateway per zone. GKE's Cloud NAT allocates a minimum number of ports per VM (64 by default), with dynamic port allocation as an option. In every cloud, the fix order is the same: reuse connections, then add egress IPs or move to a NAT service with dynamic allocation.</p>
+</aside>
+
+<h3 id="c25-keepalive">Keep-alive and connection pooling</h3>
+
+<p>A <dfn>connection pool</dfn> keeps established connections open and hands them to the next request to the same host, so the handshake cost is paid once. Every serious HTTP client has one, and the defaults are often too small. Go's <code>http.DefaultTransport</code> keeps at most 2 idle connections per host (<code>MaxIdleConnsPerHost</code>). When <code>checkout</code> sends 50 concurrent requests to <code>payments</code>, it opens 50 connections, keeps 2 when the burst ends and closes 48, and repeats on the next burst. Each close leaves a TIME_WAIT socket and a conntrack entry, and to an external host each new connection takes another SNAT port and another TLS handshake.</p>
+
+<pre class="code" data-lang="go" data-title="httpclient.go"><code>transport := &amp;http.Transport{
+	MaxIdleConns:        200,
+	MaxIdleConnsPerHost: 64,               // default 2: size to peak concurrency per host
+	IdleConnTimeout:     90 * time.Second, // below every idle timeout on the path
+	TLSHandshakeTimeout: 3 * time.Second,
+}
+client := &amp;http.Client{Transport: transport, Timeout: 2 * time.Second}</code></pre>
+
+<p>Idle timeouts must be ordered. The client should close idle connections before the server does, and both before any middlebox does. Azure Load Balancer and NAT Gateway drop idle TCP flows after 4 minutes by default, without telling either end. A client that reuses a connection idle for 5 minutes sends into a flow that no longer exists and gets a reset or a timeout, which surfaces as a sporadic error on the first request after a quiet period. Keep client idle timeouts below 4 minutes, or send TCP keepalives more often than that. <a class="xref" href="#ch-15">Chapter 15</a> covers the inbound version of this mismatch, which produces 502s and 504s at the gateway.</p>
+
+<aside class="note gotcha">
+<p class="note-t">Gotcha: a fresh client per request</p>
+<p>Creating an HTTP client per request (a <code>new HttpClient</code> in a handler, a new <code>requests.Session</code> per call) throws the pool away every time. It works in tests and exhausts SNAT ports under load. Create one client per destination at startup and share it.</p>
+</aside>
+
+<h3 id="c25-grpc">gRPC and long-lived HTTP/2 connections</h3>
+
+<p>gRPC runs over HTTP/2, which multiplexes many concurrent requests (streams) over one TCP connection. That is efficient, and it defeats Kubernetes Service load balancing. kube-proxy balances <em>connections</em>: it picks a backend when the connection opens and conntrack keeps every later packet on that backend. A gRPC client typically opens one connection per target and keeps it for hours, so all of its requests go to one Pod. With N client Pods, at most N server Pods receive traffic, and Pods added by an HPA scale-out receive none until clients reconnect. <a class="xref" href="#c25-fig-grpc"></a> shows the effect.</p>
+
+<figure class="fig" id="c25-fig-grpc">
+<div class="fig-frame">
+<svg viewBox="0 0 960 408" role="img" aria-label="Left: three checkout Pods each hold one long-lived connection through a ClusterIP Service, so three payments Pods run at 95% CPU while three newer Pods sit idle. Right: with a headless Service and client-side round_robin, every checkout Pod connects to every payments Pod and the load is even.">
+  <!-- left panel -->
+  <rect class="d-soft" x="16" y="16" width="448" height="376" rx="10"/>
+  <text class="t-h" x="36" y="46">ClusterIP + long-lived HTTP/2</text>
+  <rect class="d-pod" x="40" y="96" width="128" height="40" rx="8"/>
+  <text class="t-mono t-mid" x="104" y="121">checkout-a</text>
+  <rect class="d-pod" x="40" y="184" width="128" height="40" rx="8"/>
+  <text class="t-mono t-mid" x="104" y="209">checkout-b</text>
+  <rect class="d-pod" x="40" y="272" width="128" height="40" rx="8"/>
+  <text class="t-mono t-mid" x="104" y="297">checkout-c</text>
+  <text class="t-sm t-mid" x="240" y="72">1 TCP conn each</text>
+
+  <rect class="d-bad" x="312" y="72" width="128" height="40" rx="8"/>
+  <text class="t-mono t-mid" x="376" y="89">payments-1</text>
+  <text class="t-sm t-bad t-mid" x="376" y="105">95% CPU</text>
+  <rect class="d-bad" x="312" y="120" width="128" height="40" rx="8"/>
+  <text class="t-mono t-mid" x="376" y="137">payments-2</text>
+  <text class="t-sm t-bad t-mid" x="376" y="153">95% CPU</text>
+  <rect class="d-bad" x="312" y="168" width="128" height="40" rx="8"/>
+  <text class="t-mono t-mid" x="376" y="185">payments-3</text>
+  <text class="t-sm t-bad t-mid" x="376" y="201">95% CPU</text>
+  <rect class="d-box" x="312" y="216" width="128" height="40" rx="8"/>
+  <text class="t-mono t-mid" x="376" y="233">payments-4</text>
+  <text class="t-sm t-mid" x="376" y="249">idle, new</text>
+  <rect class="d-box" x="312" y="264" width="128" height="40" rx="8"/>
+  <text class="t-mono t-mid" x="376" y="281">payments-5</text>
+  <text class="t-sm t-mid" x="376" y="297">idle, new</text>
+  <rect class="d-box" x="312" y="312" width="128" height="40" rx="8"/>
+  <text class="t-mono t-mid" x="376" y="329">payments-6</text>
+  <text class="t-sm t-mid" x="376" y="345">idle, new</text>
+
+  <path class="d-ln bad" d="M168 116 H224 V92 H308" marker-end="url(#ah-bad)"/>
+  <path class="d-ln bad" d="M168 204 H248 V140 H308" marker-end="url(#ah-bad)"/>
+  <path class="d-ln bad" d="M168 292 H272 V188 H308" marker-end="url(#ah-bad)"/>
+  <text class="t-sm" x="36" y="376">DNAT chosen once at connect(); every RPC rides on it</text>
+
+  <!-- right panel -->
+  <rect class="d-soft" x="496" y="16" width="448" height="376" rx="10"/>
+  <text class="t-h" x="516" y="46">Headless Service + round_robin</text>
+  <rect class="d-pod" x="520" y="96" width="128" height="40" rx="8"/>
+  <text class="t-mono t-mid" x="584" y="121">checkout-a</text>
+  <rect class="d-pod" x="520" y="184" width="128" height="40" rx="8"/>
+  <text class="t-mono t-mid" x="584" y="209">checkout-b</text>
+  <rect class="d-pod" x="520" y="272" width="128" height="40" rx="8"/>
+  <text class="t-mono t-mid" x="584" y="297">checkout-c</text>
+  <text class="t-sm t-mid" x="720" y="72">every client to every Pod</text>
+
+  <line class="d-ln acc" x1="648" y1="116" x2="720" y2="116"/>
+  <line class="d-ln acc" x1="648" y1="204" x2="720" y2="204"/>
+  <line class="d-ln acc" x1="648" y1="292" x2="720" y2="292"/>
+  <line class="d-ln acc" x1="720" y1="92" x2="720" y2="332"/>
+  <line class="d-ln acc" x1="720" y1="92" x2="788" y2="92" marker-end="url(#ah-acc)"/>
+  <line class="d-ln acc" x1="720" y1="140" x2="788" y2="140" marker-end="url(#ah-acc)"/>
+  <line class="d-ln acc" x1="720" y1="188" x2="788" y2="188" marker-end="url(#ah-acc)"/>
+  <line class="d-ln acc" x1="720" y1="236" x2="788" y2="236" marker-end="url(#ah-acc)"/>
+  <line class="d-ln acc" x1="720" y1="284" x2="788" y2="284" marker-end="url(#ah-acc)"/>
+  <line class="d-ln acc" x1="720" y1="332" x2="788" y2="332" marker-end="url(#ah-acc)"/>
+
+  <rect class="d-pod" x="792" y="72" width="128" height="40" rx="8"/>
+  <text class="t-mono t-mid" x="856" y="89">payments-1</text>
+  <text class="t-sm t-mid" x="856" y="105">48% CPU</text>
+  <rect class="d-pod" x="792" y="120" width="128" height="40" rx="8"/>
+  <text class="t-mono t-mid" x="856" y="137">payments-2</text>
+  <text class="t-sm t-mid" x="856" y="153">48% CPU</text>
+  <rect class="d-pod" x="792" y="168" width="128" height="40" rx="8"/>
+  <text class="t-mono t-mid" x="856" y="185">payments-3</text>
+  <text class="t-sm t-mid" x="856" y="201">48% CPU</text>
+  <rect class="d-pod" x="792" y="216" width="128" height="40" rx="8"/>
+  <text class="t-mono t-mid" x="856" y="233">payments-4</text>
+  <text class="t-sm t-mid" x="856" y="249">48% CPU</text>
+  <rect class="d-pod" x="792" y="264" width="128" height="40" rx="8"/>
+  <text class="t-mono t-mid" x="856" y="281">payments-5</text>
+  <text class="t-sm t-mid" x="856" y="297">48% CPU</text>
+  <rect class="d-pod" x="792" y="312" width="128" height="40" rx="8"/>
+  <text class="t-mono t-mid" x="856" y="329">payments-6</text>
+  <text class="t-sm t-mid" x="856" y="345">48% CPU</text>
+  <text class="t-sm" x="516" y="376">DNS returns every Pod IP; MaxConnectionAge forces re-resolution</text>
+</svg>
+</div>
+<figcaption>The same total load, spread two ways. Service load balancing happens per connection, so long-lived HTTP/2 connections pin load to the Pods that existed when clients connected; balancing per request needs the client or a proxy to see every endpoint.</figcaption>
+</figure>
+
+<p>Averages make it worse. The HPA for <code>payments</code> targets 60% average CPU. Three Pods at 95% and three at 1% average 48%, so the HPA sees a healthy service and may even scale down, while half the Pods are saturated and the p99 climbs. There are three fixes, and production systems often combine the first two:</p>
+
+<ol>
+<li><strong>Client-side load balancing.</strong> Point the client at a headless Service, whose DNS name returns every ready Pod IP, and enable a round-robin policy. The gRPC client opens a subchannel to each address and spreads requests across them.</li>
+<li><strong>Bounded connection lifetime.</strong> Configure the server to send a GOAWAY after a maximum connection age (for example 5 minutes, with a 30-second grace period for in-flight calls). Clients reconnect, re-resolve DNS and pick up new Pods. In grpc-java this is <code>maxConnectionAge</code> and <code>maxConnectionAgeGrace</code> on the server builder; in grpc-go, <code>keepalive.ServerParameters</code>.</li>
+<li><strong>A layer-7 proxy that balances per request</strong>: a service mesh sidecar or ambient waypoint (<a class="xref" href="#ch-17">Chapter 17</a>), or a gateway routing <code>GRPCRoute</code> traffic. The proxy holds connections to every endpoint and spreads individual requests.</li>
+</ol>
+
+<pre class="code" data-lang="yaml" data-title="payments-grpc-headless.yaml" data-hl="7"><code>apiVersion: v1
+kind: Service
+metadata:
+  name: payments-grpc
+  namespace: tidewater
+spec:
+  clusterIP: None              # headless: DNS returns every ready Pod IP
+  selector:
+    app: payments
+  ports:
+    - name: grpc
+      port: 9090
+      targetPort: grpc</code></pre>
+
+<pre class="code" data-lang="go" data-title="checkout-payments-client.go"><code>conn, err := grpc.NewClient(
+	"dns:///payments-grpc.tidewater.svc.cluster.local:9090",
+	grpc.WithDefaultServiceConfig(`{"loadBalancingConfig":[{"round_robin":{}}]}`),
+	grpc.WithTransportCredentials(creds),
+)</code></pre>
+
+<aside class="note prod">
+<p class="note-t">In production</p>
+<p>Alert on load imbalance, not just load: the ratio of the busiest Pod's request rate (or CPU) to the average across a Deployment's Pods. A healthy round-robin service stays near 1.0; a pinned one climbs to 2 or 3 after every scale-out. The same signal catches HTTP/1.1 clients with long-lived keep-alive connections and database connection pools that stick to old replicas.</p>
+</aside>

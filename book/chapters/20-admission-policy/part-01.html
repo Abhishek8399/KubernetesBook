@@ -1,0 +1,27 @@
+<h2 id="c20-order">A checkpoint for writes</h2>
+
+<p>Imagine checkout arrives without an owner label. A mutating step can add a trusted default when it knows the owner. A validating step can reject an unknown owner. A controller that notices a missing label minutes later cannot prevent those minutes of exposure. Read requests such as get and list do not go through this admission sequence.</p>
+
+<p>A validating admission policy can evaluate Common Expression Language rules inside the API server. A binding selects where the policy applies and which validation actions to take. For a Pod-only rule the following expression requires a nonempty owner label.</p>
+
+<pre class="code" data-lang="text"><code>has(object.metadata.labels) &amp;&amp; 'owner' in object.metadata.labels &amp;&amp; object.metadata.labels['owner'] != ''</code></pre>
+
+<p>A nonempty string proves presence. It does not establish that the caller owns that team identity. For stronger guarantees validate against trusted parameters. If you check only Pods a Deployment may be accepted while child creation fails. Validate templates early for clearer feedback and retain enforcement on the resulting Pods.</p>
+
+<h2 id="c20-dependency">Follow the dependency cycle</h2>
+
+<p>A validating webhook is a network call in a write path. If it has no ready replicas and it must approve creation of its own replacements, the cluster cannot repair it normally. Draw the dependencies for DNS, certificate rotation, endpoints and bootstrap. Use tightly scoped matching, bounded timeouts, independent replicas and a rehearsed recovery path.</p>
+
+<p>FailurePolicy Fail rejects affected requests on call errors. Ignore can allow unchecked writes during unavailability. An explicit policy denial is still a denial. Choose the behavior with the security owner based on what could enter during an outage.</p>
+
+<h2 id="c20-stage">Roll out the rule</h2>
+
+<p>Start with audit or warning where supported. Count violations by team, publish passing examples, test valid and invalid manifests using server dry-run and verify exempt infrastructure is still protected. Enforce first in a small lab namespace. Track admission latency and denial rates after each expansion.</p>
+
+<aside class="note lab"><p class="note-t">Try it</p><p>Write a test matrix for missing labels, an empty owner, a valid owner and an unavailable dependency. Record the expected decision for each before building the rule.</p></aside>
+
+<div class="recap"><p class="note-t">Keep this in mind</p><p>Policy has a dependency graph and an availability cost. Test recovery while the dependency is down.</p></div>
+
+<div class="quiz"><p class="note-t">Check your reasoning</p><details><summary>Why might server dry-run fail for a webhook?</summary><p>The webhook may be unreachable or may not declare compatible side-effect behavior. Read the returned reason.</p></details></div>
+
+<p class="deeper"><a href="https://kubernetes.io/docs/reference/access-authn-authz/admission-controllers/">Go deeper · Admission Control and Policy</a></p>

@@ -1,0 +1,12 @@
+{
+  "lede": "Knowing how Kubernetes works and running it well are different skills. This chapter turns the whole book into working tools: a readiness checklist, an anti-pattern gallery, a reference AKS platform, interview answers, an exam plan and one last walk through the system.",
+  "learn": [
+    "Run a production readiness review with a checklist that explains why every item matters",
+    "Recognise the most common Kubernetes anti-patterns and know the fix for each",
+    "Interrogate any Kubernetes design with the questions senior engineers ask",
+    "Design a production AKS platform and defend every decision in it",
+    "Answer senior system-design and debugging interview questions with model answers",
+    "Prepare for CKAD, CKA and CKS, and plan the next 90 days of practice",
+    "Track Kubernetes change through KEPs, feature gates and release notes"
+  ]
+}

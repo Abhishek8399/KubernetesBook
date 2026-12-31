@@ -1,0 +1,29 @@
+<h2 id="c13-map">Three ports people confuse</h2>
+
+<p>The storefront asks for <code>checkout.shop.svc.cluster.local</code> on TCP 80 in a typical cluster. DNS returns the Service address. The data plane chooses an eligible backend for a new connection and forwards to its Pod IP and target port. The application must really listen there. Declaring a containerPort by itself opens no socket.</p>
+
+<figure class="fig" id="c13-fig-2"><div class="fig-frame"><svg viewBox="0 0 618 108" role="img" aria-label="A Service can accept port 80 and send to a named port that resolves to 8080."><rect class="d-cp" x="10" y="16" width="176" height="76" rx="10"/><text x="98" y="49" text-anchor="middle" class="t-h">Service port</text><text x="98" y="70" text-anchor="middle" class="t-sm">80</text><path class="d-ln" d="M188 54h29" marker-end="url(#ah)"/><rect class="d-store" x="221" y="16" width="176" height="76" rx="10"/><text x="309" y="49" text-anchor="middle" class="t-h">Named target</text><text x="309" y="70" text-anchor="middle" class="t-sm">http</text><path class="d-ln" d="M399 54h29" marker-end="url(#ah)"/><rect class="d-pod" x="432" y="16" width="176" height="76" rx="10"/><text x="520" y="49" text-anchor="middle" class="t-h">Pod listener</text><text x="520" y="70" text-anchor="middle" class="t-sm">8080</text></svg></div><figcaption>A Service can accept port 80 and send to a named port that resolves to 8080.</figcaption></figure>
+
+<p>In Chapter 5 the named port resolves to 80 instead. That is why you should look up the name on the selected Pod before assuming a number. A nodePort is a separate externally reachable port on eligible node addresses when that mode is enabled.</p>
+
+<h2 id="c13-membership">Follow the selector</h2>
+
+<pre class="code" data-lang="bash"><code>kubectl -n shop get svc checkout -o yaml
+kubectl -n shop get pods -l app=checkout -o wide
+kubectl -n shop get endpointslices -l kubernetes.io/service-name=checkout -o yaml</code></pre>
+
+<p>Compare addresses and ports across all slices. A matching Pod may appear with ready false. No addresses suggests a selector or namespace mismatch. Correct endpoints but refusal points toward the listener or a rejecting intermediary. A timeout may instead indicate routing, policy or an overloaded dependency.</p>
+
+<p>A normal ClusterIP provides an internal virtual address. A headless Service uses <code>clusterIP: None</code> so clients discover endpoint addresses and own selection. ExternalName returns a DNS alias and can complicate TLS hostname verification. A LoadBalancer requests integration with a provider. Check whether it is public before creating one.</p>
+
+<h2 id="c13-balance">A connection is not a request</h2>
+
+<p>One HTTP/2 connection may carry ten thousand requests to one backend. Adding nine Pods does little until clients open new connections or a layer-seven proxy spreads requests. Check per-Pod requests and active connections together. Session affinity and Local traffic policies can narrow choices further.</p>
+
+<aside class="note lab"><p class="note-t">Try it</p><p>In the isolated lab, change just the Service selector to <code>app: absent</code> in a copy of shop.yaml. Apply it, inspect EndpointSlices and then restore the original. Predict which still exist during the outage, the Service IP, the Pods or their membership. The first two survive.</p></aside>
+
+<div class="recap"><p class="note-t">Keep this in mind</p><p>A stable address, a set of eligible endpoints and a working listener are three separate facts.</p></div>
+
+<div class="quiz"><p class="note-t">Check your reasoning</p><details><summary>Can DNS work while every checkout request fails?</summary><p>Yes. A normal Service can retain its DNS record with no ready backends.</p></details><details><summary>Does a successful port-forward prove ClusterIP forwarding works?</summary><p>No. Test from an authorized client Pod through the actual Service as well.</p></details></div>
+
+<p class="deeper"><a href="https://kubernetes.io/docs/concepts/services-networking/service/">Go deeper · Services and Service Discovery</a></p>

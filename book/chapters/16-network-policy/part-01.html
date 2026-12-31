@@ -1,0 +1,40 @@
+<h2 id="c16-gates">Two gates on a single connection</h2>
+
+<p>A Pod starts non-isolated in a direction until a NetworkPolicy selects it for that direction. Allowed traffic from applicable policies combines as a union. When both ends are isolated, the sender must allow egress and the receiver must allow ingress. Reply traffic for an allowed connection is implicitly allowed. A policy object only has an effect when the networking implementation enforces it.</p>
+
+<figure class="fig" id="c16-fig-2"><div class="fig-frame"><svg viewBox="0 0 618 108" role="img" aria-label="Both selected directions must allow a new connection."><rect class="d-cp" x="10" y="16" width="176" height="76" rx="10"/><text x="98" y="49" text-anchor="middle" class="t-h">Storefront</text><text x="98" y="70" text-anchor="middle" class="t-sm">Egress allowed</text><path class="d-ln" d="M188 54h29" marker-end="url(#ah)"/><rect class="d-store" x="221" y="16" width="176" height="76" rx="10"/><text x="309" y="49" text-anchor="middle" class="t-h">Network path</text><text x="309" y="70" text-anchor="middle" class="t-sm">TCP 80</text><path class="d-ln" d="M399 54h29" marker-end="url(#ah)"/><rect class="d-pod" x="432" y="16" width="176" height="76" rx="10"/><text x="520" y="49" text-anchor="middle" class="t-h">Checkout</text><text x="520" y="70" text-anchor="middle" class="t-sm">Ingress allowed</text></svg></div><figcaption>Both selected directions must allow a new connection.</figcaption></figure>
+
+<h2 id="c16-allow">Permit one same-namespace caller</h2>
+
+<pre class="code" data-lang="yaml"><code>apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: checkout-from-storefront
+  namespace: shop
+spec:
+  podSelector:
+    matchLabels: {app: checkout}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels: {app: storefront}
+      ports:
+        - protocol: TCP
+          port: 80</code></pre>
+
+<p>This selects checkout as the destination. The peer selector matches storefront Pods in shop. A namespaceSelector and podSelector in the same peer require both tests. Separate list entries allow either peer. One misplaced dash can admit every Pod in another namespace.</p>
+
+<h2 id="c16-prove">Test a negative control</h2>
+
+<p>Inventory DNS, telemetry, probes and external dependencies first. Use a policy-capable disposable cluster. Confirm two clients can reach the same endpoint before the change. Apply only in the lab, start fresh connections and verify storefront succeeds while a differently labelled client fails. Check other policies if both work. Restore the previous configuration and repeat. A blocked request by itself might just be a dead server.</p>
+
+<p>Restrict who can set identity-bearing labels. A layer-four policy cannot authorize an HTTP method or distinguish two users sharing a client. Pair it with workload identity and application authorization.</p>
+
+<aside class="note lab"><p class="note-t">Try it</p><p>Write the expected four outcomes for storefront and worker against ports 80 and 443. Add a separate policy allowing all callers to 80. Recalculate the union before touching a cluster.</p></aside>
+
+<div class="recap"><p class="note-t">Keep this in mind</p><p>Read each rule as a set. Test one permitted and one forbidden caller through the actual data path.</p></div>
+
+<div class="quiz"><p class="note-t">Check your reasoning</p><details><summary>Will adding an empty ingress policy override an existing broad allow?</summary><p>No. It adds no allowed traffic and removes none of the permissions granted by other policies.</p></details></div>
+
+<p class="deeper"><a href="https://kubernetes.io/docs/concepts/services-networking/network-policies/">Go deeper · Network Policies and Zero-Trust Networking</a></p>

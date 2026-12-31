@@ -1,0 +1,143 @@
+<h2 id="cb-guide">Terms by topic</h2>
+
+<dl class="glossary">
+
+<dt>Cluster</dt><dd>Computers managed together through a shared control plane. <a href="#ch-01">Ch. 1</a></dd>
+
+<dt>Node</dt><dd>One worker or control-plane machine. <a href="#ch-01">Ch. 1</a></dd>
+
+<dt>Pod</dt><dd>Smallest unit scheduled together, containing one or more containers. <a href="#ch-01">Ch. 1</a></dd>
+
+<dt>Image</dt><dd>Packaged files and defaults used to start a container. <a href="#ch-02">Ch. 2</a></dd>
+
+<dt>Digest</dt><dd>Content identifier for an exact artifact. <a href="#ch-02">Ch. 2</a></dd>
+
+<dt>OCI</dt><dd>Open Container Initiative. Defines portable image and runtime formats. <a href="#ch-02">Ch. 2</a></dd>
+
+<dt>cgroup</dt><dd>Linux mechanism for tracking and limiting a group of processes. <a href="#ch-02">Ch. 2</a></dd>
+
+<dt>API server</dt><dd>Front door for cluster object requests. <a href="#ch-03">Ch. 3</a></dd>
+
+<dt>etcd</dt><dd>Replicated key-value store holding Kubernetes API state. <a href="#ch-03">Ch. 3</a></dd>
+
+<dt>Quorum</dt><dd>Majority needed for a consensus decision. <a href="#ch-03">Ch. 3</a></dd>
+
+<dt>Kubelet</dt><dd>Node agent that works to run assigned Pods. <a href="#ch-03">Ch. 3</a></dd>
+
+<dt>CRI</dt><dd>Container Runtime Interface. Connects kubelet to a runtime. <a href="#ch-03">Ch. 3</a></dd>
+
+<dt>Reconciliation</dt><dd>Repeated comparison of desired and observed state followed by corrective action. <a href="#ch-03">Ch. 3</a></dd>
+
+<dt>Namespace</dt><dd>Scope for names and many permissions inside a cluster. <a href="#ch-04">Ch. 4</a></dd>
+
+<dt>Label</dt><dd>String key and value used to group objects. <a href="#ch-04">Ch. 4</a></dd>
+
+<dt>Selector</dt><dd>Rule that chooses objects by attributes such as labels. <a href="#ch-04">Ch. 4</a></dd>
+
+<dt>UID</dt><dd>Identifier unique to one lifetime of an object. <a href="#ch-04">Ch. 4</a></dd>
+
+<dt>YAML</dt><dd>Indented data format commonly used for Kubernetes manifests. <a href="#ch-04">Ch. 4</a></dd>
+
+<dt>Context</dt><dd>Named combination of cluster, user and optional default namespace. <a href="#ch-05">Ch. 5</a></dd>
+
+<dt>Probe</dt><dd>A test used to decide startup, readiness or liveness. <a href="#ch-06">Ch. 6</a></dd>
+
+<dt>Deployment</dt><dd>Controller for releasing and scaling interchangeable Pod copies. <a href="#ch-07">Ch. 7</a></dd>
+
+<dt>ReplicaSet</dt><dd>Controller that maintains a target number of matching Pods. <a href="#ch-07">Ch. 7</a></dd>
+
+<dt>StatefulSet</dt><dd>Controller for members with stable identities and optional individual claims. <a href="#ch-08">Ch. 8</a></dd>
+
+<dt>DaemonSet</dt><dd>Controller placing a Pod on each eligible node. <a href="#ch-08">Ch. 8</a></dd>
+
+<dt>Job</dt><dd>Workload that runs toward successful completion. <a href="#ch-08">Ch. 8</a></dd>
+
+<dt>ConfigMap</dt><dd>Named, non-confidential configuration. <a href="#ch-09">Ch. 9</a></dd>
+
+<dt>Secret</dt><dd>Object intended for sensitive data and requiring access controls. <a href="#ch-09">Ch. 9</a></dd>
+
+<dt>Request</dt><dd>Resource amount used in scheduling and resource sharing. <a href="#ch-10">Ch. 10</a></dd>
+
+<dt>Limit</dt><dd>A resource boundary enforced at runtime. <a href="#ch-10">Ch. 10</a></dd>
+
+<dt>QoS</dt><dd>Quality of Service class derived from resource settings. <a href="#ch-10">Ch. 10</a></dd>
+
+<dt>OOM</dt><dd>Out of memory. Check whether a container or the node ran short. <a href="#ch-10">Ch. 10</a></dd>
+
+<dt>Taint</dt><dd>Node condition or rule that repels Pods without a suitable toleration. <a href="#ch-11">Ch. 11</a></dd>
+
+<dt>Affinity</dt><dd>Rule expressing required or preferred placement. <a href="#ch-11">Ch. 11</a></dd>
+
+<dt>CNI</dt><dd>Container Network Interface. Convention for connecting workload networks. <a href="#ch-12">Ch. 12</a></dd>
+
+<dt>MTU</dt><dd>Largest packet a link can carry without fragmentation at the relevant layer. <a href="#ch-12">Ch. 12</a></dd>
+
+<dt>SNAT</dt><dd>Source network address translation. Rewrites the source of outgoing traffic. <a href="#ch-12">Ch. 12</a></dd>
+
+<dt>Service</dt><dd>Stable way to reach a changing group of backends. <a href="#ch-13">Ch. 13</a></dd>
+
+<dt>EndpointSlice</dt><dd>API object holding a portion of a Service’s backend addresses and conditions. <a href="#ch-13">Ch. 13</a></dd>
+
+<dt>DNS</dt><dd>Domain Name System. Resolves names to records such as addresses. <a href="#ch-14">Ch. 14</a></dd>
+
+<dt>Ingress</dt><dd>API resource describing incoming HTTP routing through a controller. <a href="#ch-15">Ch. 15</a></dd>
+
+<dt>Gateway</dt><dd>Infrastructure entry point to which authorized routes attach. <a href="#ch-15">Ch. 15</a></dd>
+
+<dt>NetworkPolicy</dt><dd>Rules for allowed network traffic to or from selected Pods. <a href="#ch-16">Ch. 16</a></dd>
+
+<dt>mTLS</dt><dd>Mutual TLS. Both peers prove identity using certificates. <a href="#ch-17">Ch. 17</a></dd>
+
+<dt>PV</dt><dd>PersistentVolume. Storage resource available to the cluster. <a href="#ch-18">Ch. 18</a></dd>
+
+<dt>PVC</dt><dd>PersistentVolumeClaim. Namespaced request for storage. <a href="#ch-18">Ch. 18</a></dd>
+
+<dt>CSI</dt><dd>Container Storage Interface. Contract between orchestrators and storage drivers. <a href="#ch-18">Ch. 18</a></dd>
+
+<dt>RBAC</dt><dd>Role-based access control. Bind a set of permissions to identities. <a href="#ch-19">Ch. 19</a></dd>
+
+<dt>ServiceAccount</dt><dd>Namespaced Kubernetes identity used by a workload. <a href="#ch-19">Ch. 19</a></dd>
+
+<dt>Admission</dt><dd>Checks and possible changes before a proposed API write is persisted. <a href="#ch-20">Ch. 20</a></dd>
+
+<dt>SBOM</dt><dd>Software bill of materials. Inventory of software components. <a href="#ch-21">Ch. 21</a></dd>
+
+<dt>HPA</dt><dd>Horizontal Pod Autoscaler. Adjusts the requested number of replicas. <a href="#ch-22">Ch. 22</a></dd>
+
+<dt>VPA</dt><dd>Vertical Pod Autoscaler. Recommends or adjusts Pod resource sizing. <a href="#ch-22">Ch. 22</a></dd>
+
+<dt>KEDA</dt><dd>Kubernetes Event-driven Autoscaling. Scales workloads from event sources. <a href="#ch-22">Ch. 22</a></dd>
+
+<dt>PDB</dt><dd>PodDisruptionBudget. Constrains voluntary disruptions through eviction. <a href="#ch-23">Ch. 23</a></dd>
+
+<dt>SLI</dt><dd>Service level indicator. Measured behavior such as the fraction of good requests. <a href="#ch-23">Ch. 23</a></dd>
+
+<dt>SLO</dt><dd>Service level objective. Target for an indicator over a window. <a href="#ch-23">Ch. 23</a></dd>
+
+<dt>RPO</dt><dd>Recovery point objective. Maximum acceptable loss of recent data measured in time. <a href="#ch-23">Ch. 23</a></dd>
+
+<dt>RTO</dt><dd>Recovery time objective. Target time to restore usable service. <a href="#ch-23">Ch. 23</a></dd>
+
+<dt>Span</dt><dd>Timed operation within a distributed trace. <a href="#ch-24">Ch. 24</a></dd>
+
+<dt>p99</dt><dd>99th percentile. A value at or below which roughly 99 percent of observations fall. <a href="#ch-25">Ch. 25</a></dd>
+
+<dt>AKS</dt><dd>Azure Kubernetes Service. Microsoft’s managed Kubernetes offering. <a href="#ch-26">Ch. 26</a></dd>
+
+<dt>EKS</dt><dd>Amazon Elastic Kubernetes Service. <a href="#ch-26">Ch. 26</a></dd>
+
+<dt>GKE</dt><dd>Google Kubernetes Engine. <a href="#ch-26">Ch. 26</a></dd>
+
+<dt>GitOps</dt><dd>Operating model that continuously reconciles versioned desired state. <a href="#ch-27">Ch. 27</a></dd>
+
+<dt>CRD</dt><dd>CustomResourceDefinition. Adds a new type to the Kubernetes API. <a href="#ch-28">Ch. 28</a></dd>
+
+<dt>Finalizer</dt><dd>Marker that delays final removal while a controller completes cleanup. <a href="#ch-28">Ch. 28</a></dd>
+
+<dt>Tenant</dt><dd>Team or customer sharing infrastructure under an isolation agreement. <a href="#ch-29">Ch. 29</a></dd>
+
+<dt>Blast radius</dt><dd>People and systems affected by a failure or change. <a href="#ch-30">Ch. 30</a></dd>
+
+</dl>
+
+<p class="deeper"><a href="https://kubernetes.io/docs/reference/glossary/">Go deeper · Glossary</a></p>

@@ -1,0 +1,410 @@
+<h2 id="c15-httproute">HTTPRoute in depth</h2>
+
+<p>An <dfn>HTTPRoute</dfn> is a namespaced object, owned by an application team, that attaches to one or more Gateways and says how matching HTTP requests are changed and forwarded. Most of your day-to-day Gateway API work happens here. This is the storefront team's route.</p>
+
+<pre class="code" data-lang="yaml" data-title="storefront-route.yaml"><code>apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: storefront
+  namespace: tidewater
+spec:
+  parentRefs:
+    - name: tidewater-gw
+      namespace: ingress
+      sectionName: https          # attach to the HTTPS listener only
+  hostnames:
+    - shop.tidewater.example
+  rules:
+    - name: old-basket-url
+      matches:
+        - path:
+            type: Exact
+            value: /basket
+      filters:
+        - type: RequestRedirect
+          requestRedirect:
+            path:
+              type: ReplaceFullPath
+              replaceFullPath: /cart
+            statusCode: 301
+    - name: checkout-api
+      matches:
+        - path:
+            type: PathPrefix
+            value: /api/checkout
+      filters:
+        - type: URLRewrite
+          urlRewrite:
+            path:
+              type: ReplacePrefixMatch
+              replacePrefixMatch: /v1   # /api/checkout/orders -&gt; /v1/orders
+      backendRefs:
+        - name: checkout
+          port: 80
+      timeouts:
+        request: 10s
+        backendRequest: 3s
+    - name: web
+      matches:
+        - path:
+            type: PathPrefix
+            value: /
+      backendRefs:
+        - name: storefront
+          port: 80</code></pre>
+
+<h3 id="c15-attach">Attaching to a Gateway</h3>
+
+<p>Each entry in <code>parentRefs</code> names a Gateway and, optionally, a <code>sectionName</code> (a listener name) or a <code>port</code>. The namespace defaults to the route's own. A route can attach to several Gateways at once, for example a public and an internal one. Attachment needs consent from both sides: the route must name the Gateway, and the listener's <code>allowedRoutes</code> must accept the route's namespace and kind. The controller records the result for each parent separately in <code>status.parents</code>.</p>
+
+<p>Hostnames also have to agree. The route's effective hostnames are the intersection of the listener's hostname and the route's <code>hostnames</code>. A route without hostnames inherits the listener's. If the two sets do not overlap, for example a route for <code>shop.tidewater.com</code> on a <code>*.tidewater.example</code> listener, the route is not attached to that listener and its status says <code>NoMatchingListenerHostname</code>.</p>
+
+<aside class="note gotcha">
+<p class="note-t">Gotcha: wildcards mean different things to the Gateway and to TLS</p>
+<p>A listener hostname of <code>*.tidewater.example</code> matches any depth, so a route for <code>eu.shop.tidewater.example</code> attaches happily. A wildcard TLS certificate for <code>*.tidewater.example</code> covers exactly one label, so browsers reject it for <code>eu.shop.tidewater.example</code>. Status is green and customers see a certificate error. Keep hostnames one level deep under each wildcard certificate, or issue a certificate for the deeper name.</p>
+</aside>
+
+<p>Leaving out <code>sectionName</code> attaches the route to every listener that allows it. On a Gateway whose HTTP listener accepts application namespaces, that silently serves the application over plain HTTP next to HTTPS. Tidewater avoids this two ways: the HTTP listener only accepts routes from its own namespace, and application routes always name <code>sectionName: https</code>.</p>
+
+<h3 id="c15-matching">Matching and precedence</h3>
+
+<p>Each rule has a list of <code>matches</code>. A request matches the rule if it satisfies any one entry in the list; within one entry, every condition must hold. So a list of two entries means OR, and path plus header in one entry means AND. The conditions are:</p>
+
+<dl class="kv">
+  <dt>path</dt><dd><code>Exact</code>, <code>PathPrefix</code> (element-wise, like Ingress <code>Prefix</code>), or <code>RegularExpression</code>, whose syntax and support vary by implementation.</dd>
+  <dt>headers</dt><dd>A list of header name and value pairs, all of which must match. <code>Exact</code> by default; names are case-insensitive.</dd>
+  <dt>queryParams</dt><dd>Query string parameters, matched like headers.</dd>
+  <dt>method</dt><dd>One HTTP method, such as <code>GET</code> or <code>POST</code>.</dd>
+</dl>
+
+<p>A rule with no matches behaves as <code>PathPrefix /</code>. When several rules in several routes match the same request on the same listener and hostname, the specification defines a strict order, so every conformant implementation picks the same winner:</p>
+
+<ol>
+<li>An <code>Exact</code> path match beats any <code>PathPrefix</code> match.</li>
+<li>Among prefixes, the longest one wins.</li>
+<li>A rule that also matches the method beats one that does not.</li>
+<li>Then the rule with the most header matches, then the most query parameter matches.</li>
+<li>If still tied, the oldest route by creation time wins, then alphabetical order of namespace and name, then the first matching rule within the route.</li>
+</ol>
+
+<p>Precedence is global across all routes attached to a listener, which is what makes many teams sharing one Gateway safe. It also explains why cert-manager's temporary route for <code>/.well-known/acme-challenge/&lt;token&gt;</code>, an <code>Exact</code> match, always wins over a catch-all redirect on the same listener. <a class="xref" href="#c15-fig-route-pipeline"></a> shows the whole decision for one request.</p>
+
+<figure class="fig" id="c15-fig-route-pipeline">
+<div class="fig-frame">
+<svg viewBox="0 0 960 368" role="img" aria-label="A request for GET /cart on shop.tidewater.example passes through five stages: listener selection by port and SNI, route selection by hostname, rule selection by most specific match, filters, and a weighted choice of backend that sends 90 percent to storefront-v1 and 10 percent to storefront-v2. A request that matches no rule gets a 404.">
+  <rect class="d-box" x="24" y="24" width="376" height="48" rx="8"/>
+  <text class="t-mono t-mid" x="212" y="53">GET /cart, Host: shop.tidewater.example</text>
+  <line class="d-ln acc" x1="64" y1="72" x2="64" y2="116" marker-end="url(#ah-acc)"/>
+
+  <g class="d-step"><circle cx="104" cy="100" r="10"/><text x="104" y="104">1</text></g>
+  <g class="d-step"><circle cx="292" cy="100" r="10"/><text x="292" y="104">2</text></g>
+  <g class="d-step"><circle cx="480" cy="100" r="10"/><text x="480" y="104">3</text></g>
+  <g class="d-step"><circle cx="668" cy="100" r="10"/><text x="668" y="104">4</text></g>
+  <g class="d-step"><circle cx="856" cy="100" r="10"/><text x="856" y="104">5</text></g>
+
+  <rect class="d-net" x="24" y="120" width="160" height="88" rx="8"/>
+  <text class="t-b t-mid" x="104" y="150">Listener</text>
+  <text class="t-sm t-mid" x="104" y="172">port 443 and SNI</text>
+  <text class="t-sm t-mid" x="104" y="190">picks https</text>
+  <rect class="d-net" x="212" y="120" width="160" height="88" rx="8"/>
+  <text class="t-b t-mid" x="292" y="150">Route</text>
+  <text class="t-sm t-mid" x="292" y="172">hostnames intersect</text>
+  <text class="t-sm t-mid" x="292" y="190">HTTPRoute storefront</text>
+  <rect class="d-net" x="400" y="120" width="160" height="88" rx="8"/>
+  <text class="t-b t-mid" x="480" y="150">Rule</text>
+  <text class="t-sm t-mid" x="480" y="172">most specific match</text>
+  <text class="t-sm t-mid" x="480" y="190">/cart: rule web</text>
+  <rect class="d-net" x="588" y="120" width="160" height="88" rx="8"/>
+  <text class="t-b t-mid" x="668" y="150">Filters</text>
+  <text class="t-sm t-mid" x="668" y="172">rewrite, set headers</text>
+  <text class="t-sm t-mid" x="668" y="190">in listed order</text>
+  <rect class="d-net" x="776" y="120" width="160" height="88" rx="8"/>
+  <text class="t-b t-mid" x="856" y="150">backendRefs</text>
+  <text class="t-sm t-mid" x="856" y="172">weighted random pick</text>
+  <text class="t-sm t-mid" x="856" y="190">for each request</text>
+
+  <line class="d-ln acc" x1="184" y1="164" x2="208" y2="164" marker-end="url(#ah-acc)"/>
+  <line class="d-ln acc" x1="372" y1="164" x2="396" y2="164" marker-end="url(#ah-acc)"/>
+  <line class="d-ln acc" x1="560" y1="164" x2="584" y2="164" marker-end="url(#ah-acc)"/>
+  <line class="d-ln acc" x1="748" y1="164" x2="772" y2="164" marker-end="url(#ah-acc)"/>
+
+  <line class="d-ln bad dash" x1="480" y1="208" x2="480" y2="284" marker-end="url(#ah-bad)"/>
+  <text class="t-sm t-bad" x="492" y="252">no match</text>
+  <rect class="d-bad" x="400" y="288" width="160" height="56" rx="8"/>
+  <text class="t-b t-mid" x="480" y="312">404 Not Found</text>
+  <text class="t-sm t-mid" x="480" y="330">no rule matched</text>
+
+  <path class="d-ln acc" d="M824 208 V248 H680 V284" marker-end="url(#ah-acc)"/>
+  <text class="t-sm" x="692" y="272">weight 90</text>
+  <line class="d-ln acc" x1="856" y1="208" x2="856" y2="284" marker-end="url(#ah-acc)"/>
+  <text class="t-sm" x="868" y="252">weight 10</text>
+  <rect class="d-pod" x="600" y="288" width="160" height="56" rx="8"/>
+  <text class="t-mono t-mid" x="680" y="312">storefront-v1</text>
+  <text class="t-sm t-mid" x="680" y="330">90% of requests</text>
+  <rect class="d-pod" x="776" y="288" width="160" height="56" rx="8"/>
+  <text class="t-mono t-mid" x="856" y="312">storefront-v2</text>
+  <text class="t-sm t-mid" x="856" y="330">10% of requests</text>
+</svg>
+</div>
+<figcaption>The Gateway narrows every request in a fixed order: listener, route, rule, filters, backend. Each stage can end the request early, and the backend choice is made again for every request, which is why a weighted split is not sticky.</figcaption>
+</figure>
+
+<h3 id="c15-filters">Filters</h3>
+
+<p>A <dfn>filter</dfn> changes a request or response as it passes through a rule, in the order listed. Filters attached to a rule apply to all its traffic; filters inside a <code>backendRef</code> apply only to requests sent to that backend. Each filter has a support level. <dfn>Core</dfn> features work in every conformant implementation, <dfn>Extended</dfn> features are optional but behave the same wherever they are supported, and implementation-specific features are whatever a vendor offers through <code>ExtensionRef</code>.</p>
+
+<div class="tbl-wrap">
+<table>
+<thead><tr><th>Filter</th><th>Support</th><th>What it does</th></tr></thead>
+<tbody>
+<tr><td><code>RequestHeaderModifier</code></td><td>Core</td><td>Set, add or remove request headers before forwarding.</td></tr>
+<tr><td><code>RequestRedirect</code></td><td>Core</td><td>Answers with a redirect instead of forwarding: new scheme, hostname, port or path. 302 by default; 301 for permanent moves.</td></tr>
+<tr><td><code>ResponseHeaderModifier</code></td><td>Extended</td><td>Set, add or remove response headers, such as security headers.</td></tr>
+<tr><td><code>URLRewrite</code></td><td>Extended</td><td>Rewrites the hostname or path the backend sees, either the full path or just the matched prefix.</td></tr>
+<tr><td><code>RequestMirror</code></td><td>Extended</td><td>Sends a copy of requests, or a percentage of them, to another backend and discards its responses. Useful for testing a new version with real traffic.</td></tr>
+<tr><td><code>CORS</code></td><td>Extended</td><td>Answers browser cross-origin preflight requests and adds CORS headers. Standard since Gateway API v1.5.</td></tr>
+<tr><td><code>ExtensionRef</code></td><td>Implementation-specific</td><td>Points at a vendor CRD for anything else, such as authentication.</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>The redirect filter also replaces the most common Ingress annotation of all, the HTTP to HTTPS redirect. Tidewater's platform team owns one route on the HTTP listener that redirects everything:</p>
+
+<pre class="code" data-lang="yaml" data-title="https-redirect.yaml"><code>apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: https-redirect
+  namespace: ingress
+spec:
+  parentRefs:
+    - name: tidewater-gw
+      sectionName: http
+  rules:
+    - filters:
+        - type: RequestRedirect
+          requestRedirect:
+            scheme: https
+            statusCode: 301</code></pre>
+
+<h3 id="c15-splitting">Traffic splitting and canaries</h3>
+
+<p>Each <code>backendRef</code> has a <code>weight</code>, 1 by default. A backend receives its weight divided by the sum of weights in the rule, and a weight of 0 sends it nothing. The split is decided per request, so one user can bounce between versions from one click to the next. When a version change would break a user's session, route by header or cookie instead of by weight. Weights are independent of replica counts, unlike the replica-ratio canary from <a class="xref" href="#ch-07">Chapter 7</a>, so two v2 Pods can take exactly 10% of traffic.</p>
+
+<pre class="code" data-lang="yaml" data-title="storefront-canary.yaml" data-hl="14-17,21-27"><code>apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: storefront
+  namespace: tidewater
+spec:
+  parentRefs:
+    - name: tidewater-gw
+      namespace: ingress
+      sectionName: https
+  hostnames:
+    - shop.tidewater.example
+  rules:
+    - matches:                    # testers opt in with a header
+        - headers:
+            - name: x-tidewater-canary
+              value: always
+      backendRefs:
+        - name: storefront-v2
+          port: 80
+    - backendRefs:                # everyone else: 90/10
+        - name: storefront-v1
+          port: 80
+          weight: 90
+        - name: storefront-v2
+          port: 80
+          weight: 10</code></pre>
+
+<p>If one <code>backendRef</code> is invalid, for example a Service that does not exist, the route's <code>ResolvedRefs</code> condition turns False and the implementation returns HTTP 500 for the share of requests that would have gone to it. The other backends keep working. Weights never look at error rates; tools such as Argo Rollouts and Flagger (<a class="xref" href="#ch-23">Chapter 23</a>) move the weights for you based on metrics.</p>
+
+<h3 id="c15-route-timeouts">Timeouts and retries</h3>
+
+<p>Two timeouts on each rule have been Standard since Gateway API v1.2. <code>timeouts.request</code> bounds the whole exchange, from the moment the Gateway receives the request until the response is complete, including retries. <code>timeouts.backendRequest</code> bounds a single attempt to the backend. When you leave them unset the implementation's default applies, and defaults differ widely (raw Envoy's route timeout is 15 seconds; other proxies have none), so set them on every route that matters. Retries joined the Standard channel in <span class="ver">Gateway API v1.7</span>:</p>
+
+<pre class="code" data-lang="yaml" data-title="catalog-route-rule.yaml (excerpt)"><code>rules:
+  - name: catalog-read
+    matches:
+      - path:
+          type: PathPrefix
+          value: /api/products
+        method: GET               # only retry idempotent requests
+    backendRefs:
+      - name: catalog
+        port: 80
+    timeouts:
+      request: 5s                 # total budget, retries included
+      backendRequest: 1500ms      # one attempt
+    retry:
+      codes: [502, 503, 504]
+      attempts: 2
+      backoff: 100ms</code></pre>
+
+<p>Keep <code>backendRequest</code> times the number of attempts inside <code>request</code>, or the outer timeout cuts off the last retry. Retry only idempotent methods: a retried <code>POST /checkout</code> can charge a customer twice. And remember that retries multiply load on a backend that is already failing; <a class="xref" href="#ch-23">Chapter 23</a> covers retry budgets.</p>
+
+<aside class="note lab">
+<p class="note-t">Try it: a Gateway on your kind cluster</p>
+<p>Install Envoy Gateway in the <code>codex</code> cluster from <a class="xref" href="#ch-05">Chapter 5</a> (v1.10.1 was current when this was written; any recent release works). The lab uses the small <code>hashicorp/http-echo</code> image to stand in for the storefront, so each response names the version that served it. kind has no cloud load balancer, so unless you run cloud-provider-kind the Gateway may show no address and <code>PROGRAMMED</code> False; the Envoy proxy still works, and a port-forward reaches it.</p>
+</aside>
+
+<pre class="code" data-lang="yaml" data-title="lab-gateway.yaml"><code>apiVersion: v1
+kind: Namespace
+metadata:
+  name: ingress
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: tidewater
+  labels:
+    tidewater.example/public-gateway: allowed
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: GatewayClass
+metadata:
+  name: eg
+spec:
+  controllerName: gateway.envoyproxy.io/gatewayclass-controller
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: tidewater-gw
+  namespace: ingress
+spec:
+  gatewayClassName: eg
+  listeners:
+    - name: http
+      protocol: HTTP
+      port: 80
+      hostname: "*.tidewater.example"
+      allowedRoutes:
+        namespaces:
+          from: Selector
+          selector:
+            matchLabels:
+              tidewater.example/public-gateway: allowed</code></pre>
+
+<pre class="code" data-lang="yaml" data-title="lab-storefront.yaml"><code>apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: storefront-v1
+  namespace: tidewater
+spec:
+  replicas: 2
+  selector:
+    matchLabels: {app: storefront, version: v1}
+  template:
+    metadata:
+      labels: {app: storefront, version: v1}
+    spec:
+      containers:
+        - name: web
+          image: hashicorp/http-echo:1.0
+          args: ["-listen=:8080", "-text=storefront v1"]
+          ports:
+            - containerPort: 8080
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: storefront-v2
+  namespace: tidewater
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: storefront, version: v2}
+  template:
+    metadata:
+      labels: {app: storefront, version: v2}
+    spec:
+      containers:
+        - name: web
+          image: hashicorp/http-echo:1.0
+          args: ["-listen=:8080", "-text=storefront v2"]
+          ports:
+            - containerPort: 8080
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: storefront-v1
+  namespace: tidewater
+spec:
+  selector: {app: storefront, version: v1}
+  ports:
+    - name: http
+      port: 80
+      targetPort: 8080
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: storefront-v2
+  namespace: tidewater
+spec:
+  selector: {app: storefront, version: v2}
+  ports:
+    - name: http
+      port: 80
+      targetPort: 8080
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: storefront
+  namespace: tidewater
+spec:
+  parentRefs:
+    - name: tidewater-gw
+      namespace: ingress
+      sectionName: http
+  hostnames:
+    - shop.tidewater.example
+  rules:
+    - backendRefs:
+        - name: storefront-v1
+          port: 80</code></pre>
+
+<pre class="term"><code>$ helm install eg oci://docker.io/envoyproxy/gateway-helm --version v1.10.1 \
+    -n envoy-gateway-system --create-namespace
+$ kubectl wait --timeout=5m -n envoy-gateway-system \
+    deployment/envoy-gateway --for=condition=Available
+deployment.apps/envoy-gateway condition met
+$ kubectl apply -f lab-gateway.yaml -f lab-storefront.yaml
+$ export ENVOY_SERVICE=$(kubectl get svc -n envoy-gateway-system \
+    --selector=gateway.envoyproxy.io/owning-gateway-namespace=ingress,gateway.envoyproxy.io/owning-gateway-name=tidewater-gw \
+    -o jsonpath='{.items[0].metadata.name}')
+$ kubectl -n envoy-gateway-system port-forward service/${ENVOY_SERVICE} 8080:80 &amp;
+$ curl -s -H 'Host: shop.tidewater.example' http://localhost:8080/
+storefront v1
+$ kubectl get httproute -n tidewater
+NAME         HOSTNAMES                    AGE
+storefront   ["shop.tidewater.example"]   2m</code></pre>
+
+<p>Now break the attachment on purpose. Remove the namespace label, read the route's status, and send the request again. The route is detached, the Gateway has no rule for the host, and Envoy answers 404. Put the label back and the route reattaches within a second or two.</p>
+
+<pre class="term"><code>$ kubectl label namespace tidewater tidewater.example/public-gateway-
+namespace/tidewater unlabeled
+$ kubectl get httproute storefront -n tidewater \
+    -o jsonpath='{.status.parents[0].conditions[?(@.type=="Accepted")].reason}{"\n"}'
+NotAllowedByListeners
+$ curl -s -o /dev/null -w '%{http_code}\n' -H 'Host: shop.tidewater.example' http://localhost:8080/
+404
+$ kubectl label namespace tidewater tidewater.example/public-gateway=allowed
+namespace/tidewater labeled</code></pre>
+
+<aside class="note lab">
+<p class="note-t">Try it: a weighted canary with a tester override</p>
+<p>Edit <code>storefront-canary.yaml</code> from earlier in this section: change <code>sectionName</code> to <code>http</code> (the lab Gateway has no HTTPS listener yet), apply it, and send 100 requests. Expect roughly 90 answers from v1 and 10 from v2; the exact split varies because each request is an independent weighted draw. Then send requests with the header <code>x-tidewater-canary: always</code> and every one lands on v2, because the header rule is more specific than the catch-all rule.</p>
+</aside>
+
+<pre class="term"><code>$ kubectl apply -f storefront-canary.yaml
+httproute.gateway.networking.k8s.io/storefront configured
+$ for i in $(seq 1 100); do curl -s -H 'Host: shop.tidewater.example' http://localhost:8080/; done | sort | uniq -c
+     91 storefront v1
+      9 storefront v2
+$ curl -s -H 'Host: shop.tidewater.example' -H 'x-tidewater-canary: always' http://localhost:8080/
+storefront v2</code></pre>

@@ -1,0 +1,215 @@
+<h2 id="c25-cpumanager">Exclusive CPUs, NUMA and hugepages</h2>
+
+<p>Removing CPU limits stops throttling, but a container still shares cores with its neighbours. The Linux scheduler moves its threads between cores as load shifts, each move costs CPU cache warmth, and on large servers a thread can end up on a different socket from its memory. For most services that costs microseconds and does not matter. For a small set of workloads (packet processing, low-latency trading-style APIs, real-time media, some databases and ML inference) those microseconds are the tail. The kubelet has three resource managers for them.</p>
+
+<h3 id="c25-static-policy">CPU Manager: the static policy</h3>
+
+<p>The <dfn>CPU Manager</dfn> is the kubelet component that decides which cores a container may run on, by writing the cgroup's <code>cpuset</code>. Its default policy, <code>none</code>, lets every container float across all cores, governed only by CFS weights and quotas. The <code>static</code> policy <span class="ver">v1.26 stable</span> splits the node's CPUs into a shared pool and exclusive allocations:</p>
+
+<ul>
+<li>A container gets <strong>exclusive cores</strong> only if its Pod is in the Guaranteed QoS class and the container requests a whole number of CPUs (<code>cpu: "4"</code>, not <code>3500m</code>). No other container is scheduled onto those cores.</li>
+<li>Every other container (Burstable, BestEffort, and Guaranteed with fractional CPU) runs in the <strong>shared pool</strong>, which shrinks as exclusive cores are handed out.</li>
+<li>The kubelet requires a CPU reservation greater than zero (<code>reservedSystemCPUs</code>, or CPU in <code>kubeReserved</code>/<code>systemReserved</code>) so the shared pool can never become empty.</li>
+</ul>
+
+<p>Policy options refine the allocation. <code>full-pcpus-only</code> <span class="ver">v1.33 stable</span> allocates whole physical cores, so a container never shares a core with another container's hyperthread. <code>strict-cpu-reservation</code> <span class="ver">v1.35 stable</span> keeps Burstable and BestEffort Pods off the reserved CPUs too. <code>prefer-align-cpus-by-uncorecache</code> <span class="ver">v1.36 stable</span> packs a container's cores onto one L3 cache domain on processors that split L3 across groups of cores. <code>distribute-cpus-across-numa</code> is beta.</p>
+
+<pre class="code" data-lang="yaml" data-title="kubelet-config-latency-pool.yaml"><code>apiVersion: kubelet.config.k8s.io/v1beta1
+kind: KubeletConfiguration
+cpuManagerPolicy: static
+cpuManagerPolicyOptions:
+  full-pcpus-only: "true"
+reservedSystemCPUs: "0,1"          # kubelet, runtime and OS live here
+topologyManagerPolicy: single-numa-node
+topologyManagerScope: pod
+memoryManagerPolicy: Static
+kubeReserved:
+  memory: 500Mi
+systemReserved:
+  memory: 500Mi
+evictionHard:
+  memory.available: 100Mi
+reservedMemory:                    # must equal kube + system reserved + eviction threshold
+  - numaNode: 0
+    limits:
+      memory: 1100Mi</code></pre>
+
+<aside class="note gotcha">
+<p class="note-t">Gotcha: changing the policy on a live node</p>
+<p>The CPU Manager keeps its assignments in <code>/var/lib/kubelet/cpu_manager_state</code>. If you change <code>cpuManagerPolicy</code> and restart the kubelet without draining the node and deleting that file, the kubelet crash-loops with <code>could not restore state from checkpoint: configured policy "static" differs from state checkpoint policy "none"</code>. Roll the change out as a new node pool, or drain, stop the kubelet, delete the file, then start it.</p>
+</aside>
+
+<h3 id="c25-topology">Topology Manager and NUMA alignment</h3>
+
+<p>Large servers are built from several <dfn>NUMA</dfn> (non-uniform memory access) nodes: groups of cores with their own local memory controller and PCIe devices. A core reads its local memory faster than memory attached to another socket, which it must reach over the socket interconnect, often 1.5 to 2 times slower. A NIC or GPU is likewise closer to one NUMA node.</p>
+
+<p>The CPU Manager, the Memory Manager and device plugins each make their own allocation. The <dfn>Topology Manager</dfn> <span class="ver">v1.27 stable</span> coordinates them: it collects "topology hints" from each, picks a NUMA affinity, and applies a policy if alignment is impossible. <a class="xref" href="#c25-fig-numa"></a> shows an aligned and a split allocation on a two-socket node.</p>
+
+<figure class="fig" id="c25-fig-numa">
+<div class="fig-frame">
+<svg viewBox="0 0 960 432" role="img" aria-label="A node with two NUMA nodes of eight CPUs each. checkout has four exclusive CPUs, its memory and its NIC all on NUMA node 0. payments has two CPUs on each NUMA node, so its threads on node 1 reach memory on node 0 across the socket interconnect.">
+  <rect class="d-zone" x="16" y="16" width="928" height="400" rx="10"/>
+  <text class="t-cap" x="32" y="40">Node: 2 sockets, 16 CPUs, 2 NUMA nodes</text>
+
+  <!-- NUMA 0 -->
+  <rect class="d-soft" x="40" y="56" width="380" height="296" rx="10"/>
+  <text class="t-b" x="62" y="82">NUMA node 0</text>
+  <text class="t-sm t-end" x="398" y="82">checkout: cpu 2, 3, 6, 7</text>
+  <rect class="d-cp" x="62" y="96" width="72" height="40" rx="6"/>
+  <text class="t-mono t-mid" x="98" y="121">cpu 0</text>
+  <rect class="d-cp" x="150" y="96" width="72" height="40" rx="6"/>
+  <text class="t-mono t-mid" x="186" y="121">cpu 1</text>
+  <rect class="d-pod" x="238" y="96" width="72" height="40" rx="6"/>
+  <text class="t-mono t-mid" x="274" y="121">cpu 2</text>
+  <rect class="d-pod" x="326" y="96" width="72" height="40" rx="6"/>
+  <text class="t-mono t-mid" x="362" y="121">cpu 3</text>
+  <rect class="d-bad" x="62" y="152" width="72" height="40" rx="6"/>
+  <text class="t-mono t-mid" x="98" y="177">cpu 4</text>
+  <rect class="d-bad" x="150" y="152" width="72" height="40" rx="6"/>
+  <text class="t-mono t-mid" x="186" y="177">cpu 5</text>
+  <rect class="d-pod" x="238" y="152" width="72" height="40" rx="6"/>
+  <text class="t-mono t-mid" x="274" y="177">cpu 6</text>
+  <rect class="d-pod" x="326" y="152" width="72" height="40" rx="6"/>
+  <text class="t-mono t-mid" x="362" y="177">cpu 7</text>
+  <rect class="d-store" x="62" y="216" width="336" height="56" rx="8"/>
+  <text class="t-b t-mid" x="230" y="240">Memory node 0 · 64 GiB</text>
+  <text class="t-sm t-mid" x="230" y="258">checkout and payments pages</text>
+  <rect class="d-net" x="62" y="288" width="200" height="48" rx="8"/>
+  <text class="t-b t-mid" x="162" y="309">NIC (SR-IOV VF)</text>
+  <text class="t-sm t-mid" x="162" y="326">used by checkout</text>
+  <line class="d-ln acc" x1="362" y1="192" x2="362" y2="212" marker-end="url(#ah-acc)"/>
+
+  <!-- NUMA 1 -->
+  <rect class="d-soft" x="524" y="56" width="380" height="296" rx="10"/>
+  <text class="t-b" x="546" y="82">NUMA node 1</text>
+  <text class="t-sm t-end" x="882" y="82">payments: cpu 4, 5, 12, 13</text>
+  <rect class="d-box" x="546" y="96" width="72" height="40" rx="6"/>
+  <text class="t-mono t-mid" x="582" y="121">cpu 8</text>
+  <rect class="d-box" x="634" y="96" width="72" height="40" rx="6"/>
+  <text class="t-mono t-mid" x="670" y="121">cpu 9</text>
+  <rect class="d-box" x="722" y="96" width="72" height="40" rx="6"/>
+  <text class="t-mono t-mid" x="758" y="121">cpu 10</text>
+  <rect class="d-box" x="810" y="96" width="72" height="40" rx="6"/>
+  <text class="t-mono t-mid" x="846" y="121">cpu 11</text>
+  <rect class="d-bad" x="546" y="152" width="72" height="40" rx="6"/>
+  <text class="t-mono t-mid" x="582" y="177">cpu 12</text>
+  <rect class="d-bad" x="634" y="152" width="72" height="40" rx="6"/>
+  <text class="t-mono t-mid" x="670" y="177">cpu 13</text>
+  <rect class="d-box" x="722" y="152" width="72" height="40" rx="6"/>
+  <text class="t-mono t-mid" x="758" y="177">cpu 14</text>
+  <rect class="d-box" x="810" y="152" width="72" height="40" rx="6"/>
+  <text class="t-mono t-mid" x="846" y="177">cpu 15</text>
+  <rect class="d-store" x="546" y="216" width="336" height="56" rx="8"/>
+  <text class="t-b t-mid" x="714" y="240">Memory node 1 · 64 GiB</text>
+  <text class="t-sm t-mid" x="714" y="258">shared-pool Pods' pages</text>
+  <rect class="d-store" x="546" y="288" width="200" height="48" rx="8"/>
+  <text class="t-b t-mid" x="646" y="309">Local NVMe</text>
+  <text class="t-sm t-mid" x="646" y="326">not requested</text>
+
+  <!-- interconnect and remote access -->
+  <line class="d-ln" x1="420" y1="312" x2="524" y2="312"/>
+  <text class="t-sm t-mid" x="472" y="336">interconnect</text>
+  <path class="d-ln bad" d="M546 172 H472 V244 H402" marker-end="url(#ah-bad)"/>
+  <text class="t-sm t-bad t-mid" x="472" y="128">remote</text>
+  <text class="t-sm t-bad t-mid" x="472" y="144">access</text>
+
+  <!-- legend -->
+  <rect class="d-cp" x="40" y="378" width="16" height="16" rx="3"/>
+  <text class="t-sm" x="64" y="391">reserved (system)</text>
+  <rect class="d-pod" x="232" y="378" width="16" height="16" rx="3"/>
+  <text class="t-sm" x="256" y="391">exclusive, NUMA-aligned</text>
+  <rect class="d-bad" x="440" y="378" width="16" height="16" rx="3"/>
+  <text class="t-sm" x="464" y="391">exclusive, split across NUMA</text>
+  <rect class="d-box" x="696" y="378" width="16" height="16" rx="3"/>
+  <text class="t-sm" x="720" y="391">shared pool</text>
+</svg>
+</div>
+<figcaption>With <code>single-numa-node</code>, checkout's cores, memory and NIC come from one NUMA node, so every memory access and packet stays local. payments was admitted on a node without alignment, so its threads on cpu 12 and 13 cross the interconnect for every cache miss.</figcaption>
+</figure>
+
+<p>The policies, from loosest to strictest:</p>
+
+<dl class="kv">
+<dt>none</dt><dd>The default. No alignment.</dd>
+<dt>best-effort</dt><dd>Prefer an aligned allocation; admit the Pod anyway if it is not possible.</dd>
+<dt>restricted</dt><dd>Admit only if the preferred alignment is possible; otherwise reject the Pod.</dd>
+<dt>single-numa-node</dt><dd>Admit only if all requested resources fit on one NUMA node.</dd>
+</dl>
+
+<p>Rejection happens on the node after scheduling, because the scheduler does not see NUMA topology. The Pod fails admission with the reason <code>TopologyAffinityError</code> and is not rescheduled; a Deployment's ReplicaSet creates a replacement, which the scheduler may send to the same node to fail again. Use a dedicated node pool with node affinity so only nodes that can align the Pod are candidates. <code>topologyManagerScope: pod</code> aligns all containers of a Pod together instead of one by one. On machines with more than 8 NUMA nodes the kubelet refuses to start with a Topology Manager policy unless you raise the <code>max-allowable-numa-nodes</code> option <span class="ver">v1.35 stable</span>.</p>
+
+<h3 id="c25-memory-manager">Memory Manager and hugepages</h3>
+
+<p>The <dfn>Memory Manager</dfn> <span class="ver">v1.32 stable</span> with its <code>Static</code> policy is to memory what the CPU Manager is to cores: for Guaranteed Pods it pins memory (and hugepages) to specific NUMA nodes and feeds hints to the Topology Manager. It requires <code>reservedMemory</code> per NUMA node, and the sum must equal <code>kubeReserved</code> plus <code>systemReserved</code> plus the hard eviction threshold for <code>memory.available</code>, as in the kubelet configuration above.</p>
+
+<p><dfn>Hugepages</dfn> are memory pages of 2 MiB or 1 GiB instead of the default 4 KiB. Fewer, larger pages mean fewer entries in the CPU's translation lookaside buffer (TLB, the cache of virtual-to-physical address mappings), so memory-heavy software with large working sets spends less time on page-table walks. PostgreSQL, JVMs with <code>-XX:+UseLargePages</code> and DPDK applications use them. Kubernetes treats pre-allocated hugepages as a resource (<code>hugepages-2Mi</code>, <code>hugepages-1Gi</code>) with three rules: the node must pre-allocate them (kernel boot parameter or <code>vm.nr_hugepages</code>) before the kubelet starts, requests must equal limits, and the Pod must also request CPU or memory.</p>
+
+<pre class="code" data-lang="yaml" data-title="orders-db-container-excerpt.yaml"><code>containers:
+  - name: postgres
+    image: ghcr.io/tidewater/orders-db:16.4
+    resources:
+      requests:
+        cpu: "4"
+        memory: 8Gi
+        hugepages-2Mi: 2Gi     # backs shared_buffers with huge_pages = on
+      limits:
+        cpu: "4"
+        memory: 8Gi
+        hugepages-2Mi: 2Gi
+    volumeMounts:
+      - name: hugepages
+        mountPath: /dev/hugepages
+volumes:
+  - name: hugepages
+    emptyDir:
+      medium: HugePages</code></pre>
+
+<p>Transparent Huge Pages (THP) are different: the kernel promotes ordinary memory to huge pages on its own. THP can cause latency spikes from compaction and is a common recommendation to disable for Redis and some databases. THP is a node setting, not a Pod resource.</p>
+
+<aside class="note cloud">
+<p class="note-t">On AKS, EKS and GKE</p>
+<p>Managed node pools do not let you edit the kubelet configuration file directly. On AKS you set <code>cpuManagerPolicy</code>, <code>topologyManagerPolicy</code>, <code>cpuCfsQuota</code> and node sysctls such as THP settings through custom node configuration when you create a node pool, which is another reason to put latency-sensitive Pods on a dedicated, tainted pool. On EKS you pass kubelet settings through the node group's launch template or Bottlerocket settings; on GKE through the node pool's node system configuration.</p>
+</aside>
+
+<aside class="note prod">
+<p class="note-t">In production</p>
+<p>Exclusive CPUs and NUMA pinning remove scheduler jitter measured in microseconds, but they lower utilisation and complicate scheduling, because the scheduler places Pods without knowing whether the node can align them. Measure first: if the problem is throttling, GC or a slow dependency, pinning will not help. Tidewater runs only <code>orders-db</code> on a static-policy pool; everything else uses the default.</p>
+</aside>
+
+<h2 id="c25-memory">Memory: working set, page cache and the OOM edge</h2>
+
+<p>Memory affects latency in two ways: a container killed at its limit drops every in-flight request, and a container near its limit runs slower because the kernel spends time reclaiming memory. To manage either you must read the memory numbers correctly, and they are easy to misread.</p>
+
+<h3 id="c25-working-set">What the numbers mean</h3>
+
+<p>The kernel charges three broad kinds of memory to a container's cgroup: <strong>anonymous memory</strong> (heap and stacks, also called RSS), <strong>page cache</strong> (file contents the container read or wrote, kept in RAM for reuse) and kernel memory such as socket buffers. <code>memory.current</code> is the total. The <dfn>working set</dfn>, the number that <code>kubectl top</code>, metrics-server and the kubelet's eviction logic use, is <code>memory.current</code> minus the inactive page cache (<code>inactive_file</code>): the memory the kernel considers in active use.</p>
+
+<p>Read it from inside the staging copy of <code>orders-db</code>, which runs without hugepages and has a 4 GiB memory limit:</p>
+
+<pre class="term"><code>$ kubectl exec -n tidewater-staging orders-db-0 -c postgres -- cat /sys/fs/cgroup/memory.current
+3879731200
+$ kubectl exec -n tidewater-staging orders-db-0 -c postgres -- \
+    grep -E '^(anon|file|kernel|shmem|active_file|inactive_file) ' /sys/fs/cgroup/memory.stat
+anon 1310720000
+file 2516582400
+kernel 52428800
+shmem 1073741824
+active_file 1023410176
+inactive_file 419430400</code></pre>
+
+<p>Total usage is 3,700 MiB: 1,250 MiB anonymous, 2,400 MiB of file-backed memory and 50 MiB of kernel memory. The working set is 3,700 − 400 = 3,300 MiB, 81% of the limit. Of the file-backed memory, 1,024 MiB is <code>shmem</code>: PostgreSQL's shared buffers, which live in shared memory and cannot be dropped without swap. The rest is page cache, of which 976 MiB is "active" and counted in the working set even though the kernel can reclaim it under pressure.</p>
+
+<h3 id="c25-page-cache">Page cache is charged to you</h3>
+
+<p>Because page cache counts toward the cgroup, a container that reads a lot of files grows toward its limit even with a small heap. That is usually fine: when the cgroup reaches <code>memory.max</code>, the kernel reclaims clean page cache first and invokes the OOM killer only if it cannot free enough. Three cases are not fine. Dirty pages (written but not yet flushed) must be written back before they can be freed, so a write-heavy container stalls on disk I/O near its limit. Shared memory and <code>emptyDir</code> volumes with <code>medium: Memory</code> are tmpfs, so their contents count as memory and cannot be reclaimed. And active page cache inflates the working set, so the kubelet ranks a cache-heavy Pod higher for eviction under node memory pressure, and a "memory above 90%" alert fires on a container that is simply caching well.</p>
+
+<aside class="note gotcha">
+<p class="note-t">Gotcha: alerting on the wrong memory number</p>
+<p>Alert on the working set against the limit for OOM risk, but before acting, check the split. A container at 95% working set made mostly of active page cache is healthy; one at 85% made of anonymous memory and growing is about to be OOM-killed. <code>container_memory_rss</code> and <code>container_memory_cache</code> from cAdvisor give the split in Prometheus.</p>
+</aside>
+
+<h3 id="c25-memory-high">memory.high and Memory QoS</h3>
+
+<p>cgroup v2 offers a softer boundary than <code>memory.max</code>. When a cgroup exceeds <code>memory.high</code>, the kernel does not kill anything; it throttles the cgroup's allocations and forces it to reclaim its own pages, so the processes slow down. That slowdown is invisible in CPU metrics and shows up as latency, and in PSI as memory pressure (<code>container_pressure_memory_waiting_seconds_total</code>).</p>
+
+<p>Today the kubelet sets only <code>memory.max</code> by default. The <code>MemoryQoS</code> feature gate, still alpha in v1.36, also sets <code>memory.high</code> for Burstable containers using <code>requests + memoryThrottlingFactor × (limit − requests)</code>, rounded down to a page, with <code>memoryThrottlingFactor</code> defaulting to 0.9 and node allocatable memory standing in for a missing limit. A <code>payments</code> container with a 3 GiB request and a 4 GiB limit would be throttled from 3.9 GiB. v1.36 also adds an opt-in <code>memoryReservationPolicy: TieredReservation</code> that protects Guaranteed Pods' memory with <code>memory.min</code> and Burstable Pods' with <code>memory.low</code>. Until the feature is mature, the practical rule stays the one from <a class="xref" href="#ch-10">Chapter 10</a>: memory limits equal to requests for latency-critical services, runtime heaps sized below the limit (the previous section), and headroom for page cache.</p>

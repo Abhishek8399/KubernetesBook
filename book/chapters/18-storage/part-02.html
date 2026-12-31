@@ -1,0 +1,278 @@
+<h2 id="c18-hostpath">hostPath and the node's filesystem</h2>
+
+<p>A <dfn>hostPath</dfn> volume mounts a file or directory from the node's own filesystem into the Pod. Nothing is created or cleaned up for you: the Pod sees whatever is on that node at that path, and whatever it writes stays there after the Pod is gone. The optional <code>type</code> field adds a check before mounting.</p>
+
+<div class="tbl-wrap">
+<table>
+<thead><tr><th><code>type</code></th><th>Behaviour</th></tr></thead>
+<tbody>
+<tr><td><code>""</code> (default)</td><td>No check. Mount whatever is there, or create an empty directory if nothing is</td></tr>
+<tr><td><code>Directory</code> / <code>File</code></td><td>Must already exist, or the Pod fails to start</td></tr>
+<tr><td><code>DirectoryOrCreate</code> / <code>FileOrCreate</code></td><td>Created if missing, owned by root with mode 0755 (directory) or 0644 (file)</td></tr>
+<tr><td><code>Socket</code>, <code>CharDevice</code>, <code>BlockDevice</code></td><td>Must exist and be that kind of special file</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>hostPath has legitimate users, and almost all of them are node agents run by the platform team. The <code>log-agent</code> DaemonSet reads container logs from <code>/var/log</code>. CSI node plugins need <code>/var/lib/kubelet</code> to mount volumes for other Pods. Monitoring agents read <code>/proc</code> and <code>/sys</code>. Mount read-only whenever you can:</p>
+
+<pre class="code" data-lang="yaml" data-title="log-agent-daemonset.yaml" data-hl="18-21,24-26"><code>apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: log-agent
+  namespace: monitoring
+spec:
+  selector:
+    matchLabels:
+      app: log-agent
+  template:
+    metadata:
+      labels:
+        app: log-agent
+    spec:
+      containers:
+        - name: fluent-bit
+          image: cr.fluentbit.io/fluent/fluent-bit:3.1.9
+          volumeMounts:
+            - name: varlog
+              mountPath: /var/log
+              readOnly: true
+      volumes:
+        - name: varlog
+          hostPath:
+            path: /var/log
+            type: Directory</code></pre>
+
+<p>For application workloads, hostPath is almost always a mistake, for four reasons:</p>
+
+<ul>
+<li><strong>It breaks isolation.</strong> A Pod that mounts <code>/</code>, <code>/etc</code> or the container runtime's socket can take over the node. This is one of the classic escalation paths in <a class="xref" href="#ch-19">Chapter 19</a> and <a class="xref" href="#ch-21">Chapter 21</a>.</li>
+<li><strong>It ties data to one node.</strong> If the Pod is rescheduled elsewhere it silently sees a different, probably empty, directory.</li>
+<li><strong>It is invisible to capacity management.</strong> The scheduler does not account for hostPath usage, and the kubelet does not count it toward the Pod's ephemeral storage.</li>
+<li><strong>It leaks.</strong> Nothing deletes the files when the Pod goes away, so disks fill up with debris from long-dead Pods.</li>
+</ul>
+
+<aside class="note prod">
+<p class="note-t">In production</p>
+<p>Enforce the Pod Security Standards <code>baseline</code> level (or stricter) on every application namespace (<a class="xref" href="#ch-20">Chapter 20</a>). Baseline forbids hostPath volumes outright. Allow them only in platform namespaces such as <code>monitoring</code> and <code>kube-system</code>. If an application really needs node-local disk for speed, use a <code>local</code> PersistentVolume (<a class="xref" href="#c18-local-pv"></a>), which at least tells the scheduler where the data lives.</p>
+</aside>
+
+<h2 id="c18-pv-pvc">PersistentVolumes and PersistentVolumeClaims</h2>
+
+<p>Durable storage in Kubernetes is split across two objects so that two different people can each do their own part. A <dfn>PersistentVolume</dfn> (PV) is a cluster-scoped object that represents one real piece of storage: a specific Azure disk, an NFS export, a local SSD. It records the capacity, the access modes, and how to reach the storage. A <dfn>PersistentVolumeClaim</dfn> (PVC) is a namespaced request for storage: "50 GiB, mountable read-write by one node, of class <code>managed-csi-premium</code>". Pods refer only to claims, never to PVs. The application team writes the claim and never needs to know a disk ID. The platform team, or a driver acting for it, supplies the volumes.</p>
+
+<aside class="note analogy">
+<p class="note-t">Think of it like this</p>
+<p>A PV is an apartment. A PVC is a rental application that says "two bedrooms, near the station". Binding is signing the lease: from then on the apartment belongs to that tenant alone, even if it is bigger than they asked for. When the tenant leaves, the reclaim policy says what happens next: demolish the apartment (<code>Delete</code>), or lock it with the furniture inside until the landlord inspects it (<code>Retain</code>). The StorageClass, covered next, is a builder who builds an apartment to order when no existing one fits.</p>
+</aside>
+
+<h3 id="c18-binding">How binding works</h3>
+
+<p>The <dfn>PV controller</dfn>, part of kube-controller-manager, watches claims and volumes and pairs them up. A PV can bind to a claim only if all of these hold:</p>
+
+<ul>
+<li>The <code>storageClassName</code> values are equal. An empty string means "no class", and only matches PVs that also have no class.</li>
+<li>The PV offers every access mode the claim asks for.</li>
+<li>The PV's capacity is at least the requested size. Among candidates the controller picks the smallest that fits.</li>
+<li>The <code>volumeMode</code> values are equal, and the claim's label <code>selector</code>, if any, matches the PV.</li>
+</ul>
+
+<p>Binding is exclusive and two-way: the PV's <code>spec.claimRef</code> points at the claim and the claim's <code>spec.volumeName</code> points at the PV. A 100 GiB PV bound to a 10 GiB claim gives the whole 100 GiB to that claim, and nobody else can use the rest. When no PV matches and no provisioner can create one, the claim stays <code>Pending</code> forever, retrying quietly.</p>
+
+<p>You can also bind on purpose. To bring an existing disk into the cluster, for example one restored from a backup, you create the PV yourself (<dfn>static provisioning</dfn>) and name it in the claim's <code>volumeName</code>:</p>
+
+<pre class="code" data-lang="yaml" data-title="orders-db-restore.yaml" data-hl="9,13,24"><code>apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: orders-db-restore
+spec:
+  capacity:
+    storage: 256Gi
+  accessModes: ["ReadWriteOnce"]
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: managed-csi-premium
+  csi:
+    driver: disk.csi.azure.com
+    volumeHandle: /subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/mc_rg-tidewater-prod_aks-tidewater-prod-weu_westeurope/providers/Microsoft.Compute/disks/orders-db-restore
+    fsType: ext4
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: orders-db-restore
+  namespace: tidewater
+spec:
+  accessModes: ["ReadWriteOnce"]
+  storageClassName: managed-csi-premium
+  volumeName: orders-db-restore
+  resources:
+    requests:
+      storage: 256Gi</code></pre>
+
+<h3 id="c18-pv-lifecycle">The PersistentVolume lifecycle</h3>
+
+<p>A PV moves through a small set of phases, shown in <a class="xref" href="#c18-fig-pv-lifecycle"></a>. A PVC has its own, simpler phases: <code>Pending</code> until it binds, <code>Bound</code> after, and <code>Lost</code> if its PV disappears underneath it.</p>
+
+<figure class="fig" id="c18-fig-pv-lifecycle">
+<div class="fig-frame">
+<svg viewBox="0 0 960 296" role="img" aria-label="State machine of a PersistentVolume: a static PV starts Available and becomes Bound when a claim matches; a dynamic PV is created for a claim and binds at once; deleting the claim makes it Released; the Delete policy removes PV and disk, Retain keeps it Released until an admin clears claimRef, and a failed reclaim marks it Failed.">
+  <rect class="d-store" x="40" y="120" width="136" height="56" rx="8"/>
+  <text class="t-b t-mid" x="108" y="144">Available</text>
+  <text class="t-sm t-mid" x="108" y="162">free, unclaimed</text>
+  <rect class="d-store" x="288" y="120" width="136" height="56" rx="8"/>
+  <text class="t-b t-mid" x="356" y="144">Bound</text>
+  <text class="t-sm t-mid" x="356" y="162">claimRef set</text>
+  <rect class="d-store" x="536" y="120" width="136" height="56" rx="8"/>
+  <text class="t-b t-mid" x="604" y="144">Released</text>
+  <text class="t-sm t-mid" x="604" y="162">data still there</text>
+  <rect class="d-box" x="784" y="120" width="136" height="56" rx="8"/>
+  <text class="t-b t-mid" x="852" y="144">Disk deleted</text>
+  <text class="t-sm t-mid" x="852" y="162">PV object gone</text>
+  <rect class="d-bad" x="784" y="216" width="136" height="56" rx="8"/>
+  <text class="t-b t-mid" x="852" y="240">Failed</text>
+  <text class="t-sm t-mid" x="852" y="258">needs an admin</text>
+
+  <line class="d-ln" x1="108" y1="56" x2="108" y2="116" marker-end="url(#ah)"/>
+  <text class="t-sm" x="120" y="84">admin creates PV</text>
+  <line class="d-ln" x1="356" y1="56" x2="356" y2="116" marker-end="url(#ah)"/>
+  <text class="t-sm" x="368" y="84">provisioner creates PV for a claim</text>
+
+  <line class="d-ln acc" x1="176" y1="148" x2="284" y2="148" marker-end="url(#ah-acc)"/>
+  <text class="t-sm t-mid" x="230" y="138">PVC binds</text>
+  <line class="d-ln acc" x1="424" y1="148" x2="532" y2="148" marker-end="url(#ah-acc)"/>
+  <text class="t-sm t-mid" x="478" y="138">PVC deleted</text>
+  <line class="d-ln" x1="672" y1="148" x2="780" y2="148" marker-end="url(#ah)"/>
+  <text class="t-sm t-mid" x="728" y="138">Delete policy</text>
+  <path class="d-ln dash" d="M576 176 V224 H108 V180" marker-end="url(#ah)"/>
+  <text class="t-sm t-mid" x="342" y="246">Retain: admin removes spec.claimRef</text>
+  <path class="d-ln bad" d="M640 176 V244 H780" marker-end="url(#ah-bad)"/>
+  <text class="t-sm t-bad t-mid" x="712" y="236">reclaim error</text>
+</svg>
+</div>
+<figcaption>Deleting a claim never makes its volume reusable by itself. Under <code>Delete</code> the volume is destroyed. Under <code>Retain</code> it waits in <code>Released</code>, still pointing at the old claim, until a human decides what to do with the data.</figcaption>
+</figure>
+
+<pre class="term"><code>$ kubectl get pv
+NAME                                       CAPACITY   ACCESS MODES   RECLAIM POLICY   STATUS     CLAIM                        STORAGECLASS          VOLUMEATTRIBUTESCLASS   REASON   AGE
+pvc-6f1d2c3a-8e4b-4a7f-9c1e-2b5d8a7f3e90   256Gi      RWO            Retain           Bound      tidewater/data-orders-db-0   orders-db-premium     &lt;unset&gt;                          41d
+pvc-0b9e7a51-3c2d-4f6e-8a1b-9d4c2e7f6a13   20Gi       RWO            Retain           Released   tidewater/data-cache-1       managed-csi-premium   &lt;unset&gt;                          9d</code></pre>
+
+<h3 id="c18-reclaim">Reclaim policies: Delete and Retain</h3>
+
+<p>The <dfn>reclaim policy</dfn>, <code>spec.persistentVolumeReclaimPolicy</code>, decides what happens to a volume after its claim is deleted.</p>
+
+<dl class="kv">
+  <dt>Delete</dt><dd>The PV object and the real storage are both deleted. This is the default for dynamically provisioned volumes, inherited from their StorageClass. It is right for caches and anything you can rebuild.</dd>
+  <dt>Retain</dt><dd>The PV goes to <code>Released</code> and keeps its data and its <code>claimRef</code> to the old claim, so no new claim can bind to it. An admin either deletes it or removes <code>spec.claimRef</code> to make it <code>Available</code> again. This is the default for PVs you create by hand. It is right for anything you cannot afford to lose.</dd>
+  <dt>Recycle</dt><dd>Deprecated. It ran <code>rm -rf</code> on the volume. Do not use it.</dd>
+</dl>
+
+<p>Two finalizers protect volumes from accidents. A claim in use by a Pod carries <code>kubernetes.io/pvc-protection</code>, so deleting it leaves it <code>Terminating</code> until the last Pod using it is gone. A bound PV carries <code>kubernetes.io/pv-protection</code>. Since <span class="ver">v1.33</span> provisioners also put a finalizer on the PVs they create, so a PV deleted before its claim still has its disk cleaned up under <code>Delete</code> instead of leaking it.</p>
+
+<aside class="note gotcha">
+<p class="note-t">Gotcha: deleting a namespace deletes its disks</p>
+<p><code>kubectl delete namespace tidewater-staging</code> deletes every PVC in it, and every PV with policy <code>Delete</code> takes its disk with it. Before any risky operation on a database, switch its live PV to <code>Retain</code>. The policy on an existing PV is mutable: <code>kubectl patch pv pvc-6f1d2c3a-... -p '{"spec":{"persistentVolumeReclaimPolicy":"Retain"}}'</code>.</p>
+</aside>
+
+<h3 id="c18-access-modes">Access modes: what RWO really means</h3>
+
+<p>An <dfn>access mode</dfn> says how many consumers can mount a volume at once. The PV lists the modes the storage supports. The claim lists the modes it needs.</p>
+
+<div class="tbl-wrap">
+<table>
+<thead><tr><th>Mode</th><th>Short</th><th>Meaning</th><th>Typical backing</th></tr></thead>
+<tbody>
+<tr><td><code>ReadWriteOnce</code></td><td>RWO</td><td>Read-write by a single <strong>node</strong>. Several Pods on that node may share it</td><td>Block disks: Azure Disk, EBS, Persistent Disk</td></tr>
+<tr><td><code>ReadOnlyMany</code></td><td>ROX</td><td>Read-only by many nodes</td><td>File shares, disks restored from snapshots for readers</td></tr>
+<tr><td><code>ReadWriteMany</code></td><td>RWX</td><td>Read-write by many nodes at once</td><td>NFS and SMB: Azure Files, EFS, Filestore</td></tr>
+<tr><td><code>ReadWriteOncePod</code></td><td>RWOP</td><td>Read-write by a single <strong>Pod</strong> in the whole cluster <span class="ver">v1.29 stable</span></td><td>Any CSI driver that supports it</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>RWO is the one people get wrong. It means one node, not one Pod. A block disk can be attached to only one VM at a time, so the limit is per machine, and any number of Pods on that machine can mount the volume. If you need a guarantee that exactly one Pod writes, for example to stop two database primaries from opening the same files, ask for RWOP. The scheduler then refuses to place a second Pod that uses the claim, and the kubelet refuses to start one. RWOP works only with CSI volumes. <a class="xref" href="#c18-fig-access-modes"></a> shows the difference.</p>
+
+<figure class="fig" id="c18-fig-access-modes">
+<div class="fig-frame">
+<svg viewBox="0 0 960 344" role="img" aria-label="Three panels. RWO: two Pods on node A share an attached disk, a Pod on node B fails with a Multi-Attach error. RWOP: Pod 1 on node A uses the disk and Pod 2 stays Pending. RWX: Pods on node A and node B both mount the same file share.">
+  <rect class="d-soft" x="16" y="16" width="296" height="312" rx="10"/>
+  <text class="t-b" x="32" y="44">ReadWriteOnce (RWO)</text>
+  <rect class="d-zone" x="32" y="64" width="124" height="128" rx="10"/>
+  <text class="t-cap" x="44" y="84">Node A</text>
+  <rect class="d-pod" x="44" y="96" width="100" height="32" rx="6"/>
+  <text class="t-mid" x="94" y="117">Pod 1</text>
+  <rect class="d-pod" x="44" y="140" width="100" height="32" rx="6"/>
+  <text class="t-mid" x="94" y="161">Pod 2</text>
+  <rect class="d-zone" x="172" y="64" width="124" height="128" rx="10"/>
+  <text class="t-cap" x="184" y="84">Node B</text>
+  <rect class="d-bad" x="184" y="96" width="100" height="32" rx="6"/>
+  <text class="t-mid" x="234" y="117">Pod 3</text>
+  <rect class="d-store" x="32" y="240" width="124" height="48" rx="8"/>
+  <text class="t-mid" x="94" y="269">Azure disk</text>
+  <line class="d-ln acc" x1="94" y1="192" x2="94" y2="236" marker-end="url(#ah-acc)"/>
+  <text class="t-sm" x="102" y="220">attached</text>
+  <path class="d-ln bad dash" d="M234 192 V264 H160" marker-end="url(#ah-bad)"/>
+  <text class="t-sm t-bad t-mid" x="234" y="306">Multi-Attach error</text>
+
+  <rect class="d-soft" x="332" y="16" width="296" height="312" rx="10"/>
+  <text class="t-b" x="348" y="44">ReadWriteOncePod (RWOP)</text>
+  <rect class="d-zone" x="348" y="64" width="124" height="128" rx="10"/>
+  <text class="t-cap" x="360" y="84">Node A</text>
+  <rect class="d-pod" x="360" y="96" width="100" height="32" rx="6"/>
+  <text class="t-mid" x="410" y="117">Pod 1</text>
+  <rect class="d-bad" x="500" y="96" width="112" height="32" rx="6"/>
+  <text class="t-mid" x="556" y="117">Pod 2</text>
+  <text class="t-sm t-bad t-mid" x="556" y="150">Pending</text>
+  <text class="t-xs t-mid" x="556" y="168">claim held by Pod 1</text>
+  <rect class="d-store" x="348" y="240" width="124" height="48" rx="8"/>
+  <text class="t-mid" x="410" y="269">Azure disk</text>
+  <line class="d-ln acc" x1="410" y1="192" x2="410" y2="236" marker-end="url(#ah-acc)"/>
+  <text class="t-sm" x="418" y="220">attached</text>
+
+  <rect class="d-soft" x="648" y="16" width="296" height="312" rx="10"/>
+  <text class="t-b" x="664" y="44">ReadWriteMany (RWX)</text>
+  <rect class="d-zone" x="664" y="64" width="124" height="128" rx="10"/>
+  <text class="t-cap" x="676" y="84">Node A</text>
+  <rect class="d-pod" x="676" y="96" width="100" height="32" rx="6"/>
+  <text class="t-mid" x="726" y="117">Pod 1</text>
+  <rect class="d-zone" x="804" y="64" width="124" height="128" rx="10"/>
+  <text class="t-cap" x="816" y="84">Node B</text>
+  <rect class="d-pod" x="816" y="96" width="100" height="32" rx="6"/>
+  <text class="t-mid" x="866" y="117">Pod 2</text>
+  <rect class="d-store" x="664" y="240" width="264" height="48" rx="8"/>
+  <text class="t-mid" x="796" y="269">file share (NFS or SMB)</text>
+  <line class="d-ln acc" x1="726" y1="192" x2="726" y2="236" marker-end="url(#ah-acc)"/>
+  <line class="d-ln acc" x1="866" y1="192" x2="866" y2="236" marker-end="url(#ah-acc)"/>
+  <text class="t-sm" x="734" y="220">mounted</text>
+  <text class="t-sm" x="874" y="220">mounted</text>
+</svg>
+</div>
+<figcaption>RWO limits a volume to one node, not one Pod. Only RWOP limits it to one Pod, and only a network file system lets several nodes write at once.</figcaption>
+</figure>
+
+<p>Access modes are a matching and placement contract, not a permission system. Once a volume is mounted, Kubernetes does not stop a Pod from writing to a volume claimed as ROX. Use <code>readOnly: true</code> on the <code>volumeMounts</code> entry (or on the <code>persistentVolumeClaim</code> volume source) when you mean read-only.</p>
+
+<aside class="note gotcha">
+<p class="note-t">Gotcha: a Deployment with an RWO claim</p>
+<p>A Deployment with <code>replicas: 2</code> and one RWO claim works by luck while both Pods land on the same node. The first rollout or node drain that puts a Pod on a different node leaves it stuck in <code>ContainerCreating</code> with a <code>Multi-Attach error</code>, and the rollout stalls. Give each replica its own claim with a StatefulSet, use RWX storage, or, for a single replica, set the Deployment strategy to <code>Recreate</code> so the old Pod releases the disk before the new one needs it.</p>
+</aside>
+
+<h3 id="c18-volume-mode">volumeMode: Filesystem or Block</h3>
+
+<p>With the default <code>volumeMode: Filesystem</code>, the driver formats the device on first use (with the <code>fsType</code> from the class, usually ext4 or xfs) and mounts it at the container's <code>mountPath</code>. With <code>volumeMode: Block</code>, the container gets the raw device and nothing is formatted. The container lists the volume under <code>volumeDevices</code> with a <code>devicePath</code> instead of under <code>volumeMounts</code>. Block mode is for software that manages its own on-disk layout, such as Ceph OSDs and some database engines, and for benchmarking a device without a filesystem in the way. Most workloads, including PostgreSQL, want Filesystem.</p>
+
+<aside class="note lab">
+<p class="note-t">Try it: RWO is per node, and Retain keeps data</p>
+<p>kind's default class provisions directories on a node's disk, so every PV it creates is pinned to one node. Create a 1 GiB RWO claim named <code>shared-rwo</code> in class <code>standard</code>, then a Deployment of three <code>busybox:1.37</code> replicas that all mount it. Run <code>kubectl get pods -n tidewater -o wide</code>: all three are <code>Running</code> on the same node, all sharing one RWO volume. Now protect the data and delete the claim:</p>
+<pre class="term"><code>$ PV=$(kubectl get pvc shared-rwo -n tidewater -o jsonpath='{.spec.volumeName}')
+$ kubectl patch pv "$PV" -p '{"spec":{"persistentVolumeReclaimPolicy":"Retain"}}'
+persistentvolume/pvc-3c1e9a7b-52d4-4f0e-b8a6-1d7e2f9c4b05 patched</code></pre>
+<p>Delete the Deployment, then the claim, and check the volume:</p>
+<pre class="term"><code>$ kubectl get pv "$PV" -o jsonpath='{.status.phase}{"\n"}'
+Released
+$ kubectl patch pv "$PV" --type json -p '[{"op":"remove","path":"/spec/claimRef"}]'
+persistentvolume/pvc-3c1e9a7b-52d4-4f0e-b8a6-1d7e2f9c4b05 patched
+$ kubectl get pv "$PV" -o jsonpath='{.status.phase}{"\n"}'
+Available</code></pre>
+<p>Use <code>docker exec</code> on the node to list <code>/var/local-path-provisioner</code> and confirm the directory and its files survived the whole sequence.</p>
+</aside>

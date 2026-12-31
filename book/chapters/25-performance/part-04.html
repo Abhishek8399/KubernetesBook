@@ -1,0 +1,148 @@
+<h2 id="c25-network">Network latency inside the cluster</h2>
+
+<p>Inside one zone a packet from Pod to Pod costs tens to hundreds of microseconds. Networking rarely hurts the median. It hurts the tail through drops and the retries that follow, and the retry timers are brutal: Linux retransmits a lost SYN after 1 second, then 3 seconds after the first attempt; the glibc resolver waits 5 seconds before retrying a DNS query. One dropped packet turns a 2 ms call into a 1,002 ms call. This section walks the in-cluster causes in the order a new connection meets them; the next covers connections that leave the cluster.</p>
+
+<h3 id="c25-dns-latency">DNS: the first hop of every new connection</h3>
+
+<p><a class="xref" href="#ch-14">Chapter 14</a> owns DNS, so here is only the performance summary. Every Pod's <code>/etc/resolv.conf</code> has <code>ndots:5</code> and several search domains, so a name with fewer than five dots, such as <code>api.psp.example.com</code>, is first tried with each search domain appended. With A and AAAA queries for each attempt, one lookup of an external name can cost up to 10 queries, most of them guaranteed NXDOMAIN answers. On a cache miss each one goes to CoreDNS and possibly upstream.</p>
+
+<p>The fixes, in order of value: run NodeLocal DNSCache (a per-node cache on a link-local address such as 169.254.20.10, which also sidesteps the conntrack race behind the classic 5-second DNS timeouts); use fully qualified names with a trailing dot for external hosts (<code>api.psp.example.com.</code>) or lower <code>ndots</code> with <code>dnsConfig</code>; and make clients reuse connections so they resolve rarely. Measure with CoreDNS's <code>coredns_dns_request_duration_seconds</code> histogram and the client-side span for the lookup.</p>
+
+<h3 id="c25-conntrack">conntrack: the table every connection needs</h3>
+
+<p><dfn>conntrack</dfn> is the Linux kernel's connection-tracking table. Every connection that passes through NAT on a node (every Service connection, every SNAT to the outside, every DNS query over UDP) has an entry, which is how reply packets find their way back through the translation. <a class="xref" href="#ch-12">Chapter 12</a> explains the mechanism; the performance facts are these:</p>
+
+<ul>
+<li>The table has a fixed size, <code>net.netfilter.nf_conntrack_max</code>. kube-proxy raises it at startup to the larger of 32,768 × the number of CPUs and 131,072 (<code>conntrack.maxPerCore</code> and <code>conntrack.min</code> in its configuration). A 16-core node gets 524,288 entries.</li>
+<li>Entries outlive connections. kube-proxy sets established TCP entries to expire after 24 hours of idleness and close-wait entries after 1 hour; entries in TIME_WAIT linger for 120 seconds by default.</li>
+<li>When the table is full, the kernel drops the first packet of every new connection and logs <code>nf_conntrack: table full, dropping packet</code>. Existing connections keep working, so the symptom is intermittent connect delays of 1 and 3 seconds, not an outage.</li>
+</ul>
+
+<p>The usual cause is connection churn: a client that opens a new connection per request leaves a TIME_WAIT entry behind each time. At 2,000 requests per second, that is 240,000 entries just from TIME_WAIT. Connection reuse fixes the cause; raising <code>maxPerCore</code> buys headroom.</p>
+
+<aside class="note debug">
+<p class="note-t">Debug it: intermittent 1-second connect delays</p>
+<p><strong>Symptom:</strong> some calls from <code>checkout</code> take just over 1 s or 3 s, with no errors. <strong>Check</strong> the node: <code>kubectl debug node/aks-user-27384910-vmss000002 -it --image=nicolaka/netshoot:v0.13 --profile=sysadmin</code>, then <code>cat /proc/sys/net/netfilter/nf_conntrack_count /proc/sys/net/netfilter/nf_conntrack_max</code>, <code>dmesg | grep conntrack</code> and <code>conntrack -S</code>. <strong>Interpret:</strong> a count at the max plus <code>table full, dropping packet</code> in the kernel log means a full table; a growing <code>drop</code> or <code>insert_failed</code> column in <code>conntrack -S</code> with a count well below the max points at insertion races instead, usually parallel UDP DNS queries. In Prometheus, compare <code>node_nf_conntrack_entries</code> with <code>node_nf_conntrack_entries_limit</code> from node-exporter.</p>
+</aside>
+
+<h3 id="c25-kube-proxy-scale">kube-proxy at thousands of Services</h3>
+
+<p>Service translation happens once per connection: the first packet is matched and rewritten, conntrack remembers the decision, and every later packet follows the conntrack entry. So the cost of kube-proxy's datapath is a per-new-connection cost. How big it is depends on the mode, as <a class="xref" href="#c25-fig-kubeproxy"></a> shows.</p>
+
+<figure class="fig" id="c25-fig-kubeproxy">
+<div class="fig-frame">
+<svg viewBox="0 0 960 456" role="img" aria-label="Left: in iptables mode the first packet of a connection is compared against the KUBE-SERVICES rules one by one until rule 4,812 matches, then jumps to a service chain and an endpoint chain that performs DNAT. Right: in nftables mode one hashed lookup in the service-ips verdict map finds the service chain directly.">
+  <!-- left panel -->
+  <rect class="d-soft" x="16" y="16" width="448" height="424" rx="10"/>
+  <text class="t-h" x="36" y="46">iptables mode</text>
+  <text class="t-sm" x="36" y="66">KUBE-SERVICES: one rule per Service port</text>
+  <rect class="d-box" x="40" y="84" width="280" height="40" rx="8"/>
+  <text class="t-mono t-mid" x="180" y="109">SYN to 10.0.142.17:9090</text>
+  <line class="d-ln" x1="180" y1="124" x2="180" y2="140" marker-end="url(#ah)"/>
+  <rect class="d-box" x="40" y="144" width="280" height="32" rx="6"/>
+  <text class="t-mono t-mid" x="180" y="165">1: 10.0.0.10:53   no</text>
+  <rect class="d-box" x="40" y="184" width="280" height="32" rx="6"/>
+  <text class="t-mono t-mid" x="180" y="205">2: 10.0.12.4:443  no</text>
+  <text class="t-sm t-mid" x="180" y="241">… 4,809 more rules, each compared …</text>
+  <rect class="d-cp" x="40" y="256" width="280" height="32" rx="6"/>
+  <text class="t-mono t-mid t-acc" x="180" y="277">4,812: 10.0.142.17:9090</text>
+  <path class="d-ln bad" d="M332 144 H344 V288 H332"/>
+  <text class="t-sm t-bad" x="356" y="196">O(n) checks</text>
+  <text class="t-sm t-bad" x="356" y="214">per new</text>
+  <text class="t-sm t-bad" x="356" y="232">connection</text>
+  <line class="d-ln acc" x1="180" y1="288" x2="180" y2="308" marker-end="url(#ah-acc)"/>
+  <rect class="d-net" x="40" y="312" width="280" height="40" rx="8"/>
+  <text class="t-mono t-mid" x="180" y="337">KUBE-SVC-…</text>
+  <text class="t-sm" x="336" y="337">random, p = 1/3</text>
+  <line class="d-ln acc" x1="180" y1="352" x2="180" y2="372" marker-end="url(#ah-acc)"/>
+  <rect class="d-net" x="40" y="376" width="280" height="40" rx="8"/>
+  <text class="t-mono t-mid" x="180" y="401">DNAT 10.244.2.31:9090</text>
+  <text class="t-sm" x="336" y="401">KUBE-SEP-…</text>
+
+  <!-- right panel -->
+  <rect class="d-soft" x="496" y="16" width="448" height="424" rx="10"/>
+  <text class="t-h" x="516" y="46">nftables mode</text>
+  <text class="t-sm" x="516" y="66">one hashed lookup in a verdict map</text>
+  <rect class="d-box" x="520" y="84" width="400" height="40" rx="8"/>
+  <text class="t-mono t-mid" x="720" y="109">SYN to 10.0.142.17:9090</text>
+  <line class="d-ln acc" x1="720" y1="124" x2="720" y2="140" marker-end="url(#ah-acc)"/>
+  <rect class="d-net" x="520" y="144" width="400" height="152" rx="8"/>
+  <text class="t-b" x="540" y="170">map service-ips</text>
+  <text class="t-mono" x="540" y="198">10.0.0.10 . udp . 53 : goto svc-dns</text>
+  <text class="t-mono" x="540" y="224">10.0.12.4 . tcp . 443 : goto svc-web</text>
+  <text class="t-mono t-acc" x="540" y="250">10.0.142.17 . tcp . 9090 : goto svc-pay</text>
+  <text class="t-sm" x="540" y="278">… 10,000 entries, one hash lookup</text>
+  <line class="d-ln acc" x1="720" y1="296" x2="720" y2="312" marker-end="url(#ah-acc)"/>
+  <rect class="d-net" x="520" y="316" width="400" height="40" rx="8"/>
+  <text class="t-mono t-mid" x="720" y="341">svc-pay: numgen random mod 3</text>
+  <line class="d-ln acc" x1="720" y1="356" x2="720" y2="372" marker-end="url(#ah-acc)"/>
+  <rect class="d-net" x="520" y="376" width="400" height="40" rx="8"/>
+  <text class="t-mono t-mid" x="720" y="401">endpoint chain: DNAT 10.244.2.31:9090</text>
+</svg>
+</div>
+<figcaption>Only the first packet of each connection takes this path; conntrack handles the rest. In iptables mode that first packet walks a list whose length grows with the number of Services, and every endpoint change rewrites large rule sets. nftables finds the Service in one map lookup and applies changes as small transactions.</figcaption>
+</figure>
+
+<p>In <strong>iptables mode</strong> the nat table's <code>KUBE-SERVICES</code> chain holds one rule per Service port, matched in order. With 10,000 Services, a new connection to a Service near the end of the list evaluates thousands of rules before it is translated: a few hundred microseconds of extra first-packet latency, plus CPU on every node for every new connection. The larger cost is control-plane-side: every change to any Service or endpoint makes kube-proxy recompute and reload rules. Modern kube-proxy writes only the chains that changed and rate-limits syncs (<code>minSyncPeriod</code>, 1 s by default), but in big clusters a sync can still take seconds. During that time rules point at old endpoints, which during a large rollout means connections to Pods that are already gone.</p>
+
+<p><strong>nftables mode</strong> <span class="ver">v1.33 stable</span> keeps Services in a verdict map keyed by destination IP, protocol and port, so lookup cost barely changes with the number of Services, and updates are incremental. It needs kernel 5.13 or later. <strong>IPVS mode</strong> also uses hash tables but is deprecated <span class="ver">v1.35 deprecated</span> and SIG Network plans to remove it in v1.40; IPVS users should move to nftables. <strong>eBPF datapaths</strong> such as Cilium's kube-proxy replacement translate Service addresses with BPF hash maps, often at the socket's <code>connect()</code> call so that per-packet NAT is avoided entirely (<a class="xref" href="#ch-12">Chapter 12</a>).</p>
+
+<div class="tbl-wrap">
+<table>
+<thead><tr><th>Datapath</th><th>Service lookup on a new connection</th><th>Applying endpoint changes</th><th>Status</th></tr></thead>
+<tbody>
+<tr><td>iptables</td><td>Linear walk of <code>KUBE-SERVICES</code></td><td>Recompute and restore changed chains; seconds at large scale</td><td>Default in many distributions</td></tr>
+<tr><td>nftables</td><td>One verdict-map lookup</td><td>Small incremental transactions</td><td>Stable since v1.33; kernel 5.13+</td></tr>
+<tr><td>IPVS</td><td>Hash lookup in the kernel load balancer</td><td>Incremental</td><td>Deprecated in v1.35; removal planned for v1.40</td></tr>
+<tr><td>eBPF (for example Cilium)</td><td>BPF map lookup, often at <code>connect()</code></td><td>Map updates</td><td>Depends on the CNI; replaces kube-proxy</td></tr>
+</tbody>
+</table>
+</div>
+
+<aside class="note cloud">
+<p class="note-t">On AKS, EKS and GKE</p>
+<p>AKS clusters that use Azure CNI Powered by Cilium run without kube-proxy; Service translation is done by Cilium's eBPF programs. GKE Dataplane V2 is also eBPF-based. EKS uses kube-proxy with the AWS VPC CNI by default. Check what your cluster runs before tuning: <code>kubectl get ds -n kube-system</code> shows whether a <code>kube-proxy</code> DaemonSet exists, and its ConfigMap shows the mode.</p>
+</aside>
+
+<aside class="note lab">
+<p class="note-t">Try it: watch iptables grow with Services</p>
+<p>The <code>codex</code> kind cluster runs kube-proxy in iptables mode. Count the Service rules on a worker, add 200 Services, and count again.</p>
+<pre class="term"><code>$ docker exec codex-worker iptables-save -t nat | grep -c '^-A KUBE-SERVICES'
+12
+$ kubectl create deployment web --image=nginx:1.27 --replicas=2 -n tidewater
+deployment.apps/web created
+$ for i in $(seq 1 200); do kubectl expose deployment web --name=load-$i --port=80 -n tidewater &gt;/dev/null; done
+$ docker exec codex-worker iptables-save -t nat | grep -c '^-A KUBE-SERVICES'
+212
+$ docker exec codex-worker sh -c 'iptables-save -t nat | wc -l'</code></pre>
+<p>Each Service adds a rule to <code>KUBE-SERVICES</code> and its own <code>KUBE-SVC-</code> and <code>KUBE-SEP-</code> chains, so the total line count grows several times faster than the Service count. Your baseline count will differ slightly. Clean up with <code>kubectl delete svc -n tidewater -l app=web</code> and <code>kubectl delete deployment web -n tidewater</code>.</p>
+</aside>
+
+<h3 id="c25-cross-zone">Cross-zone hops</h3>
+
+<p>Tidewater's production cluster spans three availability zones. A request that crosses zones pays extra latency (Azure targets under 2 ms round trip between zones in a region, compared with well under a millisecond inside one) and, on some clouds, money: AWS bills cross-zone traffic at $0.01 per GB in each direction and Google Cloud also bills inter-zone traffic, while Azure stopped charging for data transfer between availability zones in 2024. A chatty call chain (gateway to <code>checkout</code> to <code>payments</code> to <code>cache</code>) that crosses zones at each hop adds several milliseconds per request.</p>
+
+<p>By default a Service spreads connections across all ready endpoints, so with Pods in three zones, two thirds of connections leave the caller's zone. <code>spec.trafficDistribution</code> changes that. <code>PreferSameZone</code> <span class="ver">v1.35 stable</span> (and its older alias <code>PreferClose</code>, stable since v1.33) tells kube-proxy or the eBPF datapath to prefer endpoints in the client's zone and fall back to others only when the zone has none; <code>PreferSameNode</code> prefers endpoints on the same node.</p>
+
+<pre class="code" data-lang="yaml" data-title="catalog-service.yaml" data-hl="13"><code>apiVersion: v1
+kind: Service
+metadata:
+  name: catalog
+  namespace: tidewater
+spec:
+  selector:
+    app: catalog
+  ports:
+    - name: http
+      port: 80
+      targetPort: 8080
+  trafficDistribution: PreferSameZone</code></pre>
+
+<aside class="note gotcha">
+<p class="note-t">Gotcha: zone-local routing has no overload protection</p>
+<p><code>trafficDistribution</code> does not compare load with capacity. If zone 2 receives 50% of the gateway traffic but runs only 2 of 9 <code>catalog</code> Pods, those two Pods take half the load and saturate. Spread replicas evenly with topology spread constraints (<a class="xref" href="#ch-11">Chapter 11</a>) before enabling it, and keep per-zone capacity for a zone's share of traffic. The older topology-aware hints (<code>service.kubernetes.io/topology-mode: Auto</code>) do weigh zones by allocatable CPU and fall back when the split is too uneven, at the cost of being harder to predict.</p>
+</aside>
+
+<h3 id="c25-mtu">MTU and fragmentation</h3>
+
+<p>Overlay networks wrap each packet in an outer header (VXLAN adds 50 bytes), so the Pod MTU must be smaller than the node MTU. When it is not, or when a firewall drops the ICMP messages that path-MTU discovery relies on, small packets pass and large ones vanish: TLS handshakes with big certificate chains hang, large responses stall, and connections time out after their payload grows. Fragmentation is a performance problem even when it works, and some devices refuse fragments entirely; Azure Load Balancer drops fragmented packets on its outbound SNAT path. <a class="xref" href="#ch-12">Chapter 12</a> owns MTU planning and the diagnostic (<code>ping -M do -s 1422</code> style probes); for performance, the rule is to verify the effective MTU end to end whenever you change CNI, add a VPN or peering, or put a firewall in the path.</p>

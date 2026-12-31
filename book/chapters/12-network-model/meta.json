@@ -1,0 +1,11 @@
+{
+  "lede": "Every Pod gets its own IP address and can reach every other Pod without NAT. This chapter shows how namespaces, veth pairs, routes, tunnels and eBPF make that promise true on every node, and what breaks when they do not.",
+  "learn": [
+    "Name the four networking problems and the three rules every network plugin must satisfy",
+    "Trace a packet from Pod to Pod on one node and across nodes with ip and tcpdump",
+    "Explain what a CNI plugin does on ADD and DEL, and where its configuration lives",
+    "Choose between overlay, native routing and VPC-native networking, including the Azure CNI modes",
+    "Plan Pod, Service and node address ranges so you never run out of IPs",
+    "Diagnose MTU black holes, CNI failures and SNAT exhaustion from first principles"
+  ]
+}

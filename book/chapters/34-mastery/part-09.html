@@ -1,0 +1,146 @@
+<h2 id="c34-final-walk">How the pieces fit: one last walk through the system</h2>
+
+<p>The book took Kubernetes apart one mechanism at a time. To finish, put it back together. Follow one change and one request through Tidewater's production platform, and notice that every hop is something you can now explain, operate and debug. <a class="xref" href="#c34-fig-end-to-end"></a> is the map; the chapter numbers in each box say where each hop is explained in full.</p>
+
+<figure class="fig" id="c34-fig-end-to-end">
+<div class="fig-frame">
+<svg viewBox="0 0 960 408" role="img" aria-label="Top lane: a change flows from git commit through CI, the registry, the GitOps repo, Argo CD and the API server, then through admission, etcd, controllers, the scheduler and the kubelet to an EndpointSlice update. Bottom lane: a request flows from the customer through Front Door and the gateway to the checkout Pod, the payments Pod and out to the payment provider. A dashed line shows the new Pods joining the request path.">
+  <rect class="d-zone" x="16" y="16" width="928" height="212" rx="10"/>
+  <text class="t-cap t-end" x="924" y="40">1 · a change ships</text>
+  <!-- row 1 -->
+  <rect class="d-box" x="36" y="56" width="128" height="56" rx="8"/>
+  <text class="t-b t-mid" x="100" y="80">git commit</text>
+  <text class="t-xs t-mid" x="100" y="98">Ch 27</text>
+  <rect class="d-box" x="188" y="56" width="128" height="56" rx="8"/>
+  <text class="t-b t-mid" x="252" y="80">CI pipeline</text>
+  <text class="t-xs t-mid" x="252" y="98">Ch 2, 21</text>
+  <rect class="d-store" x="340" y="56" width="128" height="56" rx="8"/>
+  <text class="t-b t-mid" x="404" y="80">registry</text>
+  <text class="t-xs t-mid" x="404" y="98">Ch 2, 21</text>
+  <rect class="d-box" x="492" y="56" width="128" height="56" rx="8"/>
+  <text class="t-b t-mid" x="556" y="80">GitOps repo</text>
+  <text class="t-xs t-mid" x="556" y="98">Ch 27</text>
+  <rect class="d-cp" x="644" y="56" width="128" height="56" rx="8"/>
+  <text class="t-b t-mid" x="708" y="80">Argo CD sync</text>
+  <text class="t-xs t-mid" x="708" y="98">Ch 27</text>
+  <rect class="d-cp" x="796" y="56" width="128" height="56" rx="8"/>
+  <text class="t-b t-mid" x="860" y="80">API server</text>
+  <text class="t-xs t-mid" x="860" y="98">Ch 3, 19</text>
+  <line class="d-ln" x1="164" y1="84" x2="184" y2="84" marker-end="url(#ah)"/>
+  <line class="d-ln" x1="316" y1="84" x2="336" y2="84" marker-end="url(#ah)"/>
+  <line class="d-ln" x1="468" y1="84" x2="488" y2="84" marker-end="url(#ah)"/>
+  <line class="d-ln" x1="620" y1="84" x2="640" y2="84" marker-end="url(#ah)"/>
+  <line class="d-ln" x1="772" y1="84" x2="792" y2="84" marker-end="url(#ah)"/>
+  <line class="d-ln" x1="860" y1="112" x2="860" y2="148" marker-end="url(#ah)"/>
+  <!-- row 2, right to left -->
+  <rect class="d-cp" x="796" y="152" width="128" height="56" rx="8"/>
+  <text class="t-b t-mid" x="860" y="176">admission</text>
+  <text class="t-xs t-mid" x="860" y="194">Ch 20</text>
+  <rect class="d-store" x="644" y="152" width="128" height="56" rx="8"/>
+  <text class="t-b t-mid" x="708" y="176">etcd</text>
+  <text class="t-xs t-mid" x="708" y="194">Ch 3, 26</text>
+  <rect class="d-cp" x="492" y="152" width="128" height="56" rx="8"/>
+  <text class="t-b t-mid" x="556" y="176">controllers</text>
+  <text class="t-xs t-mid" x="556" y="194">Ch 7, 23</text>
+  <rect class="d-cp" x="340" y="152" width="128" height="56" rx="8"/>
+  <text class="t-b t-mid" x="404" y="176">scheduler</text>
+  <text class="t-xs t-mid" x="404" y="194">Ch 11</text>
+  <rect class="d-box" x="188" y="152" width="128" height="56" rx="8"/>
+  <text class="t-b t-mid" x="252" y="176">kubelet · CNI</text>
+  <text class="t-xs t-mid" x="252" y="194">Ch 6, 9, 12</text>
+  <rect class="d-net" x="36" y="152" width="128" height="56" rx="8"/>
+  <text class="t-b t-mid" x="100" y="176">EndpointSlice</text>
+  <text class="t-xs t-mid" x="100" y="194">Ch 6, 13</text>
+  <line class="d-ln" x1="796" y1="180" x2="776" y2="180" marker-end="url(#ah)"/>
+  <line class="d-ln" x1="644" y1="180" x2="624" y2="180" marker-end="url(#ah)"/>
+  <line class="d-ln" x1="492" y1="180" x2="472" y2="180" marker-end="url(#ah)"/>
+  <line class="d-ln" x1="340" y1="180" x2="320" y2="180" marker-end="url(#ah)"/>
+  <line class="d-ln" x1="188" y1="180" x2="168" y2="180" marker-end="url(#ah)"/>
+
+  <!-- connector -->
+  <path class="d-ln sig dash" d="M100 208 V252 H556 V312" marker-end="url(#ah-sig)"/>
+
+  <!-- lane 2 -->
+  <rect class="d-zone" x="16" y="276" width="928" height="116" rx="10"/>
+  <text class="t-cap t-end" x="924" y="300">2 · a request is served</text>
+  <rect class="d-box" x="36" y="316" width="128" height="56" rx="8"/>
+  <text class="t-b t-mid" x="100" y="340">customer</text>
+  <text class="t-xs t-mid" x="100" y="358">DNS · Ch 14</text>
+  <rect class="d-net" x="188" y="316" width="128" height="56" rx="8"/>
+  <text class="t-b t-mid" x="252" y="340">Front Door</text>
+  <text class="t-xs t-mid" x="252" y="358">Ch 15</text>
+  <rect class="d-net" x="340" y="316" width="128" height="56" rx="8"/>
+  <text class="t-b t-mid" x="404" y="340">Gateway</text>
+  <text class="t-xs t-mid" x="404" y="358">Ch 15</text>
+  <rect class="d-pod" x="492" y="316" width="128" height="56" rx="8"/>
+  <text class="t-b t-mid" x="556" y="340">checkout Pod</text>
+  <text class="t-xs t-mid" x="556" y="358">Ch 10, 13, 23</text>
+  <rect class="d-pod" x="644" y="316" width="128" height="56" rx="8"/>
+  <text class="t-b t-mid" x="708" y="340">payments Pod</text>
+  <text class="t-xs t-mid" x="708" y="358">Ch 14, 16</text>
+  <rect class="d-box" x="796" y="316" width="128" height="56" rx="8"/>
+  <text class="t-b t-mid" x="860" y="340">PSP via egress</text>
+  <text class="t-xs t-mid" x="860" y="358">Ch 12, 25</text>
+  <line class="d-ln acc" x1="164" y1="344" x2="184" y2="344" marker-end="url(#ah-acc)"/>
+  <line class="d-ln acc" x1="316" y1="344" x2="336" y2="344" marker-end="url(#ah-acc)"/>
+  <line class="d-ln acc" x1="468" y1="344" x2="488" y2="344" marker-end="url(#ah-acc)"/>
+  <line class="d-ln acc" x1="620" y1="344" x2="640" y2="344" marker-end="url(#ah-acc)"/>
+  <line class="d-ln acc" x1="772" y1="344" x2="792" y2="344" marker-end="url(#ah-acc)"/>
+</svg>
+</div>
+<figcaption>A change and a request never meet directly. The change ends by updating an EndpointSlice; the request path reads that slice. Every arrow in the top lane is a component reading or writing the API, and every arrow in the bottom lane is a packet.</figcaption>
+</figure>
+
+<h3 id="c34-walk-change">The change</h3>
+
+<p>At 14:05 a developer merges a fix to <code>checkout</code>. CI builds a multi-stage image on a distroless base, scans it, generates an SBOM, signs it and pushes it to the private registry by digest, then commits the new digest to the environment repository. No pipeline holds a cluster credential. Argo CD notices the commit and applies the Rollout to the API server using its own ServiceAccount. The API server authenticates the token, RBAC authorizes it, mutating admission injects defaults, a ValidatingAdmissionPolicy confirms requests and probes, and Kyverno verifies the image signature. The object is written to etcd once a Raft majority of members has it on disk.</p>
+
+<p>Controllers take over. The Rollout controller creates a new ReplicaSet for the canary; the ReplicaSet controller creates a Pod, which Pod Security admission checks against the restricted profile. The scheduler filters nodes by requests, taints and the zone spread constraint, scores the rest, and binds the Pod to a node in zone 2. The kubelet there sees the binding, pulls the image, creates the sandbox through CRI; Cilium assigns an IP from the overlay range; the Secrets Store CSI driver mounts Key Vault secrets using the Pod's workload identity. The startup probe passes, then readiness, and the EndpointSlice controller adds the Pod. Cilium updates its eBPF service maps on every node. Prometheus starts scraping the Pod; the canary analysis compares its error rate and latency with the stable version for ten minutes, shifts more traffic, and finally completes the rollout. Old Pods receive SIGTERM after their preStop sleep, drain their connections and exit well inside their grace period.</p>
+
+<h3 id="c34-walk-request">The request</h3>
+
+<p>A customer in Rotterdam taps "Pay". Public DNS resolves Tidewater's name to Azure Front Door, which terminates TLS, runs WAF rules and forwards to Application Gateway for Containers, whose HTTPRoute sends <code>/api/checkout</code> to a <code>checkout</code> Pod. That Pod resolves <code>payments.tidewater-prod.svc.cluster.local.</code> through CoreDNS, with a trailing dot so no search-list expansion happens, and connects to the Service's ClusterIP; the eBPF datapath picks a ready endpoint, preferring one in the same zone. A NetworkPolicy allows exactly this flow and nothing else into <code>payments</code>. The payments Pod calls the payment provider: the packet leaves the node, is routed to Azure Firewall, matches the FQDN allowlist and leaves from one of several public IPs with plenty of SNAT ports. The order is written to PostgreSQL over a private endpoint. Every hop adds a span to the trace, and the request completes in 180 ms.</p>
+
+<p>And when something breaks, as it will, you have the method from <a class="xref" href="#ch-30">Chapter 30</a>: define the symptom, scope it, walk the layers, change one thing at a time. You also have something more valuable than any single command: a model of the whole system precise enough to predict what a failure will look like before you see it. That ability to predict is what mastery means. Keep building, keep breaking things in the lab, keep reading the deprecations, and keep asking "what happens when this fails?" of every design you see.</p>
+
+<div class="recap">
+<p class="note-t">Chapter recap</p>
+<ul>
+<li>Production-ready is a set of behaviours: correctly specified, survives failure, secure, observable, operable and affordable.</li>
+<li>Every checklist item needs a reason; a rule you understand can be adapted, a rule you only obey cannot.</li>
+<li>Push static rules into templates, CI and admission; live rules, such as a PDB matching its Pods, need runtime audits and alerts.</li>
+<li>Roll out admission policies in Audit, then Warn, then Deny.</li>
+<li>Most outages come from a short list of anti-patterns: missing requests, dependency checks in liveness, mutable tags, PDBs that block or protect nothing, soft spreading, webhooks that fail closed on <code>kube-system</code>.</li>
+<li>Review designs by walking them: a request, a failure, a change, an attacker and the bill.</li>
+<li>Record decisions as ADRs so the reasoning survives the people who made it.</li>
+<li>A small platform team should prefer managed components and self-run only what buys something specific.</li>
+<li>Tidewater's AKS design uses Azure CNI Overlay with Cilium, Gateway API through Application Gateway for Containers, firewall egress, Entra ID with no local accounts, workload identity, GitOps and a managed database.</li>
+<li>The certification exams are performance-based; generate YAML imperatively, verify every task, and triage by time and weight.</li>
+<li>Alpha features can vanish; beta features are usually on but new beta APIs are off; GA APIs are never removed within v1.</li>
+<li>Watch <code>apiserver_requested_deprecated_apis</code> and read the deprecations post every release.</li>
+</ul>
+</div>
+
+<div class="quiz">
+<p class="note-t">Check yourself</p>
+<details><summary>A readiness review shows every Deployment has a PDB, yet a node upgrade took a service down. What do you check first?</summary><p>Whether each PDB selects any Pods: <code>kubectl describe pdb</code> for <code>Total: 0</code> and a <code>NoPods</code> event, or the <code>expectedPods</code> status field. A budget whose selector misses the Pods is ignored by the Eviction API. Then check whether the replicas were spread across nodes at all.</p></details>
+<details><summary>Why can a ValidatingAdmissionPolicy enforce "every container has requests" but not "every Deployment has a matching PDB"?</summary><p>The first is a property of one object, visible in the admission request. The second relates two independent objects created at different times; admission sees only the object being written (plus optional parameters), so the check belongs in a runtime audit or an alert on cluster state.</p></details>
+<details><summary>Your GitOps repo sets <code>replicas: 3</code> on a Deployment that an HPA has scaled to 12. What happens on the next sync, and what is the fix?</summary><p>The sync resets replicas to 3, causing a sudden capacity drop until the HPA scales back up. Remove the <code>replicas</code> field from Deployments that an HPA manages.</p></details>
+<details><summary>An architect proposes a validating webhook with <code>failurePolicy: Fail</code> on all namespaces to enforce image signatures. What do you ask?</summary><p>What happens when the webhook is down: can its own Pods be recreated, are <code>kube-system</code> and the webhook's namespace excluded, how many replicas and is there a PDB, what is the timeout? Suggest moving simple rules to ValidatingAdmissionPolicy and scoping the webhook to application namespaces.</p></details>
+<details><summary>Why did Tidewater choose Azure CNI Overlay over flat Azure CNI addressing?</summary><p>With Overlay, Pod IPs come from a private range that does not consume VNet addresses, so node subnets only need room for nodes and surge nodes. That removes the IP exhaustion that blocked scale-out in Chapter 33. Flat addressing is only needed when outside systems must reach Pod IPs directly.</p></details>
+<details><summary>During an exam you are eight minutes into a troubleshooting task worth 4% and see no fix yet. What do you do?</summary><p>Write a note of what you found, flag it and move on. Bank the quick tasks first, then return to flagged tasks in order of weight in the second pass.</p></details>
+<details><summary>A field you set from the docs disappears when you read the object back. How do you find out why?</summary><p>Check whether its feature gate is enabled with <code>kubectl get --raw /metrics | grep kubernetes_feature_enabled</code>. The API server drops fields belonging to disabled features. On a managed cluster you may not be able to enable alpha gates at all.</p></details>
+<details><summary>Your cluster will move to a new minor version next month. Name two checks that show whether anything will break.</summary><p>The <code>apiserver_requested_deprecated_apis</code> metric for APIs removed in the target release, and a removed-API scan of manifests, Helm releases and charts in Git. Then read the release's urgent upgrade notes and deprecations post.</p></details>
+</div>
+
+<div class="deeper">
+<p class="note-t">Go deeper</p>
+<ul>
+<li><a href="https://kubernetes.io/docs/setup/production-environment/">Kubernetes docs: Production environment</a></li>
+<li><a href="https://kubernetes.io/docs/reference/using-api/deprecation-policy/">Kubernetes deprecation policy</a></li>
+<li><a href="https://kubernetes.io/docs/reference/command-line-tools-reference/feature-gates/">Feature gates reference</a></li>
+<li><a href="https://github.com/kubernetes/enhancements">Kubernetes Enhancement Proposals (KEPs)</a></li>
+<li><a href="https://learn.microsoft.com/azure/aks/">Azure Kubernetes Service documentation</a></li>
+<li><a href="https://training.linuxfoundation.org/certification/certified-kubernetes-administrator-cka/">Linux Foundation: Certified Kubernetes Administrator (CKA)</a></li>
+</ul>
+</div>

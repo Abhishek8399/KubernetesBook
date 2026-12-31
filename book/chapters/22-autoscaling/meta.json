@@ -1,0 +1,11 @@
+{
+  "lede": "Autoscaling is a chain of control loops: one adds Pods, one resizes them, one buys nodes. Each has its own signal, delay and failure mode. Learn the maths and the timelines, and a traffic spike stops being a gamble.",
+  "learn": [
+    "Explain how Pod, resource and node autoscalers interact through requests and the scheduler",
+    "Compute what an HPA will do from its metrics, tolerance and behavior settings",
+    "Configure VPA, Cluster Autoscaler, Karpenter and KEDA for the right workloads",
+    "Diagnose an HPA showing &lt;unknown&gt;, Pending Pods that never trigger scale-up and nodes that never scale down",
+    "Build an end-to-end scale-up timeline and shorten it with headroom and placeholder Pods",
+    "Plan capacity and cost with spot nodes, consolidation and scale-down schedules"
+  ]
+}

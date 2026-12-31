@@ -1,0 +1,12 @@
+{
+  "lede": "A replacement container loses its writable layer, and many disks are tied to a single zone. This chapter covers how Kubernetes gives your data a life of its own, from emptyDir to CSI drivers to snapshots, and what to do when a volume will not attach.",
+  "learn": [
+    "Choose the right volume type for scratch space, configuration, node access and durable data",
+    "Explain how PVs, PVCs and StorageClasses bind, and what RWO, RWX and RWOP really guarantee",
+    "Trace a CSI volume from PVC creation through CreateVolume, attach, NodeStage and NodePublish",
+    "Design StatefulSet storage that survives node and zone failures on AKS, EKS and GKE",
+    "Size volumes for IOPS, throughput and latency, including VM-level caps and burst credits",
+    "Back up and restore volumes with snapshots and Velero",
+    "Debug Pending claims, Multi-Attach errors, mount timeouts and stuck detaches after node failure"
+  ]
+}

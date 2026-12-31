@@ -1,0 +1,12 @@
+{
+  "lede": "Twenty-five playbooks for the failures that hide between Pods and beneath them: packets that vanish, names that never resolve, disks that will not move, certificates that expire and a control plane that says no. Each one goes from the exact error to the hop that caused it.",
+  "learn": [
+    "Find the hop that generated an error before touching the app that reported it",
+    "Tell connection refused from timeout and read what each one proves",
+    "Diagnose DNS stalls, NXDOMAIN storms and CoreDNS loops from the Pod outward",
+    "Fix 502, 503, 504 and 404 errors at gateways and cloud load balancers",
+    "Recover volumes stuck by Multi-Attach errors, slow mounts and full disks without corrupting data",
+    "Unblock a cluster held hostage by a webhook, APF throttling, a full etcd or a stuck namespace",
+    "Decode every kind of forbidden error and renew expiring control plane certificates"
+  ]
+}

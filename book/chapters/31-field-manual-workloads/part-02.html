@@ -1,0 +1,215 @@
+<h2 id="c31-pending">Pending: Pods that never get a node</h2>
+
+<p>A Pod is <code>Pending</code> from the moment it is created until all its containers have been started at least once, so <code>Pending</code> covers image pulls too. The playbooks in this section deal with the first and most common half: the Pod has no node at all. You recognise it by <code>&lt;none&gt;</code> in the <code>NODE</code> column of <code>kubectl get pod -o wide</code>, and by a <code>PodScheduled</code> condition whose status is <code>False</code>. Something stopped the scheduler from finding a home for it, and the scheduler always says what.</p>
+
+<h3 id="c31-reading-failedscheduling">Reading the scheduler's message</h3>
+
+<p>Each time the scheduler fails to place a Pod it records a <code>FailedScheduling</code> event and copies the same text into the <code>PodScheduled</code> condition. The message has a precise structure, and once you can read it, most Pending problems take a minute to solve. For every node, the scheduler runs its <dfn>filter plugins</dfn> (the checks that decide whether a node can run the Pod) in a fixed order: <code>NodeUnschedulable</code>, <code>TaintToleration</code>, <code>NodeAffinity</code>, <code>NodePorts</code>, <code>NodeResourcesFit</code>, the volume plugins, <code>PodTopologySpread</code> and <code>InterPodAffinity</code>. The first plugin that rejects a node stops the evaluation for that node, and that plugin's reason is the one counted. <a class="xref" href="#c31-fig-sched-message"></a> walks a four-node kind cluster through the filters.</p>
+
+<figure class="fig" id="c31-fig-sched-message">
+<div class="fig-frame">
+<svg viewBox="0 0 960 468" role="img" aria-label="Four nodes pass through four filter plugins in order. The control-plane node is rejected by TaintToleration, two workers are rejected by NodeResourcesFit for insufficient CPU, and the third worker passes resources but is rejected by PodTopologySpread. Later plugins never run for a rejected node. The resulting message lists one count per rejection reason.">
+  <text class="t-b" x="24" y="28">Pod requests cpu: 2, topology spread maxSkew 1 per node</text>
+
+  <!-- column headers -->
+  <text class="t-sm t-mono t-mid" x="330" y="56">TaintToleration</text>
+  <text class="t-sm t-mono t-mid" x="490" y="56">NodeAffinity</text>
+  <text class="t-sm t-mono t-mid" x="650" y="56">NodeResourcesFit</text>
+  <text class="t-sm t-mono t-mid" x="810" y="56">PodTopologySpread</text>
+
+  <!-- row 1: control plane -->
+  <rect class="d-box" x="24" y="72" width="200" height="40" rx="6"/>
+  <text class="t-mono t-mid" x="124" y="97">codex-control-plane</text>
+  <line class="d-ln acc" x1="224" y1="92" x2="258" y2="92" marker-end="url(#ah-acc)"/>
+  <rect class="d-bad" x="262" y="76" width="136" height="32" rx="6"/>
+  <text class="t-sm t-mid" x="330" y="96">untolerated taint</text>
+  <g class="d-step bad"><circle cx="414" cy="92" r="10"/><text x="414" y="96">A</text></g>
+  <text class="t-xs t-mid" x="490" y="96">not run</text>
+  <text class="t-xs t-mid" x="650" y="96">not run</text>
+  <text class="t-xs t-mid" x="810" y="96">not run</text>
+
+  <!-- row 2: worker -->
+  <rect class="d-box" x="24" y="128" width="200" height="40" rx="6"/>
+  <text class="t-mono t-mid" x="124" y="153">codex-worker</text>
+  <line class="d-ln acc" x1="224" y1="148" x2="578" y2="148" marker-end="url(#ah-acc)"/>
+  <circle class="d-acc-fill" cx="330" cy="148" r="6"/>
+  <circle class="d-acc-fill" cx="490" cy="148" r="6"/>
+  <rect class="d-bad" x="582" y="132" width="136" height="32" rx="6"/>
+  <text class="t-sm t-mid" x="650" y="152">Insufficient cpu</text>
+  <g class="d-step bad"><circle cx="734" cy="148" r="10"/><text x="734" y="152">B</text></g>
+  <text class="t-xs t-mid" x="810" y="152">not run</text>
+
+  <!-- row 3: worker2 -->
+  <rect class="d-box" x="24" y="184" width="200" height="40" rx="6"/>
+  <text class="t-mono t-mid" x="124" y="209">codex-worker2</text>
+  <line class="d-ln acc" x1="224" y1="204" x2="578" y2="204" marker-end="url(#ah-acc)"/>
+  <circle class="d-acc-fill" cx="330" cy="204" r="6"/>
+  <circle class="d-acc-fill" cx="490" cy="204" r="6"/>
+  <rect class="d-bad" x="582" y="188" width="136" height="32" rx="6"/>
+  <text class="t-sm t-mid" x="650" y="208">Insufficient cpu</text>
+  <g class="d-step bad"><circle cx="734" cy="204" r="10"/><text x="734" y="208">B</text></g>
+  <text class="t-xs t-mid" x="810" y="208">not run</text>
+
+  <!-- row 4: worker3 -->
+  <rect class="d-box" x="24" y="240" width="200" height="40" rx="6"/>
+  <text class="t-mono t-mid" x="124" y="265">codex-worker3</text>
+  <line class="d-ln acc" x1="224" y1="260" x2="738" y2="260" marker-end="url(#ah-acc)"/>
+  <circle class="d-acc-fill" cx="330" cy="260" r="6"/>
+  <circle class="d-acc-fill" cx="490" cy="260" r="6"/>
+  <circle class="d-acc-fill" cx="650" cy="260" r="6"/>
+  <rect class="d-bad" x="742" y="244" width="136" height="32" rx="6"/>
+  <text class="t-sm t-mid" x="810" y="264">skew 2 &gt; maxSkew 1</text>
+  <g class="d-step bad"><circle cx="894" cy="260" r="10"/><text x="894" y="264">C</text></g>
+
+  <!-- assembled message -->
+  <rect class="d-soft" x="24" y="304" width="912" height="148" rx="10"/>
+  <text class="t-cap" x="48" y="330">What the scheduler prints (reasons sorted as text)</text>
+  <text class="t-mono" x="48" y="356">0/4 nodes are available:</text>
+  <g class="d-step bad"><circle cx="58" cy="376" r="10"/><text x="58" y="380">C</text></g>
+  <text class="t-mono" x="80" y="381">1 node(s) didn't match pod topology spread constraints,</text>
+  <g class="d-step bad"><circle cx="58" cy="400" r="10"/><text x="58" y="404">A</text></g>
+  <text class="t-mono" x="80" y="405">1 node(s) had untolerated taint {node-role.kubernetes.io/control-plane: },</text>
+  <g class="d-step bad"><circle cx="58" cy="424" r="10"/><text x="58" y="428">B</text></g>
+  <text class="t-mono" x="80" y="429">2 Insufficient cpu.</text>
+</svg>
+</div>
+<figcaption>Each node is charged to the first filter that rejects it, so the counts say how many nodes each rule eliminated, not every rule each node breaks. Fix the largest bucket first, and expect a rule that was "not run" to appear next.</figcaption>
+</figure>
+
+<p>Three consequences follow. The counts can add up to more than the number of nodes, because <code>NodeResourcesFit</code> reports every resource that is short on a node (<code>Insufficient cpu</code> and <code>Insufficient memory</code> for the same node). A node rejected for a taint might also be short of memory, and you will not find out until the taint is tolerated. And the second sentence, after <code>preemption:</code>, reports the <dfn>PostFilter</dfn> step: whether evicting lower-priority Pods would make room. <code>Preemption is not helpful for scheduling</code> means the rejection could never be fixed by removing Pods (a taint or a label mismatch); <code>No preemption victims found for incoming pod</code> means removing Pods could help in principle, but there are none of lower priority. <a class="xref" href="#ch-11">Chapter 11</a> covers the plugins and preemption in depth.</p>
+
+<div class="playbook">
+<h3 id="c31-pb-pending-resources">Pending: not enough CPU or memory</h3>
+<p><span class="sym">0/6 nodes are available: 2 node(s) had untolerated taint {CriticalAddonsOnly: true}, 4 Insufficient memory.</span></p>
+<h4>What you see</h4>
+<pre class="term"><code>$ kubectl get pods -n tidewater-prod -l app=payments -o wide
+NAME                       READY   STATUS    RESTARTS   AGE     IP       NODE     NOMINATED NODE   READINESS GATES
+payments-5d8c7b9f6-8kq2m   0/1     Pending   0          7m12s   &lt;none&gt;   &lt;none&gt;   &lt;none&gt;           &lt;none&gt;
+$ kubectl describe pod payments-5d8c7b9f6-8kq2m -n tidewater-prod | tail -3
+  Type     Reason            Age                 From               Message
+  ----     ------            ----                ----               -------
+  Warning  FailedScheduling  2m3s (x4 over 7m)   default-scheduler  0/6 nodes are available: 2 node(s) had untolerated taint {CriticalAddonsOnly: true}, 4 Insufficient memory. preemption: 0/6 nodes are available: 2 Preemption is not helpful for scheduling, 4 No preemption victims found for incoming pod.
+$ kubectl describe nodes -l agentpool=user | grep -A 6 "Allocated resources"
+Allocated resources:
+  (Total limits may be over 100 percent, i.e., overcommitted.)
+  Resource           Requests          Limits
+  --------           --------          ------
+  cpu                2410m (62%)       5 (129%)
+  memory             13110Mi (95%)     15Gi (111%)</code></pre>
+<h4>Diagnose</h4>
+<ol>
+<li>Read the Pod's effective request. It is the larger of the biggest init container's request and the sum of all regular and sidecar containers, plus any Pod overhead: <code>kubectl get pod payments-5d8c7b9f6-8kq2m -n tidewater-prod -o jsonpath='{range .spec.initContainers[*]}{.name}{"\t"}{.resources.requests}{"\n"}{end}{range .spec.containers[*]}{.name}{"\t"}{.resources.requests}{"\n"}{end}'</code>.</li>
+<li>Compare it with what is free on each eligible node: allocatable minus the sum of requests in the <code>Allocated resources</code> block. Usage does not matter; the scheduler only adds up requests.</li>
+<li>Check whether the request could ever fit: <code>kubectl get nodes -l agentpool=user -o custom-columns=NAME:.metadata.name,CPU:.status.allocatable.cpu,MEM:.status.allocatable.memory</code>. A request larger than the biggest node's allocatable never schedules, and no autoscaler can help.</li>
+<li>If the cluster autoscales, read the autoscaler's events on the Pod: <code>kubectl get events -n tidewater-prod --field-selector involvedObject.name=payments-5d8c7b9f6-8kq2m,source=cluster-autoscaler</code>. <code>TriggeredScaleUp</code> means a node is coming; <code>NotTriggerScaleUp</code> sends you to <a class="xref" href="#c31-pb-cluster-autoscaler">the Cluster Autoscaler playbook</a>.</li>
+</ol>
+<h4>Likely causes</h4>
+<ol>
+<li><strong>Requests inflated beyond real use.</strong> A copied manifest asks for 3 Gi when the service uses 900 Mi, or a recommendation was applied without review. Memory is the usual culprit, because nodes have less of it per CPU than teams assume.</li>
+<li><strong>The cluster is full and nothing adds nodes.</strong> No autoscaler, or the node pool is at its maximum size.</li>
+<li><strong>Fragmentation.</strong> The four nodes have 2.7 Gi free between them, but no single node has the 3 Gi the Pod needs. Free capacity summed across nodes is not capacity.</li>
+<li><strong>A sidecar or init container raised the effective request.</strong> An injected proxy or a heavyweight init container adds to the total without anyone editing the Deployment.</li>
+<li><strong><code>Too many pods</code>.</strong> The node has spare CPU and memory but has reached its Pod limit (<code>.status.allocatable.pods</code>), which on AKS depends on the network plugin and the pool's max-pods setting (<a class="xref" href="#ch-12">Chapter 12</a>).</li>
+</ol>
+<h4>Fix</h4>
+<ul>
+<li>Lower the request to measured p95 usage plus headroom (<a class="xref" href="#ch-10">Chapter 10</a> has the method), then let the rollout retry.</li>
+<li>Add capacity: raise the pool's maximum, add a pool with larger VMs for big Pods, or enable the autoscaler.</li>
+<li>For a critical workload that must run now, give it a higher PriorityClass so the scheduler can preempt lower-priority Pods (<a class="xref" href="#ch-11">Chapter 11</a>). Use this deliberately; preemption evicts someone else.</li>
+</ul>
+<h4>Prevent</h4>
+<ul>
+<li>Alert when any Pod has been Pending for more than five minutes, using kube-state-metrics: <code>max by (namespace, pod) (kube_pod_status_phase{phase="Pending"}) == 1</code> with a <code>for: 5m</code> clause.</li>
+<li>Review requests against usage every quarter; VPA in <code>Off</code> mode gives you recommendations without acting on them (<a class="xref" href="#ch-22">Chapter 22</a>).</li>
+<li>Keep a dashboard of requested versus allocatable per pool, not just usage. Pools fill up by requests long before they look busy.</li>
+</ul>
+</div>
+
+<div class="playbook">
+<h3 id="c31-pb-pending-placement">Pending: taints, affinity or topology spread unsatisfiable</h3>
+<p><span class="sym">0/9 nodes are available: 2 node(s) had untolerated taint {CriticalAddonsOnly: true}, 3 node(s) didn't match Pod's node affinity/selector, 4 node(s) didn't match pod anti-affinity rules.</span></p>
+<h4>What you see</h4>
+<pre class="term"><code>$ kubectl get pods -n tidewater-prod -l app=checkout -o wide
+NAME                       READY   STATUS    RESTARTS   AGE   IP            NODE                                NOMINATED NODE   READINESS GATES
+checkout-7b8f9c6d5-4tqzc   1/1     Running   0          3d    10.244.4.21   aks-user-27384910-vmss000000        &lt;none&gt;           &lt;none&gt;
+checkout-7b8f9c6d5-9wxlm   1/1     Running   0          3d    10.244.5.17   aks-user-27384910-vmss000001        &lt;none&gt;           &lt;none&gt;
+checkout-7b8f9c6d5-k2fhp   1/1     Running   0          3d    10.244.6.30   aks-user-27384910-vmss000002        &lt;none&gt;           &lt;none&gt;
+checkout-7b8f9c6d5-r7nvd   1/1     Running   0          3d    10.244.7.12   aks-user-27384910-vmss000003        &lt;none&gt;           &lt;none&gt;
+checkout-7b8f9c6d5-zx5q8   0/1     Pending   0          11m   &lt;none&gt;        &lt;none&gt;                              &lt;none&gt;           &lt;none&gt;
+$ kubectl get nodes -L agentpool,topology.kubernetes.io/zone
+NAME                                 STATUS   ROLES    AGE   VERSION   AGENTPOOL   ZONE
+aks-system-27384910-vmss000000       Ready    &lt;none&gt;   41d   v1.36.1   system      westeurope-1
+aks-system-27384910-vmss000001       Ready    &lt;none&gt;   41d   v1.36.1   system      westeurope-2
+aks-user-27384910-vmss000000         Ready    &lt;none&gt;   41d   v1.36.1   user        westeurope-1
+aks-user-27384910-vmss000001         Ready    &lt;none&gt;   41d   v1.36.1   user        westeurope-2
+aks-user-27384910-vmss000002         Ready    &lt;none&gt;   41d   v1.36.1   user        westeurope-3
+aks-user-27384910-vmss000003         Ready    &lt;none&gt;   41d   v1.36.1   user        westeurope-1
+aks-userv2-58119203-vmss000000       Ready    &lt;none&gt;   2d    v1.36.1   userv2      westeurope-1
+aks-userv2-58119203-vmss000001       Ready    &lt;none&gt;   2d    v1.36.1   userv2      westeurope-2
+aks-userv2-58119203-vmss000002       Ready    &lt;none&gt;   2d    v1.36.1   userv2      westeurope-3</code></pre>
+<h4>Diagnose</h4>
+<ol>
+<li>Print the Pod's placement rules in one go: <code>kubectl get pod checkout-7b8f9c6d5-zx5q8 -n tidewater-prod -o jsonpath='{.spec.nodeSelector}{"\n"}{.spec.affinity}{"\n"}{.spec.tolerations}{"\n"}{.spec.topologySpreadConstraints}{"\n"}'</code>.</li>
+<li>Print the taints on every node: <code>kubectl get nodes -o custom-columns='NAME:.metadata.name,TAINTS:.spec.taints[*].key,EFFECT:.spec.taints[*].effect'</code>.</li>
+<li>Print the labels the rules refer to with <code>-L</code>, as above. Look for a pool that lacks a label the Pod requires, or a zone with no eligible nodes.</li>
+<li>For anti-affinity and spread, count where the matching Pods already run (<code>-o wide</code> on the selector). Required anti-affinity by hostname allows one Pod per node; five replicas need five eligible nodes.</li>
+</ol>
+<h4>Likely causes</h4>
+<ol>
+<li><strong>A label that does not exist where it should.</strong> Here the Pod selects <code>agentpool: user</code>, the team added a <code>userv2</code> pool to replace <code>user</code>, and the new nodes do not match. Typos in label keys behave the same way.</li>
+<li><strong>Required anti-affinity with more replicas than eligible nodes.</strong> The fifth checkout replica has nowhere to go once each of the four <code>user</code> nodes holds one.</li>
+<li><strong>Topology spread with <code>whenUnsatisfiable: DoNotSchedule</code></strong> when a zone has no eligible capacity, or when nodes lack the <code>topologyKey</code> label at all, which shows as <code>node(s) didn't match pod topology spread constraints (missing required label)</code>.</li>
+<li><strong>A new taint without a matching toleration</strong>, such as the <code>kubernetes.azure.com/scalesetpriority=spot:NoSchedule</code> taint AKS puts on spot pools, or a dedicated-pool taint added by the platform team.</li>
+<li><strong>Cordoned nodes</strong>, reported as <code>node(s) were unschedulable</code>, left behind by a maintenance that never finished.</li>
+</ol>
+<h4>Fix</h4>
+<ul>
+<li>Correct the selector or label: select on a label both pools carry (a workload-class label you own) instead of the pool name.</li>
+<li>Turn hard rules into soft ones where the hard rule is not truly required: <code>preferredDuringSchedulingIgnoredDuringExecution</code> for anti-affinity, <code>ScheduleAnyway</code> for spread. Keep hard rules only for real failure-domain guarantees.</li>
+<li>Add capacity in the starved domain, or uncordon nodes that were left cordoned.</li>
+</ul>
+<h4>Prevent</h4>
+<ul>
+<li>Schedule on labels you control and document, never on names generated by the cloud provider.</li>
+<li>Validate placement rules at admission against the labels that exist, with a ValidatingAdmissionPolicy or Kyverno policy (<a class="xref" href="#ch-20">Chapter 20</a>), and test node pool migrations in staging with the real manifests.</li>
+</ul>
+</div>
+
+<div class="playbook">
+<h3 id="c31-pb-pending-volume">Pending: PVC unbound or volume node affinity conflict</h3>
+<p><span class="sym">0/4 nodes are available: pod has unbound immediate PersistentVolumeClaims.</span></p>
+<p>This variant is a storage problem wearing a scheduling message, so this playbook only routes you. The <code>VolumeBinding</code> plugin rejects the Pod before any node is examined when a PVC with <code>volumeBindingMode: Immediate</code> has no PersistentVolume yet; notice there are no per-node counts. A second form, <code>3 node(s) had volume node affinity conflict</code>, means the PV exists but is pinned to a zone (or node) where no eligible node can run the Pod.</p>
+<h4>Diagnose</h4>
+<ol>
+<li><code>kubectl get pvc -n tidewater-prod</code>: a <code>Pending</code> PVC points to provisioning; <code>kubectl describe pvc</code> shows the provisioner's error.</li>
+<li>For the conflict form, compare the PV's pinned zone with the nodes: <code>kubectl get pv $(kubectl get pvc data-orders-db-0 -n tidewater-prod -o jsonpath='{.spec.volumeName}') -o jsonpath='{.spec.nodeAffinity}'</code> against <code>kubectl get nodes -L topology.kubernetes.io/zone</code>.</li>
+</ol>
+<h4>Likely causes</h4>
+<ol>
+<li>No default StorageClass, a misspelt class, or a provisioner that is failing.</li>
+<li>An <code>Immediate</code>-binding class created a zonal disk in a zone where the Pod cannot run.</li>
+<li>The disk's zone lost its nodes (zone outage, pool scaled to zero in that zone).</li>
+</ol>
+<h4>Fix and prevent</h4>
+<p>Follow the PVC playbooks in <a class="xref" href="#ch-32">Chapter 32</a>. The lasting prevention is <code>volumeBindingMode: WaitForFirstConsumer</code> on every StorageClass for zonal disks, so the disk is created where the Pod is scheduled, and zone-redundant disks for single-replica stateful workloads (<a class="xref" href="#ch-18">Chapter 18</a>).</p>
+</div>
+
+<aside class="note cloud">
+<p class="note-t">On AKS, EKS and GKE</p>
+<p>On AKS, a Pending Pod that the autoscaler tries to serve can still wait if the subscription has run out of regional vCPU quota for the VM family, or if an Azure CNI subnet has no free IP addresses for the new node and its Pods. The cluster autoscaler reports these failures in its status ConfigMap and the activity log, not on the Pod. On EKS the equivalents are EC2 service quotas, insufficient capacity for an instance type, and VPC subnet exhaustion; on GKE they are Compute Engine quotas and secondary range exhaustion.</p>
+</aside>
+
+<aside class="note lab">
+<p class="note-t">Try it: read three FailedScheduling messages</p>
+<p>In the <code>codex</code> kind cluster, create a Pod that can never fit, then one blocked by a taint, and read how the message changes.</p>
+<pre class="term"><code>$ kubectl create deployment hog -n tidewater --image=registry.k8s.io/pause:3.10
+$ kubectl set resources deployment hog -n tidewater --requests=cpu=64
+$ kubectl get events -n tidewater --field-selector reason=FailedScheduling --sort-by=.lastTimestamp | tail -1
+$ kubectl set resources deployment hog -n tidewater --requests=cpu=100m
+$ kubectl taint nodes codex-worker codex-worker2 codex-worker3 drill=on:NoSchedule
+$ kubectl rollout restart deployment hog -n tidewater
+$ kubectl get events -n tidewater --field-selector reason=FailedScheduling --sort-by=.lastTimestamp | tail -1
+$ kubectl taint nodes codex-worker codex-worker2 codex-worker3 drill=on:NoSchedule-
+$ kubectl delete deployment hog -n tidewater</code></pre>
+<p>The first message counts every worker under <code>Insufficient cpu</code> and the control-plane node under its taint. The second counts all four nodes under taints and none under resources, even though the workers have plenty of CPU. While the taints are on, the old ReplicaSet's Pod keeps running, because <code>NoSchedule</code> never evicts; only the new Pod is blocked.</p>
+</aside>

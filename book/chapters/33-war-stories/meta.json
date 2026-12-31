@@ -1,0 +1,11 @@
+{
+  "lede": "Twelve outages at Tidewater, told the way they happened: the timeline, the confident wrong guesses, the one piece of evidence that cracked each case, and the guardrail that made sure it never happened the same way twice.",
+  "learn": [
+    "Recognise the signatures of twelve classic Kubernetes production failures",
+    "Separate the first plausible hypothesis from the decisive evidence",
+    "Trace multi-factor root causes across workloads, network, storage and the control plane",
+    "Find hidden capacity limits: subnet IPs, SNAT ports, conntrack entries and etcd bytes",
+    "Choose a mitigation that stops the bleeding before the fix that removes the cause",
+    "Turn every incident into a durable guardrail: an alert, a test, a policy or a better default"
+  ]
+}

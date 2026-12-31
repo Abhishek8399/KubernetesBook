@@ -1,0 +1,8 @@
+{
+  "lede": "A developer can view a Pod but cannot read its logs. Follow the permissions check without granting administrator access.",
+  "learn": [
+    "Separate identity and permission",
+    "Read a namespaced binding",
+    "Verify both allowed and denied actions"
+  ]
+}

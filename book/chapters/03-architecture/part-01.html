@@ -1,0 +1,166 @@
+<p>Chapter 2 took one container apart and showed you that it is an ordinary Linux process with a restricted view of the machine. A Kubernetes cluster is what you get when you put many machines together and add a small set of programs that decide which processes should run where, start them, watch them and replace them when they die. This chapter takes those programs apart one at a time. By the end you can name every process in a cluster, say what it reads and writes, predict what breaks when it stops, and follow a single <code>kubectl apply</code> through every hop until a container answers traffic.</p>
+
+<h2 id="c03-shape">The shape of a cluster</h2>
+
+<p>Every cluster has two halves. The <dfn>control plane</dfn> is the set of programs that store the cluster's desired state and make decisions about it: the API server, etcd, the scheduler and the controller managers. The <dfn>nodes</dfn> (also called worker nodes) are the machines that run your workloads. Each node runs an agent called the kubelet, a container runtime, and usually kube-proxy. The running workloads and the network paths between them are called the <dfn>data plane</dfn>: the part that serves your customers' requests.</p>
+
+<p>A few object types appear in this chapter before their own chapters, so here is the one-line version of each. A <dfn>Pod</dfn> is the smallest thing Kubernetes runs: one or more containers that share an IP address and always land on the same node (<a class="xref" href="#ch-06">Chapter 6</a>). A <dfn>Deployment</dfn> keeps a number of identical Pods running and rolls out new versions; it does this through a <dfn>ReplicaSet</dfn>, whose only job is to keep N copies of one Pod template alive (<a class="xref" href="#ch-07">Chapter 7</a>). A <dfn>Service</dfn> gives a group of Pods one stable virtual IP and DNS name (<a class="xref" href="#ch-13">Chapter 13</a>). A <dfn>namespace</dfn> is a named folder for objects, such as <code>tidewater</code> or <code>kube-system</code> (<a class="xref" href="#ch-04">Chapter 4</a>).</p>
+
+<figure class="fig" id="c03-fig-cluster-map">
+<div class="fig-frame">
+<svg viewBox="0 0 960 520" role="img" aria-label="Map of a cluster: clients, the scheduler, the controller managers, and the kubelet and kube-proxy on three worker nodes all open connections to the kube-apiserver; only the API server connects to etcd; the API server opens a connection to a kubelet only for exec and logs.">
+  <!-- control plane zone -->
+  <rect class="d-zone" x="152" y="24" width="784" height="232" rx="10"/>
+  <text class="t-cap" x="168" y="46">Control plane</text>
+
+  <!-- clients -->
+  <rect class="d-box" x="24" y="48" width="104" height="56" rx="8"/>
+  <text class="t-b t-mid" x="76" y="72">kubectl</text>
+  <text class="t-sm t-mid" x="76" y="90">CI, GitOps</text>
+  <path class="d-ln acc" d="M128 76 H400 V100" marker-end="url(#ah-acc)"/>
+  <text class="t-sm t-mid" x="264" y="66">HTTPS</text>
+
+  <!-- etcd -->
+  <rect class="d-store" x="168" y="116" width="96" height="56" rx="8"/>
+  <text class="t-b t-mid" x="216" y="140">etcd</text>
+  <text class="t-sm t-mid" x="216" y="158">all state</text>
+
+  <!-- api server -->
+  <rect class="d-cp" x="312" y="104" width="336" height="80" rx="8"/>
+  <text class="t-b t-mid" x="480" y="138">kube-apiserver</text>
+  <text class="t-sm t-mid" x="480" y="158">authenticate, admit, store, notify</text>
+  <line class="d-ln brass" x1="312" y1="144" x2="268" y2="144" marker-end="url(#ah-brass)"/>
+  <text class="t-sm t-mid" x="290" y="134">gRPC</text>
+
+  <!-- deciders -->
+  <rect class="d-cp" x="688" y="48" width="232" height="48" rx="8"/>
+  <text class="t-b t-mid" x="804" y="77">kube-scheduler</text>
+  <rect class="d-cp" x="688" y="120" width="232" height="48" rx="8"/>
+  <text class="t-b t-mid" x="804" y="149">kube-controller-manager</text>
+  <rect class="d-cp" x="688" y="192" width="232" height="48" rx="8"/>
+  <text class="t-b t-mid" x="804" y="221">cloud-controller-manager</text>
+  <path class="d-ln" d="M688 72 H668 V124 H652" marker-end="url(#ah)"/>
+  <line class="d-ln" x1="688" y1="144" x2="652" y2="144" marker-end="url(#ah)"/>
+  <path class="d-ln" d="M688 216 H668 V164 H652" marker-end="url(#ah)"/>
+
+  <!-- node 1 -->
+  <rect class="d-zone" x="24" y="328" width="288" height="176" rx="10"/>
+  <text class="t-cap t-end" x="296" y="350">Worker node</text>
+  <rect class="d-box" x="40" y="368" width="120" height="44" rx="6"/>
+  <text class="t-b t-mid" x="100" y="395">kubelet</text>
+  <rect class="d-box" x="176" y="368" width="120" height="44" rx="6"/>
+  <text class="t-b t-mid" x="236" y="395">kube-proxy</text>
+  <rect class="d-pod" x="40" y="432" width="120" height="40" rx="6"/>
+  <text class="t-mono t-mid" x="100" y="457">checkout</text>
+  <rect class="d-pod" x="176" y="432" width="120" height="40" rx="6"/>
+  <text class="t-mono t-mid" x="236" y="457">storefront</text>
+
+  <!-- node 2 -->
+  <rect class="d-zone" x="336" y="328" width="288" height="176" rx="10"/>
+  <text class="t-cap t-end" x="608" y="350">Worker node</text>
+  <rect class="d-box" x="352" y="368" width="120" height="44" rx="6"/>
+  <text class="t-b t-mid" x="412" y="395">kubelet</text>
+  <rect class="d-box" x="488" y="368" width="120" height="44" rx="6"/>
+  <text class="t-b t-mid" x="548" y="395">kube-proxy</text>
+  <rect class="d-pod" x="352" y="432" width="120" height="40" rx="6"/>
+  <text class="t-mono t-mid" x="412" y="457">payments</text>
+  <rect class="d-pod" x="488" y="432" width="120" height="40" rx="6"/>
+  <text class="t-mono t-mid" x="548" y="457">catalog</text>
+
+  <!-- node 3 -->
+  <rect class="d-zone" x="648" y="328" width="288" height="176" rx="10"/>
+  <text class="t-cap t-end" x="920" y="350">Worker node</text>
+  <rect class="d-box" x="664" y="368" width="120" height="44" rx="6"/>
+  <text class="t-b t-mid" x="724" y="395">kubelet</text>
+  <rect class="d-box" x="800" y="368" width="120" height="44" rx="6"/>
+  <text class="t-b t-mid" x="860" y="395">kube-proxy</text>
+  <rect class="d-pod" x="664" y="432" width="120" height="40" rx="6"/>
+  <text class="t-mono t-mid" x="724" y="457">cache</text>
+  <rect class="d-pod" x="800" y="432" width="120" height="40" rx="6"/>
+  <text class="t-mono t-mid" x="860" y="457">checkout</text>
+
+  <!-- node to api server -->
+  <path class="d-ln sig" d="M168 328 V280 H360 V188" marker-end="url(#ah-sig)"/>
+  <line class="d-ln sig" x1="560" y1="328" x2="560" y2="188" marker-end="url(#ah-sig)"/>
+  <path class="d-ln sig" d="M792 328 V280 H624 V188" marker-end="url(#ah-sig)"/>
+  <text class="t-sm t-sig" x="176" y="308">watch, report</text>
+  <path class="d-ln dash" d="M416 184 V364" marker-end="url(#ah)"/>
+  <text class="t-sm" x="424" y="308">exec, logs</text>
+</svg>
+</div>
+<figcaption>Every arrow starts at the component that opens the connection. All of them end at the API server, only the API server touches etcd, and the API server reaches out to a kubelet only when you ask for exec, logs or port-forward.</figcaption>
+</figure>
+
+<h3 id="c03-hub-spoke">The one rule: everything talks to the API server</h3>
+
+<p>Look at the arrows in <a class="xref" href="#c03-fig-cluster-map"></a>. Every one of them points at the API server. The scheduler never calls a kubelet. The controller manager never calls the scheduler. The kubelet never calls etcd. This is the <dfn>hub-and-spoke model</dfn>: the API server is the hub, every other component is a spoke, and spokes never talk to each other directly. They communicate only by reading and writing objects through the hub.</p>
+
+<p>The direction of each connection matters when you design firewalls and private networks. Components open connections <em>to</em> the API server, on port 6443 in kubeadm clusters and usually 443 on managed services. The API server opens connections in only three places: to etcd; to a kubelet on port 10250 when you run <code>kubectl logs</code>, <code>exec</code>, <code>attach</code> or <code>port-forward</code>; and to extensions you register, such as admission webhooks and aggregated APIs like metrics-server.</p>
+
+<p>The design buys four things:</p>
+
+<ul>
+<li><strong>Loose coupling.</strong> Any component can crash, restart or be upgraded without the others noticing, because they share data, not function calls.</li>
+<li><strong>One door for security.</strong> Every change is authenticated, authorized, admitted and audited in one place.</li>
+<li><strong>One source of truth.</strong> Two components cannot disagree for long, because both read the same objects.</li>
+<li><strong>Extensibility.</strong> A controller you write is a peer of the built-in ones (<a class="xref" href="#ch-28">Chapter 28</a>).</li>
+</ul>
+
+<p>The price is that the API server and etcd sit on the critical path of every change. If they slow down, everything slows down with them.</p>
+
+<aside class="note analogy">
+<p class="note-t">Think of it like this</p>
+<p>Picture a busy harbor. The harbor master's office keeps one ledger listing every ship, berth and cargo order (etcd), and one clerk at the counter (the API server) is the only person allowed to write in it. Pilots, tug crews and dock workers never phone each other. They come to the counter, read the ledger and write down what they did. The berth planner (the scheduler) writes "ship 12 goes to berth 4". The crew at berth 4 (a kubelet) sees the entry the next time it checks and moors the ship. If the counter closes for an hour, the ships already moored stay moored, but no new orders move.</p>
+</aside>
+
+<h3 id="c03-one-source">Desired and observed state live in one place</h3>
+
+<p><a class="xref" href="#ch-01">Chapter 1</a> introduced desired state and reconciliation as the core idea of Kubernetes. Here is where that state physically lives. Almost every object has a <code>spec</code>, which says what you want, and a <code>status</code>, which says what is true right now. You write the spec. Controllers and kubelets write the status. The API server stores both in etcd. No component ever asks another "what are you doing?"; it reads the object's status instead. <a class="xref" href="#ch-04">Chapter 4</a> covers spec, status and the rest of the object model in depth.</p>
+
+<p>This is why <code>kubectl apply</code> returns in a fraction of a second even when the work takes minutes: it records a wish in the ledger and returns. Programs that watch the ledger do the work afterwards.</p>
+
+<h3 id="c03-roll-call">Roll call: every component on one page</h3>
+
+<div class="tbl-wrap">
+<table>
+<thead><tr><th>Component</th><th>Runs on</th><th>Job in one line</th><th>Connects to</th><th>Default port</th></tr></thead>
+<tbody>
+<tr><td><code>kube-apiserver</code></td><td>Control plane</td><td>Serves the API, checks every request, stores objects, streams changes</td><td>etcd, kubelets, webhooks</td><td>6443</td></tr>
+<tr><td><code>etcd</code></td><td>Control plane or its own hosts</td><td>Stores all cluster state, replicated with Raft</td><td>Its peers</td><td>2379 clients, 2380 peers</td></tr>
+<tr><td><code>kube-scheduler</code></td><td>Control plane</td><td>Picks a node for each new Pod</td><td>API server</td><td>10259</td></tr>
+<tr><td><code>kube-controller-manager</code></td><td>Control plane</td><td>Runs the built-in control loops</td><td>API server</td><td>10257</td></tr>
+<tr><td><code>cloud-controller-manager</code></td><td>Control plane</td><td>Connects the cluster to the cloud provider's API</td><td>API server, cloud API</td><td>10258</td></tr>
+<tr><td><code>kubelet</code></td><td>Every node</td><td>Turns Pod specs into running containers and reports back</td><td>API server, runtime</td><td>10250</td></tr>
+<tr><td>Container runtime</td><td>Every node</td><td>Creates containers on the kubelet's request (CRI)</td><td>Local Unix socket</td><td>None</td></tr>
+<tr><td><code>kube-proxy</code></td><td>Every node (usually)</td><td>Programs kernel rules that implement Services</td><td>API server</td><td>10256 (health)</td></tr>
+<tr><td>CoreDNS</td><td>Pods in <code>kube-system</code></td><td>Answers DNS for Services and Pods</td><td>API server</td><td>53</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>In a kubeadm-style cluster such as the kind lab, most control plane components run as Pods in the <code>kube-system</code> namespace, which makes them easy to see:</p>
+
+<pre class="term"><code>$ kubectl get pods -n kube-system -o custom-columns=NAME:.metadata.name,NODE:.spec.nodeName
+NAME                                          NODE
+coredns-674b8bbfcf-8xwvl                      codex-control-plane
+coredns-674b8bbfcf-ql2c6                      codex-control-plane
+etcd-codex-control-plane                      codex-control-plane
+kindnet-4kq7d                                 codex-worker
+kindnet-9fz2m                                 codex-control-plane
+kindnet-bx7wt                                 codex-worker2
+kindnet-s8n4c                                 codex-worker3
+kube-apiserver-codex-control-plane            codex-control-plane
+kube-controller-manager-codex-control-plane   codex-control-plane
+kube-proxy-6tq9h                              codex-worker3
+kube-proxy-7nkzx                              codex-control-plane
+kube-proxy-m2b8d                              codex-worker
+kube-proxy-wd5jp                              codex-worker2
+kube-scheduler-codex-control-plane            codex-control-plane
+</code></pre>
+
+<p>Read the names. The four control plane Pods end in the node name, which marks them as static Pods (<a class="xref" href="#c03-static-pods"></a>). <code>kube-proxy</code> and <code>kindnet</code> (kind's network plugin) have one Pod per node because they run as DaemonSets, which place one copy on every node. CoreDNS is an ordinary Deployment. The kubelet and the container runtime are missing from the list. They are not Pods at all, because they are the programs that run Pods.</p>
+
+<aside class="note lab">
+<p class="note-t">Try it: tour your own cluster</p>
+<p>Use the kind cluster <code>codex</code> from <a class="xref" href="#ch-05">Chapter 5</a>. If you have not built it yet, <code>kind create cluster --name codex</code> gives you a single-node cluster that is enough for most exercises in this chapter. Run <code>kubectl get pods -n kube-system -o wide</code> and match each Pod to a row of the table. Then look inside the control plane node, which in kind is a Docker container: <code>docker exec codex-control-plane ls /etc/kubernetes/manifests</code> lists four YAML files, and <code>docker exec codex-control-plane systemctl status kubelet --no-pager</code> shows the kubelet running as a plain systemd service.</p>
+</aside>

@@ -1,0 +1,8 @@
+{
+  "lede": "Twelve teams want fast delivery. The security team wants one incident to stay inside one boundary. Decide what can safely be shared.",
+  "learn": [
+    "Choose a tenant boundary",
+    "Design a platform contract",
+    "Defend a multi-cluster decision with numbers"
+  ]
+}

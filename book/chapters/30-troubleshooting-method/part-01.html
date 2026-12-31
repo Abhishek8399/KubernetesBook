@@ -1,0 +1,32 @@
+<h2 id="c30-scope">Start a clock and a sentence</h2>
+
+<p>Write “Since 14:02 UTC, 18% of checkout submissions in region A exceed two seconds. Browsing and region B look normal.” Record the source, sample size and last known good interval. Compare versions, nodes, zones, clients and dependencies. Appoint someone to own changes and someone to keep time. Pause unrelated changes through the incident process.</p>
+
+<h2 id="c30-boundaries">Walk from the failure toward the cause</h2>
+
+<p>Trace one failing request and one successful control. Which name did the caller resolve? Did TCP connect? Was the certificate accepted? Which gateway emitted the status? Was a backend selected? Did the handler start? Where did time go after that? A 503 from a proxy before upstream selection and a 503 returned by the app have different owners.</p>
+
+<pre class="code" data-lang="bash"><code>kubectl config current-context
+kubectl -n shop get deployment,rs,pods,svc -o wide
+kubectl -n shop get endpointslices -l kubernetes.io/service-name=checkout
+kubectl -n shop get events --sort-by=.metadata.creationTimestamp</code></pre>
+
+<p>Use scoped, approved read access. Capture timestamps and object UIDs before restarts. Treat logs and descriptions as sensitive. An empty list can mean the wrong namespace or selector. A permission error cannot establish absence.</p>
+
+<h2 id="c30-discriminate">Two suspects, one useful observation</h2>
+
+<p>Suppose a new release correlates with failures. Hypothesis A says the binary is broken. Hypothesis B says a single node has a broken route. Split success rates by both version and node. If both versions fail only on node 7, moving traffic away from that path is more informative than rebuilding the binary. If only the new version fails across all nodes, inspect the release.</p>
+
+<p>When the only new replica is also the only one on node 7, the evidence is confounded. Find a safe comparison, such as another workload taking the same path or a controlled lab reproduction. State the uncertainty instead of calling the coincidence a root cause.</p>
+
+<h2 id="c30-mitigate">Restore, then explain</h2>
+
+<p>Choose the smallest reversible change with a predicted result, an observer and a stop time. Record the previous state. Verify the customer indicator, fresh transactions, retries, queues and downstream saturation. Watch through a representative interval. If error rate falls because all traffic disappeared, recovery has not been demonstrated.</p>
+
+<aside class="note lab"><p class="note-t">Try it</p><p>Write an incident note containing impact, timeline, first bad assumption, decisive evidence, action, verification and one prevention item with an owner and due date. Retest that prevention with a controlled failure.</p></aside>
+
+<div class="recap"><p class="note-t">Keep this in mind</p><p>The best next test gives different predicted answers for your leading explanations.</p></div>
+
+<div class="quiz"><p class="note-t">Check your reasoning</p><details><summary>Why avoid restarting every replica first?</summary><p>It destroys previous state, can create a capacity gap and changes too many variables to identify the mechanism.</p></details></div>
+
+<p class="deeper"><a href="https://kubernetes.io/docs/tasks/debug/debug-application/">Go deeper · The Troubleshooting Method</a></p>

@@ -1,0 +1,242 @@
+<h2 id="c22-hpa-behavior">Shaping HPA behavior</h2>
+
+<p>The algorithm decides <em>where</em> the replica count should go. The <code>spec.behavior</code> field decides <em>how fast</em> it may get there. Without it, an HPA on a noisy metric flaps: up at 12:00:15, down at 12:00:30, up again at 12:00:45, with every scale-down killing Pods that were serving requests and every scale-up paying the startup cost again. When you leave <code>behavior</code> out, the HPA uses these defaults:</p>
+
+<pre class="code" data-lang="yaml" data-title="default behavior (implicit)"><code>behavior:
+  scaleDown:
+    stabilizationWindowSeconds: 300
+    policies:
+    - type: Percent
+      value: 100
+      periodSeconds: 15
+  scaleUp:
+    stabilizationWindowSeconds: 0
+    policies:
+    - type: Percent
+      value: 100
+      periodSeconds: 15
+    - type: Pods
+      value: 4
+      periodSeconds: 15
+    selectPolicy: Max</code></pre>
+
+<p>Read it as: scale up immediately, by doubling or by four Pods per 15 seconds, whichever is more; scale down only to the highest count recommended during the last five minutes, but then as far as needed in one step. Each field has a job:</p>
+
+<dl class="kv">
+  <dt>stabilizationWindowSeconds</dt><dd>How far back the controller looks at its own past recommendations (0 to 3600 seconds). A <dfn>stabilization window</dfn> smooths decisions: for scale-down the HPA uses the <em>highest</em> recommendation inside the window, for scale-up the <em>lowest</em>. The cluster-wide default for scale-down comes from <code>--horizontal-pod-autoscaler-downscale-stabilization</code> (5 minutes).</dd>
+  <dt>policies</dt><dd>Rate limits. A <dfn>scaling policy</dfn> of type <code>Pods</code> allows at most <code>value</code> Pods of change per <code>periodSeconds</code>; type <code>Percent</code> allows at most <code>value</code> percent of the replica count at the start of the period. <code>periodSeconds</code> can be at most 1800.</dd>
+  <dt>selectPolicy</dt><dd>Which policy wins when there are several: <code>Max</code> (default) picks the one allowing the largest change, <code>Min</code> the smallest, and <code>Disabled</code> turns scaling in that direction off.</dd>
+  <dt>tolerance</dt><dd>The per-direction tolerance from <a class="xref" href="#c22-hpa-algorithm"></a> <span class="ver">v1.35+ beta</span>. Leave it unset to use the cluster default of 0.1.</dd>
+</dl>
+
+<aside class="note analogy">
+<p class="note-t">Think of it like this</p>
+<p>The default behavior is a cautious shift manager. When the queue grows, she calls in extra staff at once. When the queue shrinks, she does not send anyone home until it has stayed short for five full minutes, because the lunchtime rush often comes back after a brief lull, and calling someone back costs more than paying them to wait.</p>
+</aside>
+
+<p><a class="xref" href="#c22-fig-stabilization"></a> shows the scale-down window at work. Load drops at minute 2, but one brief bounce at minute 4 keeps the replica count at 6 until that recommendation is five minutes old.</p>
+
+<figure class="fig" id="c22-fig-stabilization">
+<div class="fig-frame">
+<svg viewBox="0 0 960 400" role="img" aria-label="A chart over ten minutes: the raw recommendation drops from 10 replicas to around 4 at minute 2, with a bounce to 6 at minute 4; the applied replica count stays at 10 until minute 6, steps to 6, then to 4 at minute 9 and 3 at minute 10, always equal to the highest recommendation in the trailing 300-second window.">
+  <!-- legend -->
+  <line class="d-ln dash" x1="520" y1="28" x2="552" y2="28"/>
+  <text class="t-sm" x="560" y="32">recommendation each sync</text>
+  <line class="d-ln acc" x1="736" y1="28" x2="768" y2="28"/>
+  <text class="t-sm" x="776" y="32">replicas applied</text>
+
+  <!-- window band -->
+  <rect class="d-soft" x="184" y="56" width="400" height="288" rx="0"/>
+  <text class="t-sm t-mid" x="384" y="76">300 s window at minute 6</text>
+
+  <!-- grid and axes -->
+  <line class="d-grid" x1="104" y1="56" x2="904" y2="56"/>
+  <line class="d-grid" x1="104" y1="152" x2="904" y2="152"/>
+  <line class="d-grid" x1="104" y1="248" x2="904" y2="248"/>
+  <line class="d-ln thin" x1="104" y1="344" x2="904" y2="344"/>
+  <line class="d-ln thin" x1="104" y1="56" x2="104" y2="344"/>
+  <text class="t-xs t-end" x="92" y="40">replicas</text>
+  <text class="t-xs t-end" x="92" y="60">12</text>
+  <text class="t-xs t-end" x="92" y="156">8</text>
+  <text class="t-xs t-end" x="92" y="252">4</text>
+  <text class="t-xs t-end" x="92" y="348">0</text>
+  <text class="t-xs t-mid" x="104" y="364">0</text>
+  <text class="t-xs t-mid" x="184" y="364">1</text>
+  <text class="t-xs t-mid" x="264" y="364">2</text>
+  <text class="t-xs t-mid" x="344" y="364">3</text>
+  <text class="t-xs t-mid" x="424" y="364">4</text>
+  <text class="t-xs t-mid" x="504" y="364">5</text>
+  <text class="t-xs t-mid" x="584" y="364">6</text>
+  <text class="t-xs t-mid" x="664" y="364">7</text>
+  <text class="t-xs t-mid" x="744" y="364">8</text>
+  <text class="t-xs t-mid" x="824" y="364">9</text>
+  <text class="t-xs t-mid" x="904" y="364">10</text>
+  <text class="t-xs t-end" x="904" y="384">minutes</text>
+
+  <!-- raw recommendations -->
+  <polyline class="d-ln dash" points="104,104 184,104 264,248 344,224 424,200 504,248 584,272 664,272 744,272 824,272 904,272"/>
+  <circle class="d-ink" cx="104" cy="104" r="3"/>
+  <circle class="d-ink" cx="184" cy="104" r="3"/>
+  <circle class="d-ink" cx="264" cy="248" r="3"/>
+  <circle class="d-ink" cx="344" cy="224" r="3"/>
+  <circle class="d-ink" cx="424" cy="200" r="3"/>
+  <circle class="d-ink" cx="504" cy="248" r="3"/>
+  <circle class="d-ink" cx="584" cy="272" r="3"/>
+  <circle class="d-ink" cx="664" cy="272" r="3"/>
+  <circle class="d-ink" cx="744" cy="272" r="3"/>
+  <circle class="d-ink" cx="824" cy="272" r="3"/>
+  <circle class="d-ink" cx="904" cy="272" r="3"/>
+
+  <!-- applied replicas -->
+  <path class="d-ln acc" d="M104 104 H584 V200 H824 V248 H904 V272"/>
+
+  <!-- annotations -->
+  <text class="t-sm" x="272" y="296">load drops at minute 2</text>
+  <text class="t-sm t-acc" x="596" y="178">first scale-down at minute 6</text>
+  <text class="t-sm t-acc" x="640" y="232">older peaks age out</text>
+</svg>
+</div>
+<figcaption>With the default 300-second scale-down window, the applied count is always the highest recommendation of the last five minutes. One short bounce delays scale-down by a full window, which is exactly the protection you want for bursty traffic.</figcaption>
+</figure>
+
+<p>The scale-up policies limit speed too, and the arithmetic is worth doing once. From 3 replicas with the defaults, the first period allows <code>max(3 + 100%, 3 + 4) = 7</code>, the next <code>max(14, 11) = 14</code>, then 28, then the <code>maxReplicas</code> of 30. Reaching 30 Pods takes four periods, at least 60 seconds, even if the metric asks for 30 at once. For a service that must absorb a known surge, raise the <code>Pods</code> policy or pre-scale before the event.</p>
+
+<p>Here is the <code>checkout</code> HPA as Tidewater runs it in production. Scale-up is eager and slightly more sensitive than default; scale-down waits ten minutes and then sheds at most 10% or 2 Pods per minute, whichever is smaller.</p>
+
+<pre class="code" data-lang="yaml" data-title="checkout-hpa-prod.yaml" data-hl="19-38"><code>apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: checkout
+  namespace: tidewater-prod
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: checkout
+  minReplicas: 6
+  maxReplicas: 40
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 55
+  behavior:
+    scaleUp:
+      stabilizationWindowSeconds: 0
+      tolerance: 0.05             # react to a 5% overshoot, not 10%
+      selectPolicy: Max
+      policies:
+        - type: Percent
+          value: 100
+          periodSeconds: 15
+        - type: Pods
+          value: 6
+          periodSeconds: 15
+    scaleDown:
+      stabilizationWindowSeconds: 600
+      selectPolicy: Min           # the gentler of the two policies wins
+      policies:
+        - type: Percent
+          value: 10
+          periodSeconds: 60
+        - type: Pods
+          value: 2
+          periodSeconds: 60</code></pre>
+
+<p>Two other recipes come up often. To freeze scale-down during an incident or a sale without touching anything else, set <code>scaleDown.selectPolicy: Disabled</code>. For batch-like services whose metric swings every few seconds, add a short scale-up window of 30 to 60 seconds so a single noisy sample cannot add Pods.</p>
+
+<h3 id="c22-scale-lag">Scale-lag maths: how fast can an HPA react?</h3>
+
+<p>The <dfn>scale lag</dfn> is the time from the moment load rises to the moment new Pods serve traffic. It is a sum of independent delays, and you can estimate each one:</p>
+
+<pre class="code" data-lang="text"><code>scale lag ≈ metric lag + sync lag + policy steps + Pod start (+ node lag, if no room)</code></pre>
+
+<ul>
+  <li><strong>Metric lag, 15–30 s.</strong> The CPU value is an average over the last sample window, and metrics-server refreshes every 15 seconds. For a Prometheus-based metric, add the scrape interval and the <code>rate()</code> window.</li>
+  <li><strong>Sync lag, 0–15 s.</strong> The HPA evaluates every 15 seconds, so on average you wait 7.5 seconds for the next evaluation.</li>
+  <li><strong>Policy steps, 0–60 s.</strong> Only if the jump is larger than one period's policy allows, as in the 3-to-30 example above.</li>
+  <li><strong>Pod start, 5–90 s.</strong> Scheduling takes milliseconds when a node has room. Then the image pull (zero if cached, tens of seconds for a large image on a fresh node), container start, application initialization and the first successful readiness probe. <a class="xref" href="#ch-25">Chapter 25</a> breaks this down and shows how to shrink it.</li>
+</ul>
+
+<p>For <code>checkout</code>, a Go binary with a cached 40 MB image and a 5-second readiness check, the worst case with free node capacity is about <code>30 + 15 + 0 + 15 = 60</code> seconds. For <code>payments</code>, a JVM that needs 60 seconds to warm up, it is closer to two minutes. Everything that happens during those seconds must be absorbed by the Pods that already exist. That is the real meaning of the utilization target: at 55%, the current Pods can take about 1.8 times their load before they reach 100% of their requests. <a class="xref" href="#c22-capacity-cost"></a> turns this into a sizing rule, and <a class="xref" href="#c22-timeline"></a> adds the node lag.</p>
+
+<h3 id="c22-hpa-status">Reading what the HPA is doing</h3>
+
+<p>The summary view shows the current metric against its target. Since recent kubectl versions it prefixes each value with the metric name:</p>
+
+<pre class="term"><code>$ kubectl get hpa checkout -n tidewater
+NAME       REFERENCE             TARGETS        MINPODS   MAXPODS   REPLICAS   AGE
+checkout   Deployment/checkout   cpu: 84%/60%   3         30        6          12d</code></pre>
+
+<p>The detail view explains the decision. Read the <code>Conditions</code> first, then the events:</p>
+
+<pre class="term"><code>$ kubectl describe hpa checkout -n tidewater
+Name:                                                  checkout
+Namespace:                                             tidewater
+Reference:                                             Deployment/checkout
+Metrics:                                               ( current / target )
+  resource cpu on pods  (as a percentage of request):  84% (420m) / 60%
+Min replicas:                                          3
+Max replicas:                                          30
+Deployment pods:                                       6 current / 9 desired
+Conditions:
+  Type            Status  Reason              Message
+  ----            ------  ------              -------
+  AbleToScale     True    SucceededRescale    the HPA controller was able to update the target scale to 9
+  ScalingActive   True    ValidMetricFound    the HPA was able to successfully calculate a replica count from cpu resource utilization (percentage of request)
+  ScalingLimited  False   DesiredWithinRange  the desired count is within the acceptable range
+Events:
+  Type    Reason             Age   From                       Message
+  ----    ------             ----  ----                       -------
+  Normal  SuccessfulRescale  8s    horizontal-pod-autoscaler  New size: 9; reason: cpu resource utilization (percentage of request) above target</code></pre>
+
+<div class="tbl-wrap">
+<table>
+<thead><tr><th>Condition</th><th>Reason you will see</th><th>What it means</th></tr></thead>
+<tbody>
+<tr><td><code>AbleToScale</code></td><td><code>ScaleDownStabilized</code></td><td>A lower count is recommended, but a higher recommendation is still inside the scale-down window. Normal after a peak.</td></tr>
+<tr><td><code>AbleToScale</code> False</td><td><code>FailedGetScale</code>, <code>FailedUpdateScale</code></td><td>The HPA cannot read or write the target's <code>/scale</code>: wrong <code>scaleTargetRef</code>, missing target or RBAC problem.</td></tr>
+<tr><td><code>ScalingActive</code> False</td><td><code>FailedGetResourceMetric</code>, <code>FailedGetPodsMetric</code>, <code>FailedGetExternalMetric</code></td><td>The metric could not be read. The message says why: missing requests, no metrics API, unknown metric name.</td></tr>
+<tr><td><code>ScalingActive</code> False</td><td><code>ScalingDisabled</code></td><td>Someone set the target's replicas to 0; the HPA treats that as maintenance mode and stops.</td></tr>
+<tr><td><code>ScalingLimited</code> True</td><td><code>TooManyReplicas</code>, <code>TooFewReplicas</code></td><td>The algorithm wants more than <code>maxReplicas</code> or fewer than <code>minReplicas</code>. If <code>TooManyReplicas</code> persists, you are under-provisioned.</td></tr>
+</tbody>
+</table>
+</div>
+
+<aside class="note debug">
+<p class="note-t">Debug it: TARGETS shows &lt;unknown&gt;</p>
+<p><strong>Symptom:</strong> <code>kubectl get hpa</code> shows <code>cpu: &lt;unknown&gt;/60%</code> and replicas never change. <strong>Check:</strong> <code>kubectl describe hpa checkout -n tidewater</code> and read the <code>ScalingActive</code> message. <code>missing request for cpu in container ...</code> means a container, often an injected sidecar, has no CPU request; fix the request or use <code>ContainerResource</code>. <code>unable to get metrics for resource cpu: no metrics returned from resource metrics API</code> means metrics-server is missing or broken; go back to <a class="xref" href="#c22-metrics-server"></a>. For custom metrics, <code>kubectl get --raw "/apis/custom.metrics.k8s.io/v1beta1/namespaces/tidewater/pods/*/http_requests_per_second"</code> shows exactly what the adapter returns. An empty item list means the adapter rule does not match your series. A brand-new HPA also shows <code>&lt;unknown&gt;</code> for its first sync or two; wait 30 seconds before debugging.</p>
+</aside>
+
+<aside class="note debug">
+<p class="note-t">Debug it: the HPA will not scale up</p>
+<p><strong>Symptom:</strong> latency is high, the HPA shows a high value, and replicas stay put. <strong>Check, in order:</strong> (1) <code>ScalingLimited True TooManyReplicas</code>: you hit <code>maxReplicas</code>. Raise it, and confirm the node pool's maximum can hold the extra Pods. (2) The ratio is inside the tolerance: 65% against 60% is not enough. (3) Many Pods are unready: <code>kubectl get pods -l app=checkout</code>. Unready Pods count as 0% during scale-up, which can cancel it. (4) The new Pods exist but are <code>Pending</code>: the HPA did its job and the problem is node capacity, covered in <a class="xref" href="#c22-cluster-autoscaler"></a>.</p>
+</aside>
+
+<aside class="note gotcha">
+<p class="note-t">Gotcha: memory rarely makes a good HPA metric</p>
+<p>The JVM in <code>payments</code>, the Go runtime and Node.js all keep memory they have allocated, and rarely give it back to the operating system when load falls. An HPA on memory utilization scales <code>payments</code> up during the morning peak and then never scales down, because memory per Pod stays high. Scale on CPU, request rate or queue depth, and treat memory as a sizing problem for the VPA and for the right runtime flags (<a class="xref" href="#ch-25">Chapter 25</a>).</p>
+</aside>
+
+<aside class="note prod">
+<p class="note-t">In production: alert on a pinned HPA</p>
+<p>An HPA stuck at <code>maxReplicas</code> is a capacity incident in waiting. kube-state-metrics (<a class="xref" href="#ch-24">Chapter 24</a>) exports HPA conditions, so alert when <code>kube_horizontalpodautoscaler_status_condition{condition="ScalingLimited",status="true"}</code> stays at 1 for more than 15 minutes, or when <code>kube_horizontalpodautoscaler_status_current_replicas</code> equals <code>kube_horizontalpodautoscaler_spec_max_replicas</code>. Review every <code>maxReplicas</code> quarterly against real peaks.</p>
+</aside>
+
+<div class="incident">
+  <div class="inc-head"><p class="inc-title">The HPA that fought Argo CD</p><p class="inc-tag">Incident file</p></div>
+  <dl>
+    <dt>Symptom</dt><dd><p>On a busy Saturday, <code>checkout</code> p99 latency spiked to 3 seconds roughly every three minutes, then recovered. Dashboards showed the replica count as a sawtooth: climbing to 14, dropping to 3, climbing again.</p></dd>
+    <dt>Investigation</dt><dd><p><code>kubectl get events -n tidewater-prod --sort-by=.lastTimestamp</code> showed the pattern clearly: <code>ScalingReplicaSet ... Scaled down replica set checkout-6c9b7d5f4 from 14 to 3</code>, followed about 30 seconds later by the HPA's <code>SuccessfulRescale New size: 9</code> and then <code>New size: 14</code>. The scale-downs did not come from the HPA. Each one lined up with an Argo CD sync of the <code>checkout</code> application, which showed <code>OutOfSync</code> on the field <code>spec.replicas</code> after every HPA change.</p></dd>
+    <dt class="rc">Root cause</dt><dd><p>The Deployment manifest in Git still contained <code>replicas: 3</code> from before the HPA existed. Argo CD, the GitOps controller that keeps the cluster equal to Git (<a class="xref" href="#ch-27">Chapter 27</a>), ran with automatic self-heal. Every time the HPA raised the replica count, Argo CD saw drift and "healed" it back to 3. The HPA then had to climb again from 3, through policy steps and Pod start-up, while the remaining Pods were overloaded.</p></dd>
+    <dt class="fix">Fix</dt><dd><p>Removed <code>spec.replicas</code> from the manifest. To avoid a one-time drop to the default of 1 replica, the team first told Argo CD to ignore the field (<code>ignoreDifferences</code> with the JSON pointer <code>/spec/replicas</code> for the Deployment, plus the <code>RespectIgnoreDifferences=true</code> sync option), synced, and only then deleted the line from Git.</p></dd>
+    <dt>Prevention</dt><dd><p>A CI check now fails any pull request that sets <code>spec.replicas</code> on a workload targeted by an HPA or a KEDA ScaledObject. The same rule applies to plain <code>kubectl apply</code> and Helm: whoever owns the replica count must be the only writer of it.</p></dd>
+  </dl>
+</div>
+
+<aside class="note lab">
+<p class="note-t">Try it: watch an HPA work</p>
+<p>In the <code>codex</code> cluster, create a CPU-hungry stand-in for <code>checkout</code> using the image the Kubernetes docs use for this purpose: <code>kubectl -n tidewater create deployment checkout --image=registry.k8s.io/hpa-example --port=80</code>, then <code>kubectl -n tidewater set resources deployment checkout --requests=cpu=200m</code> and <code>kubectl -n tidewater expose deployment checkout --port=80</code>. Create the HPA with <code>kubectl -n tidewater autoscale deployment checkout --cpu=50% --min=1 --max=8</code> (older kubectl versions spell the flag <code>--cpu-percent=50</code>). In a second terminal run <code>kubectl -n tidewater get hpa checkout -w</code>. Generate load with <code>kubectl -n tidewater run load --rm -it --image=busybox:1.36 --restart=Never -- /bin/sh -c "while true; do wget -q -O- http://checkout; done"</code>. Note how many seconds pass between starting the load and the first change in <code>REPLICAS</code>, and compare with the scale-lag estimate. Stop the load and time the scale-down: it should start about five minutes later. Then <code>kubectl edit hpa</code>, add <code>behavior.scaleDown.stabilizationWindowSeconds: 60</code>, and repeat.</p>
+</aside>

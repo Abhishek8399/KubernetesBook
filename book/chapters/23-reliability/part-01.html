@@ -1,0 +1,33 @@
+<h2 id="c23-objective">Put the customer in the denominator</h2>
+
+<p>Define a good checkout as a valid attempt that returns a correct order confirmation within two seconds. At 99.9% over one million eligible attempts the budget is 1,000 bad attempts. If a rollout consumes 600, 400 remain for that window. Count each attempt once even if it is both slow and unsuccessful. Decide how to identify retries and exclude invalid traffic before trouble starts.</p>
+
+<p>An observed 1% bad rate burns a 0.1% allowance ten times as fast as sustainable. Pair a short window with a longer one so that a sharp sustained problem pages promptly and brief noise does not dominate. Also inspect low-volume periods where a single failure changes the ratio sharply.</p>
+
+<h2 id="c23-drain">What a budget can block</h2>
+
+<pre class="code" data-lang="yaml"><code>apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata: {name: checkout, namespace: shop}
+spec:
+  minAvailable: 2
+  selector:
+    matchLabels: {app: checkout}</code></pre>
+
+<p>For three healthy matches one eviction can normally proceed. With only two healthy matches, voluntary eviction of a healthy Pod may wait. Check disruptionsAllowed before maintenance. A sudden node loss, direct deletion or a Deployment rollout does not obey this budget like an eviction request. Independent safeguards are needed for each.</p>
+
+<h2 id="c23-outage">Rehearse losing the busiest zone</h2>
+
+<p>Six replicas serve 30 orders per second each at acceptable tail latency. With a 2/2/2 spread, four remain after zone loss. At a peak of 125 they can serve only 120. With eight spread 3/3/2, at least five remain and can serve 150. Check database and network headroom under the same failure. Healthy replicas in a zone without access to the primary do not count.</p>
+
+<h2 id="c23-recovery">Two promises for data</h2>
+
+<p>The recovery time objective is the tolerated outage duration. The recovery point objective bounds lost changes. A backup every hour alone cannot promise five minutes of data loss. A restore taking two hours cannot support a thirty-minute recovery promise. Include detection, authorization, provisioning, replay, verification and traffic cutover.</p>
+
+<aside class="note lab"><p class="note-t">Try it</p><p>Plan a tabletop drill. Assign incident lead, communications and operator roles. Remove one zone on paper, freeze unrelated releases and decide the first reversible action. End only after a fresh synthetic order can be read back exactly once.</p></aside>
+
+<div class="recap"><p class="note-t">Keep this in mind</p><p>Measure availability from customer outcomes. Budget voluntary maintenance and unplanned loss separately.</p></div>
+
+<div class="quiz"><p class="note-t">Check your reasoning</p><details><summary>Why is a drain blocked with a green dashboard?</summary><p>A strict disruption budget can leave no voluntary disruptions available even when current traffic is healthy.</p></details></div>
+
+<p class="deeper"><a href="https://kubernetes.io/docs/concepts/workloads/pods/disruptions/">Go deeper · Reliability Engineering on Kubernetes</a></p>

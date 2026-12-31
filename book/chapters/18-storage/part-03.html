@@ -1,0 +1,147 @@
+<h2 id="c18-storageclass">StorageClasses and dynamic provisioning</h2>
+
+<p>Creating PVs by hand does not scale. Nobody wants to file a ticket for every claim. A <dfn>StorageClass</dfn> is a recipe for making volumes on demand: which driver to call, with which parameters, and what to do with the volume afterwards. When a claim names a class and no existing PV fits, the class's driver creates a new disk and a PV to match. This is <dfn>dynamic provisioning</dfn>, and it is how almost every PV in a modern cluster is born.</p>
+
+<h3 id="c18-sc-fields">Anatomy of a StorageClass</h3>
+
+<p>This is the class Tidewater uses for <code>orders-db</code> on AKS:</p>
+
+<pre class="code" data-lang="yaml" data-title="orders-db-premium-sc.yaml"><code>apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: orders-db-premium
+provisioner: disk.csi.azure.com
+parameters:
+  skuName: Premium_ZRS
+  csi.storage.k8s.io/fstype: ext4
+reclaimPolicy: Retain
+volumeBindingMode: WaitForFirstConsumer
+allowVolumeExpansion: true
+mountOptions:
+  - noatime</code></pre>
+
+<div class="tbl-wrap">
+<table>
+<thead><tr><th>Field</th><th>Default</th><th>What it does</th></tr></thead>
+<tbody>
+<tr><td><code>provisioner</code></td><td>required</td><td>The driver that creates volumes, such as <code>disk.csi.azure.com</code>. <code>kubernetes.io/no-provisioner</code> means "static PVs only"</td></tr>
+<tr><td><code>parameters</code></td><td>none</td><td>Opaque key/value pairs passed to the driver: disk SKU, file system, IOPS. Each driver documents its own keys. Keys prefixed <code>csi.storage.k8s.io/</code> are read by the CSI sidecars, not the driver</td></tr>
+<tr><td><code>reclaimPolicy</code></td><td><code>Delete</code></td><td>Copied into every PV the class creates</td></tr>
+<tr><td><code>volumeBindingMode</code></td><td><code>Immediate</code></td><td>When to provision: as soon as the claim exists, or only once a Pod needs it</td></tr>
+<tr><td><code>allowVolumeExpansion</code></td><td><code>false</code></td><td>Whether claims of this class may grow</td></tr>
+<tr><td><code>mountOptions</code></td><td>none</td><td>Extra options for every mount. Not validated: a bad option fails the mount, not the apply</td></tr>
+<tr><td><code>allowedTopologies</code></td><td>all</td><td>Restricts provisioning to certain zones</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Apart from <code>allowVolumeExpansion</code>, these fields cannot be changed once the class exists. To change a parameter you create a new class. Changing the class does not touch existing PVs either, because each PV copied what it needed when it was created.</p>
+
+<h3 id="c18-default-class">The default class</h3>
+
+<p>A class with the annotation <code>storageclass.kubernetes.io/is-default-class: "true"</code> is the cluster's <dfn>default StorageClass</dfn>. An admission plugin writes its name into any claim that leaves <code>storageClassName</code> out. There is a subtle difference between leaving the field out and setting it to an empty string. Omitted means "give me the default". <code>storageClassName: ""</code> means "no class at all: bind me only to a pre-created PV without a class". If a claim without a class is created while the cluster has no default, it waits. When a default appears later, Kubernetes assigns it retroactively <span class="ver">v1.28+</span>.</p>
+
+<pre class="term"><code>$ kubectl get storageclass
+NAME                    PROVISIONER          RECLAIMPOLICY   VOLUMEBINDINGMODE      ALLOWVOLUMEEXPANSION   AGE
+azurefile-csi           file.csi.azure.com   Delete          Immediate              true                   412d
+azurefile-csi-premium   file.csi.azure.com   Delete          Immediate              true                   412d
+default (default)       disk.csi.azure.com   Delete          WaitForFirstConsumer   true                   412d
+managed-csi             disk.csi.azure.com   Delete          WaitForFirstConsumer   true                   412d
+managed-csi-premium     disk.csi.azure.com   Delete          WaitForFirstConsumer   true                   412d
+orders-db-premium       disk.csi.azure.com   Retain          WaitForFirstConsumer   true                   96d</code></pre>
+
+<aside class="note gotcha">
+<p class="note-t">Gotcha: two defaults, or none</p>
+<p>If two classes carry the default annotation, Kubernetes uses the most recently created one, and which one that is depends on install order. Some managed clusters ship with no default at all: EKS stopped marking its <code>gp2</code> class as default on clusters created at 1.30 or later. Helm charts that omit <code>storageClassName</code> then leave their claims <code>Pending</code>. Check with <code>kubectl get sc</code> on day one and make the default an explicit, reviewed choice.</p>
+</aside>
+
+<h3 id="c18-binding-mode">Immediate versus WaitForFirstConsumer</h3>
+
+<p>With <code>volumeBindingMode: Immediate</code>, the disk is created the moment the claim exists, before any Pod has been scheduled. On a single-zone cluster that is harmless. On a multi-zone cluster it is a trap. A zonal disk can only attach to VMs in its own zone, and the provisioner had to pick a zone without knowing anything about the Pod that will use it. If the Pod also has its own constraints, such as a node pool that exists only in zone 3, the scheduler can never satisfy both, and the Pod stays <code>Pending</code> forever.</p>
+
+<p><code>WaitForFirstConsumer</code> reverses the order. The claim stays <code>Pending</code> until a Pod that uses it is created. The scheduler then treats the unbound claim as one more constraint, picks a node that satisfies everything else, and records its choice on the claim in the annotation <code>volume.kubernetes.io/selected-node</code>. The provisioner creates the disk in that node's zone. <a class="xref" href="#c18-fig-binding-modes"></a> compares the two.</p>
+
+<figure class="fig" id="c18-fig-binding-modes">
+<div class="fig-frame">
+<svg viewBox="0 0 960 400" role="img" aria-label="Top panel, Immediate: the disk is created in zone 1 when the claim is made, then the Pod needs the db node pool in zone 3, so it can never attach and stays Pending. Bottom panel, WaitForFirstConsumer: the scheduler first picks a node in zone 3, then the disk is created in zone 3 and attaches.">
+  <rect class="d-soft" x="16" y="16" width="928" height="176" rx="10"/>
+  <text class="t-h" x="32" y="48">Immediate</text>
+  <text class="t-sm" x="32" y="68">disk first, Pod later</text>
+  <g class="d-step bad"><circle cx="42" cy="104" r="10"/><text x="42" y="108">1</text></g>
+  <text class="t-sm" x="60" y="108">disk made at once</text>
+  <g class="d-step bad"><circle cx="42" cy="136" r="10"/><text x="42" y="140">2</text></g>
+  <text class="t-sm" x="60" y="140">Pod needs zone 3</text>
+
+  <rect class="d-zone" x="232" y="32" width="224" height="144" rx="10"/>
+  <text class="t-cap" x="248" y="54">Zone 1</text>
+  <rect class="d-zone" x="472" y="32" width="224" height="144" rx="10"/>
+  <text class="t-cap" x="488" y="54">Zone 2</text>
+  <rect class="d-zone" x="712" y="32" width="224" height="144" rx="10"/>
+  <text class="t-cap" x="728" y="54">Zone 3</text>
+
+  <g class="d-step bad"><circle cx="248" cy="120" r="10"/><text x="248" y="124">1</text></g>
+  <rect class="d-store" x="272" y="96" width="152" height="48" rx="8"/>
+  <text class="t-mid" x="348" y="125">Azure disk</text>
+  <g class="d-step bad"><circle cx="728" cy="84" r="10"/><text x="728" y="88">2</text></g>
+  <rect class="d-box" x="744" y="72" width="176" height="88" rx="8"/>
+  <text class="t-sm" x="756" y="92">db pool node</text>
+  <rect class="d-bad" x="760" y="104" width="144" height="40" rx="6"/>
+  <text class="t-mono t-mid" x="832" y="129">orders-db-0</text>
+  <line class="d-ln bad dash" x1="424" y1="120" x2="740" y2="120" marker-end="url(#ah-bad)"/>
+  <text class="t-sm t-bad t-mid" x="584" y="108">different zone</text>
+  <text class="t-sm t-bad t-mid" x="584" y="144">Pod stays Pending</text>
+
+  <rect class="d-soft" x="16" y="208" width="928" height="176" rx="10"/>
+  <text class="t-h" x="32" y="240">WaitForFirstConsumer</text>
+  <text class="t-sm" x="32" y="260">Pod first, disk follows</text>
+  <g class="d-step"><circle cx="42" cy="296" r="10"/><text x="42" y="300">1</text></g>
+  <text class="t-sm" x="60" y="300">scheduler picks node</text>
+  <g class="d-step"><circle cx="42" cy="328" r="10"/><text x="42" y="332">2</text></g>
+  <text class="t-sm" x="60" y="332">disk made in its zone</text>
+
+  <rect class="d-zone" x="232" y="224" width="224" height="144" rx="10"/>
+  <text class="t-cap" x="248" y="246">Zone 1</text>
+  <rect class="d-zone" x="472" y="224" width="224" height="144" rx="10"/>
+  <text class="t-cap" x="488" y="246">Zone 2</text>
+  <rect class="d-zone" x="712" y="224" width="224" height="144" rx="10"/>
+  <text class="t-cap" x="728" y="246">Zone 3</text>
+
+  <g class="d-step"><circle cx="728" cy="280" r="10"/><text x="728" y="284">1</text></g>
+  <rect class="d-pod" x="744" y="260" width="176" height="40" rx="6"/>
+  <text class="t-mono t-mid" x="832" y="285">orders-db-0</text>
+  <g class="d-step"><circle cx="728" cy="340" r="10"/><text x="728" y="344">2</text></g>
+  <rect class="d-store" x="744" y="320" width="176" height="40" rx="8"/>
+  <text class="t-mid" x="832" y="345">Azure disk</text>
+  <line class="d-ln acc" x1="832" y1="300" x2="832" y2="316" marker-end="url(#ah-acc)"/>
+  <text class="t-sm" x="488" y="300">selected-node annotation</text>
+  <text class="t-sm" x="488" y="318">tells the provisioner</text>
+  <text class="t-sm" x="488" y="336">which zone to use</text>
+</svg>
+</div>
+<figcaption>With Immediate binding the disk's zone is a guess made before the Pod exists. WaitForFirstConsumer lets the scheduler choose the node first, so the disk is created where the Pod can actually reach it.</figcaption>
+</figure>
+
+<aside class="note prod">
+<p class="note-t">In production</p>
+<p>Use <code>WaitForFirstConsumer</code> for every class that provisions zonal block storage. The built-in disk classes on AKS and GKE's <code>standard-rwo</code> class already do. <code>Immediate</code> is fine for regional or network storage that every zone can reach, such as Azure Files, EFS and Filestore, and for single-zone clusters. One side effect to know: a WaitForFirstConsumer claim that no Pod uses stays <code>Pending</code> with the event <code>waiting for first consumer to be created before binding</code>. That is normal, not an error.</p>
+</aside>
+
+<h3 id="c18-dynamic-flow">Dynamic provisioning, end to end</h3>
+
+<p>Here is what happens when the <code>orders-db</code> StatefulSet creates its first claim, <code>data-orders-db-0</code>, against the class above. The CSI pieces named here are explained in the next section.</p>
+
+<ol class="steps">
+  <li><strong>The claim is created.</strong> It names <code>orders-db-premium</code>. If it named no class, admission would fill in the default.</li>
+  <li><strong>The PV controller looks for a match.</strong> It finds no existing PV, sees that the class has an external provisioner, and marks the claim with the annotation <code>volume.kubernetes.io/storage-provisioner: disk.csi.azure.com</code>. Because the class waits for a consumer, nothing is provisioned yet.</li>
+  <li><strong>The scheduler picks a node.</strong> When Pod <code>orders-db-0</code> appears, the scheduler's volume binding logic chooses a node and writes it into the claim's <code>selected-node</code> annotation.</li>
+  <li><strong>The provisioner creates the disk.</strong> The Azure Disk driver's provisioner sees a claim addressed to it, calls the driver's <code>CreateVolume</code> with the size, the class parameters and the selected node's topology, and the driver creates the disk through the Azure API.</li>
+  <li><strong>A PV appears and binds.</strong> The provisioner creates a PV with <code>claimRef</code> already pointing at the claim, the class's reclaim policy, and node affinity describing where the disk can attach. The PV controller completes the binding, and the scheduler binds the Pod to its node.</li>
+</ol>
+
+<pre class="term"><code>$ kubectl get events -n tidewater --field-selector involvedObject.name=data-orders-db-0
+LAST SEEN   TYPE     REASON                  OBJECT                                   MESSAGE
+52s         Normal   WaitForFirstConsumer    persistentvolumeclaim/data-orders-db-0   waiting for first consumer to be created before binding
+51s         Normal   Provisioning            persistentvolumeclaim/data-orders-db-0   External provisioner is provisioning volume for claim "tidewater/data-orders-db-0"
+48s         Normal   ProvisioningSucceeded   persistentvolumeclaim/data-orders-db-0   Successfully provisioned volume pvc-6f1d2c3a-8e4b-4a7f-9c1e-2b5d8a7f3e90</code></pre>
+
+<p>Three seconds from <code>Provisioning</code> to <code>ProvisioningSucceeded</code> is typical for a cloud disk. If the claim sits on an <code>ExternalProvisioning</code> event and nothing more, the provisioner for that driver is not running or not healthy. That is the first thing to check in <a class="xref" href="#c18-troubleshooting"></a>.</p>

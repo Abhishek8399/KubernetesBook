@@ -1,0 +1,108 @@
+<h2 id="c18-day2">Changing volumes: expansion, attributes, snapshots and clones</h2>
+
+<p>A volume's life does not end at provisioning. Databases outgrow their disks, traffic peaks need more IOPS, and every risky change needs a copy to roll back to. CSI gives each of these its own API.</p>
+
+<h3 id="c18-expansion">Expanding a volume</h3>
+
+<p>If the claim's class has <code>allowVolumeExpansion: true</code>, you grow a volume by raising the claim's request. Expansion then happens in two phases. In the controller phase, the external-resizer calls <code>ControllerExpandVolume</code> and the cloud enlarges the disk. In the node phase, the kubelet calls <code>NodeExpandVolume</code> and the driver grows the file system (with <code>resize2fs</code> for ext4 or <code>xfs_growfs</code> for xfs). Most cloud drivers, Azure Disk included, do both while the volume stays mounted and in use: <dfn>online expansion</dfn>. A driver that supports only offline expansion leaves the claim with the condition <code>FileSystemResizePending</code> until the Pod restarts and the volume is mounted again.</p>
+
+<pre class="term"><code>$ kubectl patch pvc data-orders-db-0 -n tidewater -p '{"spec":{"resources":{"requests":{"storage":"512Gi"}}}}'
+persistentvolumeclaim/data-orders-db-0 patched
+$ kubectl get pvc data-orders-db-0 -n tidewater -o jsonpath='{.status.capacity.storage}{"\n"}'
+512Gi</code></pre>
+
+<p><code>spec.resources.requests.storage</code> is what you asked for. <code>status.capacity.storage</code> is what you have, and it changes only when the expansion has finished. Expansion is one-way: a PV can never shrink. If you request too much by mistake, say 5 TiB instead of 512 GiB, and the expansion fails on quota, you can lower the request again as long as it stays above the current capacity <span class="ver">v1.34+</span>. Failures show as the claim conditions <code>ControllerResizeError</code> or <code>NodeResizeError</code>.</p>
+
+<h3 id="c18-vac">VolumeAttributesClass: changing performance in place</h3>
+
+<p>For most of Kubernetes' history, a disk's performance tier was fixed by its StorageClass at creation. Changing it meant a new disk and a data migration. A <dfn>VolumeAttributesClass</dfn> <span class="ver">v1.34 stable</span> holds only the mutable attributes of a volume, such as provisioned IOPS and throughput. A claim refers to one through <code>spec.volumeAttributesClassName</code>. When you change that field, the external-resizer calls <code>ControllerModifyVolume</code> and the cloud changes the live disk without detaching it.</p>
+
+<p>Tidewater's <code>cache</code> StatefulSet persists Redis to Premium SSD v2 disks, whose IOPS and throughput are set independently of size. Before Black Friday the team raises them, and afterwards lowers them again:</p>
+
+<pre class="code" data-lang="yaml" data-title="cache-peak-vac.yaml"><code>apiVersion: storage.k8s.io/v1
+kind: VolumeAttributesClass
+metadata:
+  name: pv2-peak
+driverName: disk.csi.azure.com
+parameters:
+  DiskIOPSReadWrite: "12000"
+  DiskMBpsReadWrite: "400"</code></pre>
+
+<pre class="term"><code>$ kubectl patch pvc data-cache-0 -n tidewater -p '{"spec":{"volumeAttributesClassName":"pv2-peak"}}'
+persistentvolumeclaim/data-cache-0 patched
+$ kubectl get pvc data-cache-0 -n tidewater -o jsonpath='{.status.currentVolumeAttributesClassName}{"\n"}'
+pv2-peak</code></pre>
+
+<p>The parameter keys belong to the driver. The Azure Disk driver accepts the same IOPS and throughput keys it uses in a StorageClass; the EBS driver uses <code>iops</code>, <code>throughput</code> and <code>type</code>. Clouds also limit how often a disk's performance may change, so treat a VolumeAttributesClass as a planned operation and not an autoscaling knob. While a change is pending the claim's <code>status.modifyVolumeStatus</code> says so, and a failure appears as a <code>ModifyVolumeError</code> condition.</p>
+
+<h3 id="c18-snapshots">Snapshots</h3>
+
+<p>A <dfn>volume snapshot</dfn> is a point-in-time copy of a volume made by the storage system, usually in seconds and often incrementally. Kubernetes models it with three objects that mirror the PV trio exactly:</p>
+
+<div class="tbl-wrap">
+<table>
+<thead><tr><th>Snapshot object</th><th>Scope</th><th>Like a</th><th>Role</th></tr></thead>
+<tbody>
+<tr><td><code>VolumeSnapshotClass</code></td><td>Cluster</td><td>StorageClass</td><td>Which driver, with which parameters, and the <code>deletionPolicy</code> (<code>Delete</code> or <code>Retain</code>)</td></tr>
+<tr><td><code>VolumeSnapshot</code></td><td>Namespace</td><td>PVC</td><td>The user's request: "snapshot this claim"</td></tr>
+<tr><td><code>VolumeSnapshotContent</code></td><td>Cluster</td><td>PV</td><td>The real snapshot in the storage system, with its handle</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>These are CRDs, not built-in types. A cluster needs the snapshot CRDs, the cluster-wide <dfn>snapshot controller</dfn> (which binds snapshots to contents, the way the PV controller binds claims to volumes) and a driver with the snapshotter sidecar. AKS, EKS and GKE can install all three for you; on kind you install them yourself. Here is the snapshot Tidewater takes before every PostgreSQL major upgrade:</p>
+
+<pre class="code" data-lang="yaml" data-title="orders-db-snapshot.yaml" data-hl="6,8,18"><code>apiVersion: snapshot.storage.k8s.io/v1
+kind: VolumeSnapshotClass
+metadata:
+  name: azuredisk-incr
+driver: disk.csi.azure.com
+deletionPolicy: Retain
+parameters:
+  incremental: "true"
+---
+apiVersion: snapshot.storage.k8s.io/v1
+kind: VolumeSnapshot
+metadata:
+  name: orders-db-0-pre-upgrade
+  namespace: tidewater
+spec:
+  volumeSnapshotClassName: azuredisk-incr
+  source:
+    persistentVolumeClaimName: data-orders-db-0</code></pre>
+
+<p>Wait until <code>readyToUse</code> is true before relying on it. To restore, create a new claim whose <code>dataSource</code> points at the snapshot. The new volume must be at least the snapshot's restore size:</p>
+
+<pre class="code" data-lang="yaml" data-title="orders-db-restore-from-snapshot.yaml" data-hl="12-15"><code>apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: orders-db-rollback
+  namespace: tidewater
+spec:
+  accessModes: ["ReadWriteOnce"]
+  storageClassName: orders-db-premium
+  resources:
+    requests:
+      storage: 512Gi
+  dataSource:
+    apiGroup: snapshot.storage.k8s.io
+    kind: VolumeSnapshot
+    name: orders-db-0-pre-upgrade</code></pre>
+
+<aside class="note gotcha">
+<p class="note-t">Gotcha: a snapshot is crash-consistent, and it is not a backup</p>
+<p>A snapshot captures the disk as if the power had been cut at that instant. PostgreSQL recovers from that by replaying its write-ahead log, but an application that keeps state in memory may not. For application consistency, quiesce first: <code>fsfreeze</code>, a database checkpoint, or the database's own backup tool. And a cloud snapshot normally lives in the same region and subscription as the disk. It protects against a bad migration, not against losing the region or the account. Copy snapshots elsewhere or use a backup tool such as Velero (<a class="xref" href="#c18-velero"></a>) for that.</p>
+</aside>
+
+<h3 id="c18-cloning">Clones, populators and group snapshots</h3>
+
+<p>A <dfn>clone</dfn> is a new volume pre-filled from an existing claim. Set the new claim's <code>dataSource</code> to <code>kind: PersistentVolumeClaim</code> with the source's name. The source must be in the same namespace and use the same driver, and the clone must be at least as large. Tidewater clones <code>data-orders-db-0</code> to rehearse schema migrations against real data without touching production.</p>
+
+<p><code>dataSource</code> accepts only claims and snapshots. Its newer sibling <code>dataSourceRef</code> can point at any custom resource that a <dfn>volume populator</dfn> controller understands <span class="ver">v1.33 stable</span>, for example "fill this volume from that backup in object storage". Backup tools and data platforms use it to create pre-filled volumes through the normal claim workflow.</p>
+
+<p>A <dfn>VolumeGroupSnapshot</dfn> <span class="ver">v1.36 stable</span> snapshots several claims, selected by label, at the same instant. That matters when one application spreads its state across volumes, such as a database with its data and its write-ahead log on separate disks. Separate snapshots taken seconds apart would not match each other; a group snapshot is crash-consistent across all of them.</p>
+
+<aside class="note cloud">
+<p class="note-t">On AKS, EKS and GKE</p>
+<p>On AKS, the Azure Disk and Azure Files CSI drivers support expansion, snapshots and clones; enable the snapshot controller with the cluster (<code>az aks update --enable-snapshot-controller</code> on an existing one). Azure Disk snapshots are incremental and regional, so restoring one is also how you move a zonal disk's data into another zone. On EKS, install the EBS CSI driver add-on and the snapshot controller add-on; EBS snapshots live in S3 and can be restored in any zone of the region. GKE enables snapshots for its Persistent Disk driver out of the box.</p>
+</aside>

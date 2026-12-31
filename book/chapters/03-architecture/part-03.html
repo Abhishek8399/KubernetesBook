@@ -1,0 +1,223 @@
+<h2 id="c03-etcd">etcd: the cluster's memory</h2>
+
+<p><dfn>etcd</dfn> is a distributed, strongly consistent key-value store. Strongly consistent means that once etcd acknowledges a write, every later read from any member returns that write or something newer; you can never read the past by accident. Kubernetes stores every API object in etcd, and the API server is its only client. Lose etcd without a backup and the cluster has forgotten every object you ever created, even though the containers keep running for a while.</p>
+
+<p>Kubernetes uses etcd rather than a general database because etcd has exactly what a control plane needs: built-in watches, a history of every key that makes "changes since X" queries cheap, and built-in replication that survives the loss of a machine. The data set is small, a few gigabytes at most even in large clusters.</p>
+
+<h3 id="c03-etcd-keys">What lives in etcd</h3>
+
+<p>Each object is one key. The layout is <code>/registry/&lt;resource&gt;/&lt;namespace&gt;/&lt;name&gt;</code> for namespaced objects and <code>/registry/&lt;resource&gt;/&lt;name&gt;</code> for cluster-scoped ones. Custom resources include their API group: a cert-manager Certificate lives under <code>/registry/cert-manager.io/certificates/</code>. A few names are historical: Nodes are stored under <code>/registry/minions/</code>, a name from the project's earliest days.</p>
+
+<pre class="term"><code>$ alias ectl='kubectl -n kube-system exec etcd-codex-control-plane -- etcdctl --endpoints=https://127.0.0.1:2379 --cacert=/etc/kubernetes/pki/etcd/ca.crt --cert=/etc/kubernetes/pki/etcd/server.crt --key=/etc/kubernetes/pki/etcd/server.key'
+$ ectl get /registry/deployments --prefix --keys-only
+/registry/deployments/kube-system/coredns
+
+/registry/deployments/local-path-storage/local-path-provisioner
+
+/registry/deployments/tidewater/checkout
+
+$ ectl get /registry/minions --prefix --keys-only
+/registry/minions/codex-control-plane
+
+/registry/minions/codex-worker
+</code></pre>
+
+<p>(<code>etcdctl</code> prints a blank line after each key; that is normal.) The values are not JSON. The API server stores objects as Protocol Buffers, a compact binary encoding, behind a short <code>k8s</code> prefix. JSON and YAML exist only at the API's edge for humans and clients.</p>
+
+<p>Secrets are stored as plain bytes unless you configure encryption at rest, in which case the stored value starts with a marker such as <code>k8s:enc:kms:v2:</code> (<a class="xref" href="#ch-09">Chapter 9</a>). Anyone who can read etcd, or an etcd backup, can read every Secret. Treat etcd snapshots like a password vault.</p>
+
+<p>etcd does <em>not</em> hold logs, metrics, images or volume contents. That is why it stays small, and why backing up etcd never backs up your databases (<a class="xref" href="#ch-23">Chapter 23</a>).</p>
+
+<h3 id="c03-etcd-revisions">Revisions: how etcd remembers change</h3>
+
+<p>etcd never overwrites a value in place. Every write transaction increments a single counter for the whole store, the <dfn>revision</dfn>, and records the new values at that revision. Older values stay readable until they are compacted. This design is called multi-version concurrency control (MVCC).</p>
+
+<p>Kubernetes exposes the revision at which an object last changed as <code>metadata.resourceVersion</code>. Watches use it ("send me every change after revision 48121"), and so do updates ("write this only if the object is still at revision 48121"), which stops two writers from silently overwriting each other (<a class="xref" href="#ch-04">Chapter 4</a>). The API server compacts history older than five minutes (the <code>--etcd-compaction-interval</code> default), so a watcher that falls further behind receives <code>410 Gone</code> and must list everything again.</p>
+
+<aside class="note deep">
+<p class="note-t">Under the hood: compaction is not defragmentation</p>
+<p>etcd keeps its data in a single B+tree file managed by an embedded library called bbolt, plus a write-ahead log. Compaction marks old revisions as free space <em>inside</em> that file, so new writes reuse it, but the file on disk does not shrink. Defragmentation rewrites the file to give space back to the filesystem, and it blocks the member while it runs, so you defragment one member at a time. The size quota in the next section counts the file size, which is why a cluster can hit "database space exceeded" with little live data: it needs a defrag, not more objects deleted. Procedures are in <a class="xref" href="#ch-26">Chapter 26</a>.</p>
+</aside>
+
+<h3 id="c03-raft">Raft in plain words</h3>
+
+<p>A single etcd machine is a single point of failure, so production clusters run etcd as several <dfn>members</dfn> (three or five) that hold identical copies of the data. They keep those copies identical with <dfn>Raft</dfn>, a consensus algorithm: a way for a group of machines to agree on one ordered list of changes, as long as a majority of them are alive and can reach each other.</p>
+
+<p>At any moment one member is the <dfn>leader</dfn> and the others are <dfn>followers</dfn>. Only the leader accepts writes; followers that receive a write forward it to the leader. The leader sends a heartbeat to every follower every 100 ms (etcd's default <code>--heartbeat-interval</code>). If a follower hears nothing for its election timeout (1,000 ms by default, randomized a little per member so they do not all react at once), it assumes the leader is gone, becomes a candidate, increments the <dfn>term</dfn> (an election counter) and asks the others for votes. A candidate that collects votes from a majority becomes the new leader. Each member votes at most once per term, and only for a candidate whose log is at least as complete as its own, so a member that missed recent writes can never win.</p>
+
+<p>A write then flows as <a class="xref" href="#c03-fig-raft-write"></a> shows:</p>
+
+<figure class="fig" id="c03-fig-raft-write">
+<div class="fig-frame">
+<svg viewBox="0 0 960 376" role="img" aria-label="The API server sends a Put to the etcd leader; the leader writes it to its write-ahead log and sends AppendEntries to two followers; as soon as one follower acknowledges, two of three members hold the entry, so the leader commits it, applies it and replies to the API server; the slow follower's acknowledgment arrives later and is not needed.">
+  <!-- api server -->
+  <rect class="d-cp" x="24" y="168" width="136" height="64" rx="8"/>
+  <text class="t-b t-mid" x="92" y="195">kube-apiserver</text>
+  <text class="t-sm t-mid" x="92" y="213">etcd client</text>
+
+  <!-- leader -->
+  <rect class="d-store" x="320" y="128" width="224" height="144" rx="8"/>
+  <text class="t-b t-mid" x="432" y="154">etcd-1 (leader)</text>
+  <rect class="d-box" x="344" y="172" width="160" height="36" rx="6"/>
+  <text class="t-sm t-mid" x="424" y="195">WAL on disk</text>
+  <rect class="d-box" x="344" y="220" width="160" height="36" rx="6"/>
+  <text class="t-sm t-mid" x="424" y="243">bbolt database</text>
+  <g class="d-step"><circle cx="524" cy="190" r="10"/><text class="t-sm t-inv" x="524" y="194">2</text></g>
+
+  <!-- followers -->
+  <rect class="d-store" x="720" y="40" width="216" height="120" rx="8"/>
+  <text class="t-b t-mid" x="828" y="66">etcd-2 (follower)</text>
+  <rect class="d-box" x="748" y="80" width="160" height="36" rx="6"/>
+  <text class="t-sm t-mid" x="828" y="103">WAL on disk</text>
+  <text class="t-xs t-mid" x="828" y="140">applies once committed</text>
+
+  <rect class="d-store" x="720" y="240" width="216" height="120" rx="8"/>
+  <text class="t-b t-mid" x="828" y="266">etcd-3 (follower)</text>
+  <rect class="d-box" x="748" y="280" width="160" height="36" rx="6"/>
+  <text class="t-sm t-mid" x="828" y="303">WAL on disk</text>
+  <text class="t-xs t-mid" x="828" y="340">slow disk this time</text>
+
+  <!-- client request and reply -->
+  <line class="d-ln acc" x1="160" y1="184" x2="316" y2="184" marker-end="url(#ah-acc)"/>
+  <g class="d-step"><circle cx="180" cy="184" r="10"/><text class="t-sm t-inv" x="180" y="188">1</text></g>
+  <text class="t-sm" x="196" y="176">Put key</text>
+  <line class="d-ln acc" x1="320" y1="216" x2="164" y2="216" marker-end="url(#ah-acc)"/>
+  <g class="d-step"><circle cx="300" cy="216" r="10"/><text class="t-sm t-inv" x="300" y="220">6</text></g>
+  <text class="t-sm t-end" x="284" y="208">OK, revision 4812</text>
+
+  <!-- replication to etcd-2 -->
+  <path class="d-ln acc" d="M544 152 H600 V72 H716" marker-end="url(#ah-acc)"/>
+  <g class="d-step"><circle cx="600" cy="112" r="10"/><text class="t-sm t-inv" x="600" y="116">3</text></g>
+  <text class="t-sm t-mid" x="658" y="62">AppendEntries</text>
+  <path class="d-ln acc" d="M720 128 H664 V176 H548" marker-end="url(#ah-acc)"/>
+  <g class="d-step"><circle cx="664" cy="152" r="10"/><text class="t-sm t-inv" x="664" y="156">4</text></g>
+  <text class="t-sm" x="680" y="156">ack</text>
+
+  <!-- replication to etcd-3 -->
+  <path class="d-ln acc" d="M544 248 H600 V328 H716" marker-end="url(#ah-acc)"/>
+  <g class="d-step"><circle cx="600" cy="288" r="10"/><text class="t-sm t-inv" x="600" y="292">3</text></g>
+  <text class="t-sm t-mid" x="658" y="318">AppendEntries</text>
+  <path class="d-ln dash" d="M720 272 H664 V224 H548" marker-end="url(#ah)"/>
+  <text class="t-sm" x="676" y="252">late</text>
+
+  <!-- commit -->
+  <g class="d-step"><circle cx="344" cy="296" r="10"/><text class="t-sm t-inv" x="344" y="300">5</text></g>
+  <text class="t-sm" x="362" y="300">commit once 2 of 3 have it</text>
+  <text class="t-sm" x="362" y="318">apply to bbolt, then reply</text>
+</svg>
+</div>
+<figcaption>A write is committed the moment a majority has it safely on disk. Here etcd-2's acknowledgment completes the majority, so a slow etcd-3 adds no latency; if both followers were slow, every write in the cluster would wait for the faster of them.</figcaption>
+</figure>
+
+<ol class="steps">
+<li><strong>Propose.</strong> The API server sends the write (a transaction on one or more keys) to the leader.</li>
+<li><strong>Log locally.</strong> The leader appends the entry to its write-ahead log (WAL) and forces it to disk with <code>fsync</code>.</li>
+<li><strong>Replicate.</strong> The leader sends the entry to every follower in an <code>AppendEntries</code> message.</li>
+<li><strong>Acknowledge.</strong> Each follower appends the entry to its own WAL, fsyncs, and acknowledges.</li>
+<li><strong>Commit.</strong> As soon as a majority (the leader counts itself) has the entry on disk, it is committed: no future leader can lose it. The leader applies it to its database, which assigns the new revision.</li>
+<li><strong>Reply.</strong> The leader answers the API server. Followers learn the new commit point with the next message and apply the entry too.</li>
+</ol>
+
+<p>The key consequence: <strong>disk latency is inside every write in the cluster</strong>, because each commit waits for a majority of fsyncs. Consistent reads are cheaper; the leader only confirms with one round of heartbeats that it is still the leader.</p>
+
+<aside class="note analogy">
+<p class="note-t">Think of it like this</p>
+<p>A ship keeps its log in several copies. An order becomes official only when a majority of the officers have copied it into their own logbooks and signed; then the captain announces it. If the captain falls overboard, the officers elect a new captain, and they only vote for someone whose logbook is at least as complete as their own. That rule is why no signed order is ever lost, whoever ends up in command.</p>
+</aside>
+
+<h3 id="c03-quorum">Quorum math: why three or five, never four</h3>
+
+<p>A <dfn>quorum</dfn> is the majority of members needed to elect a leader and commit writes: <code>floor(n / 2) + 1</code> for <code>n</code> members. The number of members you can lose and still work is <code>n</code> minus the quorum.</p>
+
+<div class="tbl-wrap">
+<table>
+<thead><tr><th>Members</th><th>Quorum</th><th>Failures tolerated</th><th>Verdict</th></tr></thead>
+<tbody>
+<tr><td>1</td><td>1</td><td>0</td><td>Fine for labs; any failure stops the control plane</td></tr>
+<tr><td>2</td><td>2</td><td>0</td><td>Worse than one: twice the machines that can break, same tolerance</td></tr>
+<tr><td>3</td><td>2</td><td>1</td><td>The production standard</td></tr>
+<tr><td>4</td><td>3</td><td>1</td><td>Same tolerance as three, slower writes, one more machine to fail</td></tr>
+<tr><td>5</td><td>3</td><td>2</td><td>Large or critical clusters; survives a failure during maintenance</td></tr>
+<tr><td>6</td><td>4</td><td>2</td><td>Same tolerance as five, never worth it</td></tr>
+<tr><td>7</td><td>4</td><td>3</td><td>Rarely justified; every write waits on more replication</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Adding a member to an odd-sized cluster raises the quorum without raising the tolerance. It also makes network partitions worse. A <dfn>network partition</dfn> splits the members into groups that cannot reach each other. With an odd number of members, at most one side can hold a majority, so that side keeps working. With an even number, the split can be exactly half and half, and then neither side has a majority. <a class="xref" href="#c03-fig-quorum-split"></a> shows both cases.</p>
+
+<figure class="fig" id="c03-fig-quorum-split">
+<div class="fig-frame">
+<svg viewBox="0 0 960 360" role="img" aria-label="Left: five etcd members split three and two by a partition; the three-member side has quorum, keeps its leader and keeps writing, the two-member side cannot write. Right: four members split two and two; neither side reaches the quorum of three, so all writes time out.">
+  <!-- left panel -->
+  <rect class="d-soft" x="24" y="24" width="440" height="320" rx="10"/>
+  <text class="t-h" x="44" y="56">Five members, split 3 | 2</text>
+  <rect class="d-cp" x="56" y="96" width="104" height="40" rx="6"/>
+  <text class="t-mono t-mid" x="108" y="121">etcd-1</text>
+  <text class="t-xs t-acc" x="168" y="120">leader</text>
+  <rect class="d-store" x="56" y="152" width="104" height="40" rx="6"/>
+  <text class="t-mono t-mid" x="108" y="177">etcd-2</text>
+  <rect class="d-store" x="56" y="208" width="104" height="40" rx="6"/>
+  <text class="t-mono t-mid" x="108" y="233">etcd-3</text>
+  <rect class="d-store" x="320" y="124" width="104" height="40" rx="6"/>
+  <text class="t-mono t-mid" x="372" y="149">etcd-4</text>
+  <rect class="d-store" x="320" y="180" width="104" height="40" rx="6"/>
+  <text class="t-mono t-mid" x="372" y="205">etcd-5</text>
+  <line class="d-ln bad dash" x1="240" y1="84" x2="240" y2="260"/>
+  <text class="t-xs t-bad t-mid" x="240" y="76">partition</text>
+  <text class="t-sm t-b t-acc t-mid" x="108" y="290">3 of 5: quorum</text>
+  <text class="t-sm t-mid" x="108" y="310">keeps writing</text>
+  <text class="t-sm t-b t-bad t-mid" x="372" y="290">2 of 5: no quorum</text>
+  <text class="t-sm t-mid" x="372" y="310">writes time out</text>
+
+  <!-- right panel -->
+  <rect class="d-soft" x="496" y="24" width="440" height="320" rx="10"/>
+  <text class="t-h" x="516" y="56">Four members, split 2 | 2</text>
+  <rect class="d-store" x="528" y="124" width="104" height="40" rx="6"/>
+  <text class="t-mono t-mid" x="580" y="149">etcd-1</text>
+  <rect class="d-store" x="528" y="180" width="104" height="40" rx="6"/>
+  <text class="t-mono t-mid" x="580" y="205">etcd-2</text>
+  <rect class="d-store" x="800" y="124" width="104" height="40" rx="6"/>
+  <text class="t-mono t-mid" x="852" y="149">etcd-3</text>
+  <rect class="d-store" x="800" y="180" width="104" height="40" rx="6"/>
+  <text class="t-mono t-mid" x="852" y="205">etcd-4</text>
+  <line class="d-ln bad dash" x1="716" y1="84" x2="716" y2="260"/>
+  <text class="t-xs t-bad t-mid" x="716" y="76">partition</text>
+  <text class="t-sm t-b t-bad t-mid" x="580" y="290">2 of 4: no quorum</text>
+  <text class="t-sm t-mid" x="580" y="310">writes time out</text>
+  <text class="t-sm t-b t-bad t-mid" x="852" y="290">2 of 4: no quorum</text>
+  <text class="t-sm t-mid" x="852" y="310">writes time out</text>
+</svg>
+</div>
+<figcaption>The fourth member bought nothing. Five members survive this partition because one side still holds three votes; four members split evenly and the whole control plane stops accepting changes.</figcaption>
+</figure>
+
+<p>Seven or nine members would make every write wait for a larger majority. Three is the standard; five suits very large clusters, or surviving a failure while another member is down for maintenance.</p>
+
+<p>Without quorum there is no leader, so no writes and no consistent reads: every <code>kubectl</code> command fails, while running containers are untouched (<a class="xref" href="#c03-failure-modes"></a>). If the lost members return, the cluster heals itself; if not, you restore a snapshot or force the survivor to form a new cluster (<a class="xref" href="#ch-26">Chapter 26</a>).</p>
+
+<aside class="note gotcha">
+<p class="note-t">Gotcha: "adding a second control plane node for HA"</p>
+<p>With stacked etcd (<a class="xref" href="#c03-ha"></a>), every control plane node adds an etcd member. Going from one control plane node to two takes you from "tolerates zero failures" to "tolerates zero failures, and now either machine can take you down". Go from one straight to three. The incident at the end of this chapter shows what the two-node setup costs.</p>
+</aside>
+
+<h3 id="c03-etcd-needs">What etcd needs to stay healthy</h3>
+
+<p>etcd is small, but it is sensitive. Four resources decide whether it runs well.</p>
+
+<dl class="kv">
+<dt>Disk latency</dt><dd>The etcd project's guidance is a 99th-percentile WAL fsync time (<code>etcd_disk_wal_fsync_duration_seconds</code>) under 10 ms and backend commit time (<code>etcd_disk_backend_commit_duration_seconds</code>) under 25 ms. Use local SSDs or premium disks, avoid burstable disks, and never share the etcd disk with images or logs.</dd>
+<dt>Network latency</dt><dd>Every write needs a round trip to a majority. Keep members in one region with single-digit millisecond round trips; stretching etcd across regions brings slow writes and frequent leader elections.</dd>
+<dt>Database size</dt><dd>The default quota (<code>--quota-backend-bytes</code>) is 2 GiB; 8 GiB is the commonly recommended maximum. At the quota, etcd raises a <code>NOSPACE</code> alarm and rejects writes with <code>mvcc: database space exceeded</code> (<a class="xref" href="#ch-32">Chapter 32</a>).</dd>
+<dt>Request size</dt><dd>One request carries at most 1.5 MiB by default (<code>--max-request-bytes</code>), which is why a single object must stay under about 1.5 MiB and ConfigMaps and Secrets are capped at 1 MiB.</dd>
+</dl>
+
+<aside class="note prod">
+<p class="note-t">In production</p>
+<p>On self-managed control planes, alert on four etcd signals: <code>etcd_server_has_leader</code> equal to 0 on any member, a rising <code>etcd_server_leader_changes_seen_total</code> (more than a few per hour means disk or network trouble), WAL fsync p99 above 10 ms, and database size above 80% of the quota. Take snapshots on a schedule, copy them off the control plane machines, and test a restore every quarter.</p>
+</aside>
+
+<aside class="note lab">
+<p class="note-t">Try it: read the cluster's memory</p>
+<p>In the kind cluster, define the <code>ectl</code> alias shown earlier, then run <code>ectl endpoint health</code> (expect <code>is healthy: successfully committed proposal</code> and a time in milliseconds) and <code>ectl get /registry/namespaces --prefix --keys-only</code>. Now create a Secret with <code>kubectl create secret generic demo --from-literal=password=tide-is-high</code> and read its raw value: <code>ectl get /registry/secrets/default/demo --print-value-only | strings</code>. Among the fragments you will see <code>Secret</code>, <code>demo</code>, <code>default</code> and your password in clear text, because kind does not configure encryption at rest. That one command is the whole argument for encrypting etcd and guarding its backups.</p>
+</aside>

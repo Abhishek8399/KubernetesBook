@@ -1,0 +1,221 @@
+<h2 id="c10-cpu">CPU: shared by weight, capped by quota</h2>
+
+<p>CPU is a <dfn>compressible</dfn> resource: when there is not enough, every process simply runs slower, and nothing has to die. The kernel can take a CPU away from a thread at any moment and give it back a millisecond later without the thread noticing anything except time passing. That property shapes everything Kubernetes does with CPU. Requests become a weight that decides how CPUs are shared when they are contended. Limits become a time budget that stops a container running once it has used its share of a period, even if the CPUs are idle.</p>
+
+<p>Both mechanisms live in the Linux cgroup CPU controller you met in <a class="xref" href="#ch-02">Chapter 2</a>. The kubelet creates one cgroup per Pod and one per container, and the container runtime writes the values into files there. <a class="xref" href="#c10-fig-cgroup-tree"></a> shows where they sit on a node using the systemd cgroup driver, which is the default on kubeadm clusters and on AKS, EKS and GKE nodes.</p>
+
+<figure class="fig" id="c10-fig-cgroup-tree">
+<div class="fig-frame">
+<svg viewBox="0 0 960 440" role="img" aria-label="The kubepods cgroup holds all Pods. Guaranteed Pod cgroups sit directly under it, Burstable and BestEffort Pods sit under their own tier cgroups, and each container has its own scope with cpu.weight, cpu.max and memory.max values.">
+  <text class="t-cap" x="24" y="28">/sys/fs/cgroup (systemd driver)</text>
+
+  <path class="d-ln thin" d="M40 80 V340 M40 116 H56 M40 172 H56 M40 340 H56"/>
+  <path class="d-ln thin" d="M72 192 V228 H88"/>
+  <path class="d-ln thin" d="M104 248 V284 H120"/>
+  <path class="d-ln thin" d="M72 360 V396 H88"/>
+
+  <rect class="d-cp" x="24" y="40" width="148" height="40" rx="6"/>
+  <text class="t-mono t-mid" x="98" y="65">kubepods.slice</text>
+  <rect class="d-pod" x="56" y="96" width="220" height="40" rx="6"/>
+  <text class="t-mono t-mid" x="166" y="121">kubepods-pod&lt;uid&gt;.slice</text>
+  <rect class="d-soft" x="56" y="152" width="228" height="40" rx="6"/>
+  <text class="t-mono t-mid" x="170" y="177">kubepods-burstable.slice</text>
+  <rect class="d-pod" x="88" y="208" width="304" height="40" rx="6"/>
+  <text class="t-mono t-mid" x="240" y="233">kubepods-burstable-pod&lt;uid&gt;.slice</text>
+  <rect class="d-box" x="120" y="264" width="272" height="40" rx="6"/>
+  <text class="t-mono t-mid" x="256" y="289">cri-containerd-5b1e9a….scope</text>
+  <rect class="d-soft" x="56" y="320" width="236" height="40" rx="6"/>
+  <text class="t-mono t-mid" x="174" y="345">kubepods-besteffort.slice</text>
+  <rect class="d-pod" x="88" y="376" width="312" height="40" rx="6"/>
+  <text class="t-mono t-mid" x="244" y="401">kubepods-besteffort-pod&lt;uid&gt;.slice</text>
+
+  <line class="d-ln dot thin" x1="172" y1="60" x2="424" y2="60"/>
+  <line class="d-ln dot thin" x1="276" y1="116" x2="424" y2="116"/>
+  <line class="d-ln dot thin" x1="284" y1="172" x2="424" y2="172"/>
+  <line class="d-ln dot thin" x1="392" y1="228" x2="424" y2="228"/>
+  <line class="d-ln dot thin" x1="392" y1="284" x2="424" y2="284"/>
+  <line class="d-ln dot thin" x1="292" y1="340" x2="424" y2="340"/>
+  <line class="d-ln dot thin" x1="400" y1="396" x2="424" y2="396"/>
+
+  <text class="t-sm t-b" x="440" y="57">All Pods on the node together</text>
+  <text class="t-sm" x="440" y="74">memory.max = capacity − kube-reserved − system-reserved</text>
+  <text class="t-sm t-b" x="440" y="113">Guaranteed Pod orders-db-0, directly under kubepods</text>
+  <text class="t-mono" x="440" y="130">cpu.max 200000 100000 · memory.max 8589934592</text>
+  <text class="t-sm t-b" x="440" y="169">All Burstable Pods</text>
+  <text class="t-sm" x="440" y="186">cpu.weight sized from the sum of their CPU requests</text>
+  <text class="t-sm t-b" x="440" y="225">Burstable Pod checkout-6c9b7d5f4-7d9fq</text>
+  <text class="t-sm" x="440" y="242">totals for all of its containers</text>
+  <text class="t-sm t-b" x="440" y="281">checkout container: cpu.weight from requests.cpu 500m</text>
+  <text class="t-mono" x="440" y="298">cpu.max 100000 100000 · memory.max 536870912</text>
+  <text class="t-sm t-b" x="440" y="337">All BestEffort Pods</text>
+  <text class="t-sm" x="440" y="354">cpu.weight 1: the smallest share there is</text>
+  <text class="t-sm t-b" x="440" y="393">BestEffort Pod nightly-report-29970720-k7x2m</text>
+  <text class="t-mono" x="440" y="410">cpu.max max 100000 · memory.max max</text>
+</svg>
+</div>
+<figcaption>The kernel enforces limits at every level of this tree. A container is held to its own <code>cpu.max</code> and <code>memory.max</code>, and all Pods together are held to the <code>kubepods</code> limit, which keeps the operating system and the kubelet alive when Pods misbehave.</figcaption>
+</figure>
+
+<h3 id="c10-cpu-weight">Requests become cpu.weight</h3>
+
+<p>The kubelet converts each container's CPU request into a <dfn>cpu.weight</dfn>, a number between 1 and 10,000 that tells the kernel how to divide CPU time among cgroups that all want to run. (The kubelet actually computes the older cgroup v1 value, <code>cpu.shares</code> = millicores × 1024 / 1000, and the OCI runtime translates it into a v2 weight.) Weights only matter under contention. When the CPUs have spare cycles, every runnable thread gets them, whatever its weight.</p>
+
+<p>Take a node with 2 CPUs and two busy containers, <code>checkout</code> with a 500m request and <code>catalog</code> with 1500m, neither with a CPU limit. If both want as much CPU as they can get, the kernel splits the two CPUs 1:3: <code>checkout</code> gets 0.5 CPU and <code>catalog</code> gets 1.5. If <code>catalog</code> goes idle, <code>checkout</code> can use both CPUs. A CPU request is therefore a floor that holds under contention, and it never caps the container. This is the rule to remember: <strong>a container always gets at least its requested CPU when it wants it, provided every container on the node has an honest request</strong>.</p>
+
+<p>The proviso matters. BestEffort containers sit in a cgroup with weight 1, so they starve first. Burstable and Guaranteed containers compete by weight. If one team's container requests 100m but needs 2 CPUs, it competes with a weight that represents 100m, and it slows down badly on a busy node, while the teams that requested honestly keep their share.</p>
+
+<aside class="note deep">
+<p class="note-t">Under the hood: the shares-to-weight formula changed</p>
+<p>For years the runtimes converted shares to weight with a linear formula, <code>weight = 1 + ((shares − 2) × 9999) / 262142</code>. It mapped a 1-CPU request (1024 shares) to weight 39, well below the kernel's default weight of 100 that system services such as the container runtime run with. Since runc 1.3.2 and crun 1.23, a non-linear formula maps 1 CPU to roughly 100 and 100m to 17 instead of 4. Relative shares between Pods barely change, but Pods now compete more evenly with host services. If a monitoring tool infers CPU requests from <code>cpu.weight</code>, it needs to know which runtime version wrote the value.</p>
+</aside>
+
+<p>One terminology note. The Linux task scheduler that does all this was called the <dfn>Completely Fair Scheduler</dfn> (CFS) for most of Kubernetes' history. Kernel 6.6 replaced its core algorithm with one called EEVDF, but weights and the bandwidth control described next work the same way, and Kubernetes flags and metrics still say "CFS".</p>
+
+<h3 id="c10-cfs-quota">Limits become a quota per period</h3>
+
+<p>A CPU limit uses a different kernel feature, <dfn>CFS bandwidth control</dfn>. It gives a cgroup a <dfn>quota</dfn> of CPU time per <dfn>period</dfn>. Kubernetes uses a period of 100 ms (the kubelet's <code>cpuCFSQuotaPeriod</code> setting), and the quota is the limit multiplied by the period. The runtime writes both into the cgroup v2 file <code>cpu.max</code> as "quota period", in microseconds:</p>
+
+<div class="tbl-wrap">
+<table>
+<thead><tr><th>CPU limit</th><th><code>cpu.max</code></th><th>Meaning</th></tr></thead>
+<tbody>
+<tr><td><code>250m</code></td><td><code>25000 100000</code></td><td>25 ms of CPU time per 100 ms</td></tr>
+<tr><td><code>1</code></td><td><code>100000 100000</code></td><td>100 ms per 100 ms: one CPU's worth</td></tr>
+<tr><td><code>2</code></td><td><code>200000 100000</code></td><td>200 ms per 100 ms, which needs at least two threads running in parallel to use up</td></tr>
+<tr><td>none</td><td><code>max 100000</code></td><td>no quota</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>The quota belongs to the whole cgroup. Every thread in the container, on every core, spends from the same budget. When the budget is gone, the kernel stops scheduling any thread of that cgroup until the next period begins and the quota refills. This is <dfn>throttling</dfn>. A throttled thread is runnable and has work to do; it is simply not allowed to run, even if every other CPU on the node is idle.</p>
+
+<aside class="note analogy">
+<p class="note-t">Think of it like this</p>
+<p>A CPU limit is a prepaid transit card that is topped up to the same amount every 100 ms. Four friends share one card. If they all travel at once, they spend the whole top-up in the first quarter of the period, and then they stand at the barrier until the next top-up, even though the trains are empty. One friend travelling alone would never notice the card's limit.</p>
+</aside>
+
+<h3 id="c10-throttle-timeline">A worked timeline: four threads, one CPU</h3>
+
+<p>Throttling is easy to underestimate because it happens inside 100 ms windows that no dashboard shows. Follow one burst on a <code>checkout</code> Pod with <code>limits.cpu: "1"</code>. Four requests arrive at the same instant. Each needs 40 ms of CPU work, and the Go runtime runs them on four threads across four cores of the node.</p>
+
+<figure class="fig" id="c10-fig-throttle-timeline">
+<div class="fig-frame">
+<svg viewBox="0 0 960 376" role="img" aria-label="Timeline of four threads in a container with a one-CPU limit: all four run for 25 milliseconds, use up the 100 millisecond quota, wait throttled until the next period at 100 milliseconds, then finish at 115 milliseconds; without a limit they would finish at 40 milliseconds.">
+  <text class="t-mono" x="24" y="36">cpu.max 100000 100000</text>
+  <text class="t-sm t-mid" x="380" y="36">period 1: 100 ms of quota</text>
+  <text class="t-sm t-mid" x="740" y="36">period 2: quota refilled</text>
+
+  <line class="d-grid" x1="200" y1="48" x2="200" y2="300"/>
+  <line class="d-grid" x1="560" y1="48" x2="560" y2="300"/>
+  <line class="d-grid" x1="920" y1="48" x2="920" y2="300"/>
+
+  <text class="t-sm t-end" x="184" y="79">thread 1</text>
+  <rect class="d-pod" x="200" y="60" width="90" height="28" rx="4"/>
+  <rect class="d-bad" x="290" y="60" width="270" height="28" rx="4"/>
+  <rect class="d-pod" x="560" y="60" width="54" height="28" rx="4"/>
+  <text class="t-sm t-mid t-bad" x="425" y="79">throttled until the period ends</text>
+
+  <text class="t-sm t-end" x="184" y="119">thread 2</text>
+  <rect class="d-pod" x="200" y="100" width="90" height="28" rx="4"/>
+  <rect class="d-bad" x="290" y="100" width="270" height="28" rx="4"/>
+  <rect class="d-pod" x="560" y="100" width="54" height="28" rx="4"/>
+
+  <text class="t-sm t-end" x="184" y="159">thread 3</text>
+  <rect class="d-pod" x="200" y="140" width="90" height="28" rx="4"/>
+  <rect class="d-bad" x="290" y="140" width="270" height="28" rx="4"/>
+  <rect class="d-pod" x="560" y="140" width="54" height="28" rx="4"/>
+
+  <text class="t-sm t-end" x="184" y="199">thread 4</text>
+  <rect class="d-pod" x="200" y="180" width="90" height="28" rx="4"/>
+  <rect class="d-bad" x="290" y="180" width="270" height="28" rx="4"/>
+  <rect class="d-pod" x="560" y="180" width="54" height="28" rx="4"/>
+
+  <text class="t-b" x="632" y="124">each request: 115 ms</text>
+  <text class="t-sm" x="632" y="146">40 ms of CPU work, 75 ms waiting</text>
+
+  <line class="d-ln bad dash" x1="290" y1="52" x2="290" y2="216"/>
+  <text class="t-sm t-bad" x="298" y="236">quota gone at 25 ms</text>
+
+  <text class="t-sm t-end" x="184" y="271">no CPU limit</text>
+  <rect class="d-pod" x="200" y="252" width="144" height="28" rx="4"/>
+  <text class="t-sm" x="360" y="271">done at 40 ms</text>
+
+  <line class="d-ln thin" x1="200" y1="300" x2="920" y2="300"/>
+  <path class="d-ln thin" d="M200 300 V306 M290 300 V306 M380 300 V306 M470 300 V306 M560 300 V306 M650 300 V306 M740 300 V306 M830 300 V306 M920 300 V306"/>
+  <text class="t-xs t-mid" x="200" y="322">0</text>
+  <text class="t-xs t-mid" x="290" y="322">25</text>
+  <text class="t-xs t-mid" x="380" y="322">50</text>
+  <text class="t-xs t-mid" x="470" y="322">75</text>
+  <text class="t-xs t-mid" x="560" y="322">100</text>
+  <text class="t-xs t-mid" x="650" y="322">125</text>
+  <text class="t-xs t-mid" x="740" y="322">150</text>
+  <text class="t-xs t-mid" x="830" y="322">175</text>
+  <text class="t-xs t-mid" x="920" y="322">200 ms</text>
+
+  <rect class="d-pod" x="200" y="341" width="24" height="14" rx="3"/>
+  <text class="t-sm" x="232" y="352">running on a CPU</text>
+  <rect class="d-bad" x="376" y="341" width="24" height="14" rx="3"/>
+  <text class="t-sm" x="408" y="352">throttled: runnable, but not allowed to run</text>
+</svg>
+</div>
+<figcaption>Four threads spend a one-CPU quota in a quarter of the period and then wait 75 ms with idle cores all around them. The same work without a limit finishes in 40 ms. Averaged over a minute, this container uses a small fraction of its limit.</figcaption>
+</figure>
+
+<p>Walk through it. From 0 to 25 ms all four threads run, consuming 4 × 25 = 100 ms of CPU time: the entire quota. From 25 ms to 100 ms the kernel throttles the container. At 100 ms the quota refills, and each thread needs 15 ms more, 60 ms in total, which fits. Every request completes at 115 ms instead of 40 ms, almost three times slower, on a node with idle cores.</p>
+
+<p>Now look at it the way a dashboard does. If this burst happens twice a second, the container uses about 320 ms of CPU per second: 32% of its limit. A CPU graph at one-minute resolution shows a calm line at a third of the limit, while every burst is stretched to nearly three times its natural latency. This is why throttling shows up first in p99 latency, the latency of the slowest 1% of requests, and almost never in utilization graphs. Multi-threaded runtimes make it worse: Go's garbage collector, JVM GC and JIT threads, and Node.js's libuv worker pool all burst in parallel.</p>
+
+<h3 id="c10-measure-throttle">Measuring throttling</h3>
+
+<p>The kernel counts throttling per cgroup in <code>cpu.stat</code>. Three fields matter: <code>nr_periods</code> (periods in which the cgroup had runnable threads), <code>nr_throttled</code> (periods in which it ran out of quota) and <code>throttled_usec</code> (total time spent throttled). The kubelet's built-in container metrics library, cAdvisor, exports the same counters as Prometheus metrics at the kubelet's <code>/metrics/cadvisor</code> endpoint: <code>container_cpu_cfs_periods_total</code>, <code>container_cpu_cfs_throttled_periods_total</code> and <code>container_cpu_cfs_throttled_seconds_total</code>. Prometheus and its query language, PromQL, are covered in <a class="xref" href="#ch-24">Chapter 24</a>; this query gives the fraction of periods in which each <code>checkout</code> Pod was throttled:</p>
+
+<pre class="code" data-lang="promql" data-title="throttling ratio"><code>sum by (pod) (rate(container_cpu_cfs_throttled_periods_total{namespace="tidewater-prod", container="checkout"}[5m]))
+/
+sum by (pod) (rate(container_cpu_cfs_periods_total{namespace="tidewater-prod", container="checkout"}[5m]))</code></pre>
+
+<p>A ratio of a few percent on a batch worker is harmless. On a latency-sensitive service, anything above a few percent deserves a look, and above 25% it almost always shows in p99. The ratio says how often a container hits its quota, not how long it waits; <code>container_cpu_cfs_throttled_seconds_total</code> tells you the second part.</p>
+
+<aside class="note lab">
+<p class="note-t">Try it: watch a container get throttled</p>
+<p>In your kind cluster <code>codex</code>, create the <code>tidewater</code> namespace if it does not exist, then run a Pod whose four busy loops fight over a 500m limit:</p>
+<pre class="code" data-lang="yaml" data-title="burner.yaml"><code>apiVersion: v1
+kind: Pod
+metadata:
+  name: burner
+  namespace: tidewater
+spec:
+  containers:
+    - name: burner
+      image: busybox:1.36
+      command: ["sh", "-c", "for i in 1 2 3 4; do (while :; do :; done) &amp; done; wait"]
+      resources:
+        requests:
+          cpu: 250m
+          memory: 32Mi
+        limits:
+          cpu: 500m
+          memory: 32Mi</code></pre>
+<pre class="term"><code>$ kubectl apply -f burner.yaml
+pod/burner created
+$ kubectl exec -n tidewater burner -- cat /sys/fs/cgroup/cpu.max
+50000 100000
+$ sleep 30; kubectl exec -n tidewater burner -- grep -E 'nr_(periods|throttled)' /sys/fs/cgroup/cpu.stat
+nr_periods 327
+nr_throttled 326
+$ kubectl top pod burner -n tidewater
+NAME     CPU(cores)   MEMORY(bytes)
+burner   500m         1Mi</code></pre>
+<p>Inside the container, <code>/sys/fs/cgroup</code> is the container's own cgroup, so you read exactly what the runtime wrote. Nearly every period is throttled, and usage sits exactly at the limit. Delete the Pod, remove the <code>limits.cpu</code> line, apply again, and watch <code>kubectl top</code> climb to four CPUs while <code>nr_throttled</code> stays at zero. Delete it when you are done: on kind, it is burning your laptop's cores.</p>
+</aside>
+
+<aside class="note debug">
+<p class="note-t">Debug it: p99 latency spikes, CPU looks fine</p>
+<p><strong>Symptom:</strong> <code>checkout</code> p99 latency jumps from 80 ms to 400 ms at peak hours, while its CPU graph never passes 40% of the limit.</p>
+<p><strong>Check:</strong> run the throttling ratio query above for the affected Pods, or read <code>cpu.stat</code> directly with <code>kubectl exec</code>. Then check how many threads the runtime uses: for Go, the value of <code>GOMAXPROCS</code>; for the JVM, <code>-XX:ActiveProcessorCount</code> or the processor count it logs at startup.</p>
+<p><strong>Interpretation:</strong> a high throttled ratio with low average usage means bursts are hitting the quota. Either raise the limit, remove it (see <a class="xref" href="#c10-limits-debate"></a>), or reduce the runtime's parallelism so a burst cannot spend the quota in a fraction of the period.</p>
+</aside>
+
+<aside class="note gotcha">
+<p class="note-t">Gotcha: runtimes that count the node's cores</p>
+<p>A container sees all of the node's CPUs in <code>/proc/cpuinfo</code>, whatever its limit. Runtimes that size thread pools from the core count start dozens of threads on a large node and then burst straight into a small quota. Go 1.25 and later set <code>GOMAXPROCS</code> from the cgroup CPU limit automatically; older Go versions need it set explicitly. Modern JVMs read the limit but not the request. <a class="xref" href="#ch-25">Chapter 25</a> covers runtime tuning, and also the kubelet's CPU Manager, which can give Guaranteed Pods whole cores to themselves.</p>
+</aside>

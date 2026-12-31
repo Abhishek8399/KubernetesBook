@@ -1,0 +1,53 @@
+<h2 id="c34-arch-review">Architecture review: the questions a senior engineer asks</h2>
+
+<p>The checklist audits one service. An <dfn>architecture review</dfn> audits a design: a new platform, a migration, a multi-cluster plan, a service with unusual needs. It happens before anything is built, when changing course is cheap. Junior reviewers read the diagram box by box and comment on tool choices. Senior reviewers do something different: they pick a path through the system and walk it, asking at each hop what happens when that hop is slow, broken, changed or hostile.</p>
+
+<aside class="note analogy">
+<p class="note-t">Think of it like this</p>
+<p>A fire inspector does not admire the floor plan. They walk the escape route from the furthest office: is the door unlocked, is the stairwell lit, where does it come out? Then they walk it again pretending the main stairs are on fire. A design review works the same way. The diagram is the floor plan; the questions are the walk.</p>
+</aside>
+
+<h3 id="c34-five-walks">Five walks through any design</h3>
+
+<ol class="steps">
+  <li><strong>Walk a request.</strong> Follow one user request from DNS to the database and back. Name every hop, its timeout, its retry policy and its capacity limit. Most latency and 5xx problems live at hop boundaries.</li>
+  <li><strong>Walk a failure.</strong> Remove one thing at a time, from small to large: a Pod, a node, a zone, the control plane, the identity provider, the region, a cloud dependency. For each, ask what users see and what heals automatically.</li>
+  <li><strong>Walk a change.</strong> Follow a code change from commit to production and a configuration change from Git to the running Pod. Ask how a bad change is detected and how fast it is undone.</li>
+  <li><strong>Walk an attacker.</strong> Start from the internet-facing Pod with remote code execution and ask what it can reach: other Pods, the node, the API server, cloud credentials, data.</li>
+  <li><strong>Walk the bill.</strong> Ask what grows with traffic, what grows with the number of teams, and what costs money while idle.</li>
+</ol>
+
+<h3 id="c34-review-questions">The question bank</h3>
+
+<p>Use the table as a prompt list, not a script. The "red flag" column describes answers that should make you dig deeper.</p>
+
+<div class="tbl-wrap">
+<table>
+<thead><tr><th>Walk</th><th>Question</th><th>Red flag answer</th></tr></thead>
+<tbody>
+<tr><td>Request</td><td>What are the timeouts at the load balancer, the gateway, the app and the database client, and do they shrink as you go deeper?</td><td>"Defaults." Inner timeouts longer than outer ones guarantee wasted work and confusing 504s.</td></tr>
+<tr><td>Request</td><td>How many network hops does a request cross, and do any cross zones?</td><td>Nobody knows; cross-zone traffic is both latency and an egress bill.</td></tr>
+<tr><td>Request</td><td>How do long-lived connections (gRPC, HTTP/2, WebSockets) get load-balanced?</td><td>"The Service does it." A ClusterIP balances connections, not requests.</td></tr>
+<tr><td>Failure</td><td>What happens to users when one zone disappears for an hour?</td><td>Stateful components with zonal disks and one replica.</td></tr>
+<tr><td>Failure</td><td>What still works when the API server is unreachable for 30 minutes?</td><td>Anything that needs the API to serve traffic: in-request API calls, webhooks on the hot path, secrets fetched per request.</td></tr>
+<tr><td>Failure</td><td>Which admission webhooks and operators can block deploys if they fail?</td><td>Webhooks with <code>failurePolicy: Fail</code> and one replica.</td></tr>
+<tr><td>Failure</td><td>What is the RPO and RTO, and when did you last measure them?</td><td>Numbers from a slide, never from a drill.</td></tr>
+<tr><td>Change</td><td>How does a bad release get stopped, and by whom or what?</td><td>A human watching a dashboard after the rollout completes.</td></tr>
+<tr><td>Change</td><td>How do you upgrade Kubernetes, and how long can you stay on one version?</td><td>No cadence; the cluster was created two years ago and never upgraded.</td></tr>
+<tr><td>Change</td><td>Can you rebuild this cluster from code and Git, and how long does it take?</td><td>Parts of the configuration exist only in the running cluster.</td></tr>
+<tr><td>Attacker</td><td>What can a compromised Pod reach on the network and through the API?</td><td>No NetworkPolicy, default ServiceAccount token mounted, cloud metadata endpoint reachable.</td></tr>
+<tr><td>Attacker</td><td>How do workloads authenticate to cloud services?</td><td>Client secrets in Kubernetes Secrets.</td></tr>
+<tr><td>Attacker</td><td>Who can run <code>kubectl exec</code> in production, and is it audited?</td><td>Everyone in the engineering group; audit logs disabled to save cost.</td></tr>
+<tr><td>Bill</td><td>What is the ratio of requested to used CPU and memory across the cluster?</td><td>Unknown, or above three to one.</td></tr>
+<tr><td>Bill</td><td>Which costs scale per cluster, per node and per request?</td><td>A design that multiplies clusters without accounting for their fixed overhead.</td></tr>
+<tr><td>Operations</td><td>Who is paged for this, what does the runbook say, and how was it tested?</td><td>"The platform team" for application failures; no runbook.</td></tr>
+</tbody>
+</table>
+</div>
+
+<aside class="note prod">
+<p class="note-t">In production</p>
+<p>Write the outcome of a review as <dfn>architecture decision records</dfn> (ADRs): short documents that state one decision, the options considered, the reasons and the consequences. A year later, when someone asks why Tidewater runs Azure CNI Overlay instead of flat Pod addressing, the ADR answers in two minutes and stops the decision being relitigated from scratch. Keep them in the same repository as the infrastructure code.</p>
+</aside>
+
+<p>Two habits separate good reviewers from loud ones. First, they ask for evidence the same way the readiness review does: "show me the failover test", not "would it fail over?". Second, they distinguish between a risk the team has seen and accepted and a risk nobody noticed. The first is engineering. The second is the reason reviews exist.</p>

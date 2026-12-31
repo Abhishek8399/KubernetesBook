@@ -1,0 +1,8 @@
+{
+  "lede": "Read a manifest as a contract. Find who asked for a change, who owns the object and how far the system has got.",
+  "learn": [
+    "Read YAML and object identity",
+    "Compare spec with status",
+    "Resolve competing writers"
+  ]
+}

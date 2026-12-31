@@ -1,0 +1,29 @@
+<h2 id="c29-boundary">What could one tenant do to another?</h2>
+
+<p>A namespace provides scope for names and policy. For cooperating teams, combine least-privilege RBAC, separate workload identities, enforced network policy, resource quotas, Pod security controls and per-tenant telemetry access. Test a denied cross-tenant request and a burst of resource use. Check shared DNS, ingress, nodes and cluster-scoped extensions as well.</p>
+
+<p>A tenant allowed to install arbitrary privileged node agents or cluster-wide admission hooks can affect others. For mutually untrusted tenants, incompatible compliance requirements or independent upgrade authority, consider separate clusters and cloud access boundaries. Document shared dependencies left behind. Two clusters with one critical DNS or identity provider can still fail together.</p>
+
+<h2 id="c29-contract">Offer a paved path</h2>
+
+<p>Give a team a versioned service template, a namespace, a small set of capacity tiers and a release process with observable results. The platform team owns cluster upgrades, base policies and documented recovery. The service team owns its dependencies, probes, data semantics and on-call response. Record who decides an exception, when it expires and how to remove it.</p>
+
+<p>Measure time to first safe release, failed releases, recovery time, upgrade lag and cost per successful order. Count support load as a cost. A self-service portal that always requires a privileged operator has moved the queue.</p>
+
+<h2 id="c29-regional">Two regions, one ledger</h2>
+
+<p>Tidewater receives 600 orders per second. Two regions normally process 300 each. Each can sustain 420. Losing one leaves a gap of 180 per second. A ten-minute scale-up creates 108,000 orders of unmet demand unless you shed, queue or pre-provision. Check whether customers can actually wait and whether the provider can absorb the surge.</p>
+
+<p>A global router moves new connections. It cannot elect the only valid database writer. Fence the old primary, verify replication lag against the data-loss promise and test idempotency across regions before directing writes elsewhere. Plan failback with equal care.</p>
+
+<h2 id="c29-review">A principal engineer’s decision record</h2>
+
+<aside class="note lab"><p class="note-t">Try it</p><p>Write one page recommending shared or dedicated clusters for a regulated payments team and an internal catalog team. Include assumptions, rejected option, recurring cost, biggest shared dependency, failure rehearsal, migration path and the trigger to revisit. Have a peer argue the rejected option using the same evidence.</p></aside>
+
+<p>A defensible example separates payments if it needs an independent administrative boundary, keeps ordinary catalog services on a shared platform and reuses reviewed templates across both. The extra cluster adds patching and baseline cost. Reconsider when the administrative requirement changes or a shared control becomes a measured bottleneck.</p>
+
+<div class="recap"><p class="note-t">Keep this in mind</p><p>Choose boundaries from trust and failure requirements. Make each promise testable and assign someone to operate it.</p></div>
+
+<div class="quiz"><p class="note-t">Check your reasoning</p><details><summary>Does active-active routing guarantee regional resilience?</summary><p>No. Confirm surviving capacity, data consistency, identity reachability and client retry behavior during an actual exercise.</p></details></div>
+
+<p class="deeper"><a href="https://kubernetes.io/docs/concepts/security/multi-tenancy/">Go deeper · Multi-Tenancy, Multi-Cluster and Platform Engineering</a></p>

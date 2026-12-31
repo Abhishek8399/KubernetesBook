@@ -1,0 +1,11 @@
+{
+  "lede": "Every Pod waits for one decision: which node. This chapter opens the kube-scheduler, from its queues and plugins to affinity, spreading, taints and preemption, so you can place workloads on purpose and decode any Pending Pod.",
+  "learn": [
+    "Trace a Pod through the scheduling queue, the scheduling cycle and the binding cycle",
+    "Predict placement from the default filter and score plugins and their weights",
+    "Steer Pods with node affinity, taints, pod affinity and topology spread constraints",
+    "Design priority classes that preempt safely, and know when preemption hurts",
+    "Configure scheduler profiles and choose between bin-packing and spreading",
+    "Decode any FailedScheduling message and fix its cause"
+  ]
+}

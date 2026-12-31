@@ -1,0 +1,25 @@
+<h2 id="c17-trust">Who is at the other end?</h2>
+
+<p>A service mesh puts traffic software near workloads and distributes identity and policy from a control plane. In a sidecar design a proxy travels with each Pod. Other designs use node proxies and optional application-aware waypoints. Draw where plaintext exists and which traffic can bypass enforcement before choosing one.</p>
+
+<figure class="fig" id="c17-fig-2"><div class="fig-frame"><svg viewBox="0 0 618 108" role="img" aria-label="Encryption protects the hop. Authorization decides whether this identity may call payments."><rect class="d-cp" x="10" y="16" width="176" height="76" rx="10"/><text x="98" y="49" text-anchor="middle" class="t-h">Checkout proxy</text><text x="98" y="70" text-anchor="middle" class="t-sm">Present identity</text><path class="d-ln" d="M188 54h29" marker-end="url(#ah)"/><rect class="d-store" x="221" y="16" width="176" height="76" rx="10"/><text x="309" y="49" text-anchor="middle" class="t-h">Mutual TLS</text><text x="309" y="70" text-anchor="middle" class="t-sm">Verify both peers</text><path class="d-ln" d="M399 54h29" marker-end="url(#ah)"/><rect class="d-pod" x="432" y="16" width="176" height="76" rx="10"/><text x="520" y="49" text-anchor="middle" class="t-h">Payments proxy</text><text x="520" y="70" text-anchor="middle" class="t-sm">Authorize caller</text></svg></div><figcaption>Encryption protects the hop. Authorization decides whether this identity may call payments.</figcaption></figure>
+
+<p>During mutual TLS each peer verifies a certificate and the identity it names against trusted roots. A short-lived identity can be tied to a Kubernetes ServiceAccount. A policy can allow checkout and reject catalog. The application still needs to decide whether this particular shopper owns the basket.</p>
+
+<h2 id="c17-budget">A retry is another purchase attempt</h2>
+
+<p>The browser allows 900 milliseconds. Reserve 200 for local work and 100 for the way back. Payments has 600 left. Two 250 ms attempts and 50 ms backoff fit with 50 ms spare. A two-second proxy timeout is already too late. Propagate the remaining deadline, cancel abandoned work and retry only safe operations.</p>
+
+<p>If the SDK, proxy and gateway each allow three total attempts, one request can become 27. Assign retry ownership to one layer. Cap concurrent retries, add jitter and use a durable idempotency key for money movement. Watch attempts per original call.</p>
+
+<h2 id="c17-pilot">Make the mesh earn its place</h2>
+
+<p>Start with one low-risk service pair. Record p99 latency, CPU per request, memory and error rate under the same load before and after. Verify certificate rotation, policy denial, behavior during control-plane loss and rollback. A proxy with cached configuration may keep serving while new identities fail to arrive.</p>
+
+<aside class="note lab"><p class="note-t">Try it</p><p>Simulate a trust-root rotation on paper. Distribute trust for both roots, issue new identities, verify every peer has switched and only then retire the old root. Name the evidence that would stop each step.</p></aside>
+
+<div class="recap"><p class="note-t">Keep this in mind</p><p>Choose a mesh for a measurable need shared across services. Budget the extra hop, its failure modes and its operating cost.</p></div>
+
+<div class="quiz"><p class="note-t">Check your reasoning</p><details><summary>Why would one caller fail after strict mutual TLS is enabled?</summary><p>It may be outside the mesh or lack a valid identity. Compare the handshake failure with an explicit authorization denial before broadening policy.</p></details></div>
+
+<p class="deeper"><a href="https://istio.io/latest/docs/ops/best-practices/security/">Go deeper · Service Mesh</a></p>

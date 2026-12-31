@@ -1,0 +1,141 @@
+<h2 id="c03-control-loops">Control loops: list, watch, informers and work queues</h2>
+
+<p>Every controller in the previous section, plus the scheduler, the kubelet, kube-proxy and CoreDNS, is built on the same small machine. Learn it once and you can reason about all of them, including the operators you will write in <a class="xref" href="#ch-28">Chapter 28</a>.</p>
+
+<h3 id="c03-level-triggered">Level-triggered, not edge-triggered</h3>
+
+<p>There are two ways to build a program that reacts to change. An <dfn>edge-triggered</dfn> program acts on each event: "a Pod was deleted, so create one". If it misses the event, because it was restarting or the network dropped, it never acts. A <dfn>level-triggered</dfn> program acts on the current state: "there should be three Pods, I see two, so create one". It does not matter how many events it missed, or whether two changes arrived as one; the next time it looks, the gap is still there and it closes it.</p>
+
+<p>Kubernetes controllers are level-triggered. Events are only a hint that it is worth looking again. The decision is always made by comparing the whole desired state with the whole observed state. This is what makes the system self-healing: crash any controller at any moment, restart it, and it simply looks at the world and carries on.</p>
+
+<aside class="note analogy">
+<p class="note-t">Think of it like this</p>
+<p>A doorbell is edge-triggered. If you are in the shower when it rings, you never learn that someone came. The red flag on an old rural mailbox is level-triggered. It stays up until you deal with the mail, so whenever you happen to look, you see the truth. Kubernetes builds every controller like the mailbox and treats doorbell rings (watch events) only as a reason to go and look at the flag.</p>
+</aside>
+
+<h3 id="c03-list-watch">List, then watch</h3>
+
+<p>A controller starts by <strong>listing</strong> every object of the types it cares about. The list response carries a <code>resourceVersion</code>: the etcd revision at which that snapshot was taken. The controller then opens a <strong>watch</strong> from that exact revision, so it receives every change that happens after the snapshot with no gap and no overlap. From then on it never needs to list again, unless the watch breaks for longer than the API server keeps history, in which case it receives <code>410 Gone</code> and starts over with a fresh list. <a class="xref" href="#ch-04">Chapter 4</a> covers watch semantics in detail, including bookmarks that keep a quiet watch's position current.</p>
+
+<h3 id="c03-informers">Informers: a local copy of the cluster</h3>
+
+<p>Writing list-then-watch correctly, with reconnects, retries and caching, is hard, so almost every Kubernetes component uses the same library code from <code>client-go</code>, the official Go client. Its central piece is the <dfn>informer</dfn>: a component that lists and watches one resource type and keeps an up-to-date copy of every object in local memory. <a class="xref" href="#c03-fig-informer"></a> shows its parts.</p>
+
+<figure class="fig" id="c03-fig-informer">
+<div class="fig-frame">
+<svg viewBox="0 0 960 392" role="img" aria-label="Inside a controller process, a reflector lists and watches the API server and pushes deltas into a FIFO queue; the deltas update a local indexer cache, which notifies event handlers; handlers add object keys to a work queue; workers take keys, read current objects from the cache, and write changes back to the API server; failed keys are requeued with backoff.">
+  <!-- api server -->
+  <rect class="d-cp" x="24" y="72" width="96" height="248" rx="8"/>
+  <text class="t-b t-mid" x="72" y="200">API server</text>
+
+  <!-- controller zone -->
+  <rect class="d-zone" x="176" y="24" width="760" height="352" rx="10"/>
+  <text class="t-cap" x="192" y="46">Controller process (client-go)</text>
+
+  <!-- row 1 -->
+  <rect class="d-box" x="200" y="80" width="176" height="56" rx="8"/>
+  <text class="t-b t-mid" x="288" y="104">Reflector</text>
+  <text class="t-sm t-mid" x="288" y="122">keeps one watch open</text>
+  <rect class="d-box" x="432" y="80" width="176" height="56" rx="8"/>
+  <text class="t-b t-mid" x="520" y="104">Delta FIFO</text>
+  <text class="t-sm t-mid" x="520" y="122">ordered changes</text>
+  <rect class="d-store" x="664" y="80" width="248" height="56" rx="8"/>
+  <text class="t-b t-mid" x="788" y="104">Indexer (cache)</text>
+  <text class="t-sm t-mid" x="788" y="122">local copy of every object</text>
+
+  <!-- row 2 -->
+  <rect class="d-cp" x="200" y="240" width="176" height="56" rx="8"/>
+  <text class="t-b t-mid" x="288" y="264">Workers</text>
+  <text class="t-sm t-mid" x="288" y="282">Reconcile(key)</text>
+  <rect class="d-box" x="432" y="240" width="176" height="56" rx="8"/>
+  <text class="t-b t-mid" x="520" y="264">Work queue</text>
+  <text class="t-sm t-mid" x="520" y="282">deduplicated keys</text>
+  <rect class="d-box" x="664" y="240" width="248" height="56" rx="8"/>
+  <text class="t-b t-mid" x="788" y="264">Event handlers</text>
+  <text class="t-sm t-mid" x="788" y="282">OnAdd, OnUpdate, OnDelete</text>
+
+  <!-- flow -->
+  <line class="d-ln sig" x1="120" y1="108" x2="196" y2="108" marker-end="url(#ah-sig)"/>
+  <text class="t-sm t-sig t-mid" x="148" y="86">list,</text>
+  <text class="t-sm t-sig t-mid" x="148" y="100">watch</text>
+  <line class="d-ln sig" x1="376" y1="108" x2="428" y2="108" marker-end="url(#ah-sig)"/>
+  <text class="t-sm t-mid" x="402" y="98">deltas</text>
+  <line class="d-ln sig" x1="608" y1="108" x2="660" y2="108" marker-end="url(#ah-sig)"/>
+  <text class="t-sm t-mid" x="634" y="98">store</text>
+  <line class="d-ln sig" x1="788" y1="136" x2="788" y2="236" marker-end="url(#ah-sig)"/>
+  <text class="t-sm" x="796" y="192">notify</text>
+  <line class="d-ln" x1="664" y1="268" x2="612" y2="268" marker-end="url(#ah)"/>
+  <text class="t-sm t-mid" x="638" y="258">key</text>
+  <line class="d-ln" x1="432" y1="268" x2="380" y2="268" marker-end="url(#ah)"/>
+  <text class="t-sm t-mid" x="406" y="258">next</text>
+  <path class="d-ln dash" d="M320 240 V176 H700 V140" marker-end="url(#ah)"/>
+  <text class="t-sm t-mid" x="520" y="168">read from cache</text>
+  <line class="d-ln acc" x1="200" y1="280" x2="124" y2="280" marker-end="url(#ah-acc)"/>
+  <text class="t-sm t-acc t-mid" x="148" y="270">writes</text>
+  <path class="d-ln dash" d="M288 296 V336 H520 V300" marker-end="url(#ah)"/>
+  <text class="t-sm t-mid" x="404" y="328">requeue with backoff on error</text>
+</svg>
+</div>
+<figcaption>Controllers read from their own memory and write to the API server. The only traffic that reaches the API server is one watch per resource type and the writes themselves; those writes come back as watch events, which closes the loop.</figcaption>
+</figure>
+
+<dl class="kv">
+<dt>Reflector</dt><dd>Does the list, then holds the watch open, reconnecting and relisting when needed. It turns everything it receives into a stream of changes ("deltas").</dd>
+<dt>Delta FIFO</dt><dd>A queue that keeps those changes in order, so the cache is updated in the same order the API server committed them.</dd>
+<dt>Indexer</dt><dd>The local cache itself: a thread-safe map from <code>namespace/name</code> to the latest copy of each object, with optional indexes (for example, all Pods on a given node). Controllers read through a <dfn>lister</dfn>, a read-only view of this cache, so a read costs nothing on the API server.</dd>
+<dt>Event handlers</dt><dd>Functions called after each change. In a well-written controller they do almost nothing: they work out which object needs attention and put its key on the work queue.</dd>
+</dl>
+
+<p>Informers are shared. A <code>SharedInformerFactory</code> gives every controller in a process the same informer for a type, so thirty controllers that care about Pods cost one Pod watch and one Pod cache. This is the main reason the built-in controllers live in one process.</p>
+
+<h3 id="c03-work-queue">The work queue</h3>
+
+<p>The <dfn>work queue</dfn> sits between "something changed" and "do the work". It holds object keys such as <code>tidewater/checkout</code>, never whole objects, and it has three properties that matter:</p>
+
+<ul>
+<li><strong>Deduplication.</strong> If the same key is added ten times before a worker takes it, it is processed once. A Deployment that receives a burst of status updates triggers one reconcile, not fifty.</li>
+<li><strong>One worker per key.</strong> A key being processed is never handed to a second worker at the same time, so two workers cannot fight over one object.</li>
+<li><strong>Rate-limited retries.</strong> If a reconcile fails, the key goes back with exponential backoff (client-go's default starts at 5 ms and caps at 1,000 s per item), so a permanently broken object does not spin a CPU or flood the API server.</li>
+</ul>
+
+<h3 id="c03-reconcile">Reconcile: observe, compare, act</h3>
+
+<p>A worker takes a key and calls the controller's <dfn>reconcile</dfn> function. The function reads the current object from the cache, reads whatever else it needs (also from caches), computes the difference from the desired state, and issues the writes that close it. Here is the shape of a ReplicaSet-style reconcile, simplified:</p>
+
+<pre class="code" data-lang="go" data-title="reconcile.go (simplified)"><code>func (c *Controller) reconcile(key string) error {
+	namespace, name, err := cache.SplitMetaNamespaceKey(key)
+	if err != nil {
+		return err
+	}
+	rs, err := c.rsLister.ReplicaSets(namespace).Get(name) // read from the local cache
+	if apierrors.IsNotFound(err) {
+		return nil // deleted; the garbage collector removes its Pods
+	}
+	if err != nil {
+		return err
+	}
+	pods, err := c.podLister.Pods(namespace).List(selectorFor(rs))
+	if err != nil {
+		return err
+	}
+	diff := int(*rs.Spec.Replicas) - countActive(pods)
+	switch {
+	case diff &gt; 0:
+		return c.createPods(rs, diff) // writes go to the API server
+	case diff &lt; 0:
+		return c.deletePods(rs, pods, -diff)
+	}
+	return c.updateStatus(rs, pods)
+}</code></pre>
+
+<p>Two rules make this safe. The function is <strong>idempotent</strong>: running it twice with the same state produces the same result, because it computes from state rather than from the event that woke it. And it <strong>never assumes its own writes succeeded</strong>: it writes, returns, and learns the outcome when the change comes back through the watch and triggers the next reconcile. An error simply returns the key to the queue.</p>
+
+<aside class="note deep">
+<p class="note-t">Under the hood: expectations and resyncs</p>
+<p>Because the cache lags the API server by a few milliseconds, a naive ReplicaSet controller could create three Pods, wake up again before its cache shows them, see zero Pods and create three more. The real controller records <em>expectations</em> ("I created 3 Pods for this ReplicaSet and expect to see 3 adds") and skips reconciling that key until its cache has caught up or a timeout passes. Informers can also be configured with a resync period, which periodically replays every cached object to the handlers. A resync reads from local memory, not the API server, and acts as a safety net that re-checks every object even when nothing changed.</p>
+</aside>
+
+<aside class="note prod">
+<p class="note-t">In production</p>
+<p>Home-grown controllers and scripts that call LIST in a loop instead of using informers are one of the most common causes of API server overload on otherwise healthy clusters. A loop that lists every Pod in a 20,000-Pod cluster every five seconds moves gigabytes per minute through the API server. When you review an in-house operator, ask two questions: does it use shared informers and listers for reads, and does it use a rate-limited work queue for retries? If either answer is no, fix it before it ships.</p>
+</aside>

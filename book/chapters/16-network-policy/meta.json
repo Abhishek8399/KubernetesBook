@@ -1,0 +1,8 @@
+{
+  "lede": "The storefront needs checkout. A reporting worker does not. Make this difference enforceable, then prove it from both callers.",
+  "learn": [
+    "Read selectors as sets",
+    "Account for both directions",
+    "Design a safe policy test"
+  ]
+}

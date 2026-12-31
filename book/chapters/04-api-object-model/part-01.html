@@ -1,0 +1,43 @@
+<h2 id="c04-grammar">Read the indentation first</h2>
+
+<p>A YAML mapping pairs a key with a value. Indentation puts a key inside its parent. A dash starts a list item. Spaces matter. This small document describes a group for the lab objects. Read the lines aloud.</p>
+
+<pre class="code" data-lang="yaml"><code>apiVersion: v1
+kind: Namespace
+metadata:
+  name: shop
+  labels:
+    purpose: "learning"</code></pre>
+
+<p>The API version selects a schema. The kind names the object type. Metadata names this particular object. Here <code>purpose</code> is a label, a string that another object can select. Quote values such as <code>"true"</code> when the field expects a string. Use spaces, avoid duplicate keys and check the schema before shipping a change.</p>
+
+<h2 id="c04-identity">Names have a lifetime</h2>
+
+<p>A namespace gives names a scope. A Service and a Deployment can both be called checkout in shop. Another namespace can have its own checkout. Nodes and Namespaces themselves are cluster-scoped. Use <code>kubectl api-resources</code> to check the NAMESPACED column. Avoid assuming a namespace alone blocks network traffic.</p>
+
+<p>Delete and recreate checkout and its name can stay the same, but its UID changes. An owner reference includes the UID so an old child does not silently gain a new parent with the same name. Labels support grouping. Annotations carry extra information such as a build reference. Neither establishes ownership.</p>
+
+<h2 id="c04-intent">Two columns in your notebook</h2>
+
+<p>For a Deployment, <code>spec.replicas: 3</code> is the goal. <code>status.readyReplicas: 2</code> is an observation. Before diagnosing the gap, compare <code>metadata.generation</code> with <code>status.observedGeneration</code> when the controller provides it. An older observed generation means the report may describe yesterday’s request. Matching generations still allow a failed rollout.</p>
+
+<pre class="code" data-lang="bash"><code>kubectl explain deployment.spec.strategy
+kubectl -n shop get deployment checkout -o custom-columns=GOAL:.spec.replicas,SEEN:.status.observedGeneration,GEN:.metadata.generation,READY:.status.readyReplicas</code></pre>
+
+<p>Read conditions for type, status, reason and transition time. The word True only makes sense beside its type. Available=True and Progressing=False can coexist when old replicas serve and the new build stalls.</p>
+
+<h2 id="c04-writers">Who gets the last word?</h2>
+
+<p>An object’s resourceVersion is an opaque concurrency marker. A client updating an old copy can get a conflict. Fetch again and recompute the intended change. A list followed by a watch lets a controller learn changes efficiently. If history expires it has to list again.</p>
+
+<p>Server-side apply records managers for fields. If the autoscaler controls replicas and a delivery pipeline keeps declaring three, both can be working as designed while capacity jumps around. Inspect managed fields, decide who owns scaling, then plan the handover. Forcing ownership can erase another team’s intent.</p>
+
+<pre class="code" data-lang="bash"><code>kubectl -n shop get deployment checkout -o yaml --show-managed-fields</code></pre>
+
+<aside class="note lab"><p class="note-t">Try it</p><p>Find the entry for the manager writing the Pod template. Compare it with the manager for the status subresource. Do this on a lab Deployment after Chapter 5. Keep object dumps local because manifests can include sensitive values.</p></aside>
+
+<div class="recap"><p class="note-t">Keep this in mind</p><p>Find the right object, the latest intent, the observation and the writer. A field name alone rarely tells the whole story.</p></div>
+
+<div class="quiz"><p class="note-t">Check your reasoning</p><details><summary>Why can a name match while the incident timeline is wrong?</summary><p>The name may have been reused. Compare UIDs and creation times before joining events.</p></details><details><summary>How do you decide whether a field belongs under spec or metadata?</summary><p>Ask the cluster with kubectl explain and the correct API version. Check one level at a time.</p></details></div>
+
+<p class="deeper"><a href="https://kubernetes.io/docs/concepts/overview/working-with-objects/">Go deeper · The API and the Object Model</a></p>

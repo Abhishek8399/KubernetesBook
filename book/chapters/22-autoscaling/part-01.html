@@ -1,0 +1,253 @@
+<p>At 12:00 on a Friday, Tidewater's marketing team sends a flash-sale email to two million customers. Within ninety seconds, requests to <code>checkout</code> triple. Nobody is paged and nobody runs <code>kubectl scale</code>. The cluster notices the extra load, adds Pods, finds there is nowhere to put them, buys more virtual machines, and serves the sale. Or it fails to, because one link in that chain took four minutes when the spike gave it one. This chapter takes the chain apart. You will learn what each autoscaler watches, what it changes, how long it takes, and how to make the whole chain fast and cheap.</p>
+
+<h2 id="c22-three-axes">Three axes of scaling</h2>
+
+<p>A service runs short of capacity in one of two ways: it needs more copies, or each copy needs more resources. And the cluster underneath it can run out of machines. That gives three independent axes:</p>
+
+<ul>
+  <li><dfn>Horizontal scaling</dfn> changes the number of Pod replicas. The <dfn>HorizontalPodAutoscaler</dfn> (HPA) does it by adjusting a workload's replica count. It suits stateless services such as <code>checkout</code> and <code>storefront</code>.</li>
+  <li><dfn>Vertical scaling</dfn> changes the CPU and memory requests of each Pod. The <dfn>VerticalPodAutoscaler</dfn> (VPA) does it by rewriting resource requests from observed usage. It suits workloads that cannot be split, and every workload whose requests were guessed.</li>
+  <li><dfn>Node autoscaling</dfn> changes the number (and, with some tools, the size) of nodes. The <dfn>Cluster Autoscaler</dfn> (CA) and Karpenter do it by calling the cloud provider's API to add or remove virtual machines.</li>
+</ul>
+
+<aside class="note analogy">
+<p class="note-t">Think of it like this</p>
+<p>A supermarket on a Saturday morning. When the queues grow, the manager opens more tills: that is horizontal scaling, and it takes a minute. When one till is slow because the cashier is new, the manager swaps in a faster cashier: vertical scaling. When every till is open and the queue still reaches the door, the store needs another wing. That is node scaling, and it takes far longer than opening a till. A good manager watches all three and knows that opening a till is useless if there is no free till to open.</p>
+</aside>
+
+<p>Each autoscaler is an ordinary Kubernetes control loop. It reads one signal, compares it with a target, and writes one field. None of them talk to each other directly. They interact through two shared things: the resource <em>requests</em> on Pods (<a class="xref" href="#ch-10">Chapter 10</a>) and the scheduler (<a class="xref" href="#ch-11">Chapter 11</a>). <a class="xref" href="#c22-fig-three-axes"></a> shows the coupling.</p>
+
+<figure class="fig" id="c22-fig-three-axes">
+<div class="fig-frame">
+<svg viewBox="0 0 960 456" role="img" aria-label="Metrics feed the HPA, which raises Deployment replicas; the scheduler places the new Pods if they fit; Pods that do not fit stay Pending, which makes the node autoscaler add a node that the Pending Pods then bind to. The VPA reads usage history and changes Pod requests, which changes how many Pods fit on a node.">
+  <!-- row A -->
+  <rect class="d-store" x="24" y="64" width="152" height="64" rx="8"/>
+  <text class="t-b t-mid" x="100" y="92">Metrics</text>
+  <text class="t-sm t-mid" x="100" y="112">CPU, RPS, queue</text>
+
+  <rect class="d-cp" x="208" y="64" width="152" height="64" rx="8"/>
+  <text class="t-b t-mid" x="284" y="92">HPA</text>
+  <text class="t-sm t-mid" x="284" y="112">more Pods</text>
+
+  <rect class="d-box" x="392" y="64" width="168" height="64" rx="8"/>
+  <text class="t-b t-mid" x="476" y="92">Deployment</text>
+  <text class="t-sm t-mono t-mid" x="476" y="112">spec.replicas</text>
+
+  <rect class="d-cp" x="592" y="64" width="168" height="64" rx="8"/>
+  <text class="t-b t-mid" x="676" y="92">kube-scheduler</text>
+  <text class="t-sm t-mid" x="676" y="112">fits by requests</text>
+
+  <rect class="d-pod" x="792" y="64" width="144" height="64" rx="8"/>
+  <text class="t-b t-mid" x="864" y="92">Pod Running</text>
+  <text class="t-sm t-mid" x="864" y="112">serves traffic</text>
+
+  <line class="d-ln" x1="176" y1="96" x2="204" y2="96" marker-end="url(#ah)"/>
+  <line class="d-ln" x1="360" y1="96" x2="388" y2="96" marker-end="url(#ah)"/>
+  <line class="d-ln" x1="560" y1="96" x2="588" y2="96" marker-end="url(#ah)"/>
+  <line class="d-ln" x1="760" y1="96" x2="788" y2="96" marker-end="url(#ah)"/>
+  <text class="t-xs t-mid" x="776" y="86">fits</text>
+
+  <!-- row B -->
+  <rect class="d-bad" x="592" y="232" width="168" height="64" rx="8"/>
+  <text class="t-b t-mid" x="676" y="260">Pod Pending</text>
+  <text class="t-sm t-mid" x="676" y="280">no node has room</text>
+
+  <rect class="d-cp" x="392" y="232" width="168" height="64" rx="8"/>
+  <text class="t-b t-mid" x="476" y="260">Node autoscaler</text>
+  <text class="t-sm t-mid" x="476" y="280">CA or Karpenter</text>
+
+  <rect class="d-box" x="208" y="232" width="152" height="64" rx="8"/>
+  <text class="t-b t-mid" x="284" y="260">New node</text>
+  <text class="t-sm t-mid" x="284" y="280">ready in 1–4 min</text>
+
+  <line class="d-ln bad" x1="676" y1="128" x2="676" y2="228" marker-end="url(#ah-bad)"/>
+  <text class="t-sm t-bad" x="688" y="184">no room</text>
+  <line class="d-ln acc" x1="592" y1="264" x2="564" y2="264" marker-end="url(#ah-acc)"/>
+  <line class="d-ln acc" x1="392" y1="264" x2="364" y2="264" marker-end="url(#ah-acc)"/>
+  <path class="d-ln acc" d="M284 232 V184 H620 V132" marker-end="url(#ah-acc)"/>
+  <text class="t-sm t-acc t-mid" x="452" y="172">Pending Pods bind to it</text>
+
+  <!-- row C -->
+  <rect class="d-cp" x="24" y="368" width="152" height="64" rx="8"/>
+  <text class="t-b t-mid" x="100" y="396">VPA</text>
+  <text class="t-sm t-mid" x="100" y="416">right-sizes Pods</text>
+
+  <rect class="d-pod" x="208" y="368" width="152" height="64" rx="8"/>
+  <text class="t-b t-mid" x="284" y="396">Pod requests</text>
+  <text class="t-sm t-mid" x="284" y="416">bigger or smaller</text>
+
+  <line class="d-ln brass" x1="100" y1="128" x2="100" y2="364" marker-end="url(#ah-brass)"/>
+  <text class="t-sm t-brass" x="112" y="344">usage history</text>
+  <line class="d-ln brass" x1="176" y1="400" x2="204" y2="400" marker-end="url(#ah-brass)"/>
+  <path class="d-ln brass dash" d="M360 400 H676 V300" marker-end="url(#ah-brass)"/>
+  <text class="t-sm t-brass" x="688" y="360">fewer Pods fit per node</text>
+</svg>
+</div>
+<figcaption>The three autoscalers never call each other. The HPA creates demand, the scheduler discovers that the demand does not fit, and only then does the node autoscaler act. The VPA changes the size of the demand itself.</figcaption>
+</figure>
+
+<p>The table compares the main autoscalers you will meet in this chapter. Reaction times are typical for a managed cloud cluster; the sections that follow derive them.</p>
+
+<div class="tbl-wrap">
+<table>
+<thead><tr><th>Autoscaler</th><th>Changes</th><th>Reads</th><th>Typical reaction</th><th>Where it comes from</th></tr></thead>
+<tbody>
+<tr><td>HPA</td><td><code>spec.replicas</code> of a workload</td><td>Metrics APIs</td><td>15–60 s to decide, plus Pod start time</td><td>Built into kube-controller-manager</td></tr>
+<tr><td>VPA</td><td>Pod CPU and memory requests (and limits)</td><td>Usage history, up to 8 days</td><td>Minutes to hours</td><td>Add-on from the <code>kubernetes/autoscaler</code> project; managed option on AKS and GKE</td></tr>
+<tr><td>Cluster Autoscaler</td><td>Size of predefined node groups</td><td>Pending Pods; node requests</td><td>1–4 min to add a node; 10+ min to remove one</td><td>Add-on; managed on AKS and GKE</td></tr>
+<tr><td>Karpenter</td><td>Individual nodes of any fitting size</td><td>Pending Pods; node cost</td><td>About 1–2 min to add a node</td><td>Add-on; managed as AKS Node Auto Provisioning and inside EKS Auto Mode</td></tr>
+<tr><td>KEDA</td><td>Drives an HPA, plus 0 ↔ 1 replicas</td><td>Event sources: queues, topics, schedules</td><td>Polls every 30 s by default</td><td>Add-on; managed add-on on AKS; the engine inside Azure Container Apps</td></tr>
+</tbody>
+</table>
+</div>
+
+<h3 id="c22-interactions">Four rules for how the axes interact</h3>
+
+<p>Most autoscaling incidents come from forgetting one of these rules.</p>
+
+<ol>
+  <li><strong>Pod autoscalers create demand, never capacity.</strong> An HPA that raises <code>checkout</code> from 6 to 18 replicas has only written a number. If the nodes are full, 12 Pods sit in <code>Pending</code> and serve nothing until the node autoscaler finishes its much slower job.</li>
+  <li><strong>Node autoscalers act on requests, not usage.</strong> The Cluster Autoscaler never looks at CPU usage. A node running at 95% CPU whose Pods request only 30% of its capacity looks underused and may be removed. A node idling at 2% whose Pods request 90% looks full.</li>
+  <li><strong>The scheduler is the meeting point.</strong> Node autoscalers are triggered by Pods the scheduler could not place, and they simulate the scheduler to decide what to buy. Anything that makes a Pod unschedulable, such as an affinity rule, a taint or a zonal volume, also shapes what the node autoscaler does.</li>
+  <li><strong>Never give two loops the same knob.</strong> An HPA scaling on CPU utilization and a VPA changing CPU requests both move the same ratio, usage divided by request. They fight. <a class="xref" href="#c22-vpa-hpa"></a> shows the loop and the safe combinations.</li>
+</ol>
+
+<aside class="note gotcha">
+<p class="note-t">Gotcha: requests drive everything</p>
+<p>Every autoscaler in this chapter depends on accurate requests. The HPA divides usage by request to get utilization. The scheduler packs by request. The Cluster Autoscaler adds and removes nodes by request. A team that sets <code>cpu: 2</code> "to be safe" on a service that uses 200m makes the HPA blind (utilization never rises above 10%) and makes the cluster ten times more expensive than it needs to be. Right-size first, using the method in <a class="xref" href="#ch-10">Chapter 10</a> and the VPA recommender later in this chapter, then autoscale.</p>
+</aside>
+
+<h2 id="c22-metrics-pipeline">The metrics pipeline</h2>
+
+<p>An autoscaler can only act on numbers it can read through the Kubernetes API. The API server itself stores no metrics. Instead, Kubernetes defines three metrics APIs and lets add-ons implement them. Each add-on registers itself with the <dfn>API aggregation layer</dfn>, a feature of kube-apiserver that forwards requests for a given API group to another server running in the cluster. The registration is an <dfn>APIService</dfn> object, which says "requests for this group and version go to that Service". Clients such as the HPA controller and <code>kubectl</code> call the API server as usual and never know a separate program answered.</p>
+
+<div class="tbl-wrap">
+<table>
+<thead><tr><th>API group</th><th>Answers</th><th>Typical implementation</th><th>Used by</th></tr></thead>
+<tbody>
+<tr><td><code>metrics.k8s.io</code></td><td>Current CPU and memory usage of Pods, containers and nodes</td><td>metrics-server</td><td>HPA <code>Resource</code> and <code>ContainerResource</code> metrics, <code>kubectl top</code>, VPA recommender</td></tr>
+<tr><td><code>custom.metrics.k8s.io</code></td><td>Any metric attached to a Kubernetes object: requests per second per Pod, queue depth per Ingress</td><td>Prometheus Adapter, Datadog and other vendor adapters</td><td>HPA <code>Pods</code> and <code>Object</code> metrics</td></tr>
+<tr><td><code>external.metrics.k8s.io</code></td><td>Metrics from outside the cluster that belong to no object: messages in a Service Bus queue, Kafka consumer lag</td><td>KEDA metrics server, Prometheus Adapter</td><td>HPA <code>External</code> metrics</td></tr>
+</tbody>
+</table>
+</div>
+
+<h3 id="c22-metrics-server">metrics-server and the resource metrics API</h3>
+
+<p>The kubelet on every node already knows how much CPU and memory each container uses, because it gets those numbers from the container runtime and cAdvisor (<a class="xref" href="#ch-02">Chapter 2</a> showed the cgroup files they come from). It exposes them on the <code>/metrics/resource</code> endpoint. <dfn>metrics-server</dfn> is a small cluster add-on that scrapes that endpoint on every node, every 15 seconds by default (its <code>--metric-resolution</code> flag), and serves the results as the <dfn>resource metrics API</dfn>, <code>metrics.k8s.io/v1beta1</code>.</p>
+
+<p>Three properties of metrics-server explain most surprises:</p>
+
+<ul>
+  <li><strong>It keeps only the latest sample.</strong> There is no history and no query language. It is a pipe for autoscalers, not a monitoring system. Use Prometheus for dashboards and alerts (<a class="xref" href="#ch-24">Chapter 24</a>).</li>
+  <li><strong>CPU is a rate.</strong> CPU usage is computed from two cumulative counter readings and the time between them, so a value describes the average over the last scrape window, roughly 15 seconds. A one-second burst barely moves it.</li>
+  <li><strong>Memory is the working set.</strong> The reported memory is the container's working set, the figure the kubelet uses for eviction decisions, not its total cgroup usage including reclaimable page cache.</li>
+</ul>
+
+<pre class="term"><code>$ kubectl get apiservice v1beta1.metrics.k8s.io
+NAME                     SERVICE                      AVAILABLE   AGE
+v1beta1.metrics.k8s.io   kube-system/metrics-server   True        41d
+$ kubectl top pods -n tidewater -l app=checkout
+NAME                       CPU(cores)   MEMORY(bytes)
+checkout-6c9b7d5f4-7d9fq   412m         181Mi
+checkout-6c9b7d5f4-k2x8p   398m         176Mi
+checkout-6c9b7d5f4-tq4zl   431m         184Mi</code></pre>
+
+<p>Under <code>kubectl top</code> there is an ordinary API call. You can make it yourself, which is the fastest way to prove the pipeline works end to end:</p>
+
+<pre class="term"><code>$ kubectl get --raw /apis/metrics.k8s.io/v1beta1/namespaces/tidewater/pods/checkout-6c9b7d5f4-7d9fq
+{"kind":"PodMetrics","apiVersion":"metrics.k8s.io/v1beta1","metadata":{"name":"checkout-6c9b7d5f4-7d9fq","namespace":"tidewater"},"timestamp":"2026-12-22T10:14:07Z","window":"15.012s","containers":[{"name":"checkout","usage":{"cpu":"412044110n","memory":"185344Ki"}}]}</code></pre>
+
+<p>The <code>window</code> field is the time between the two samples used for the CPU rate. The CPU value is in nanocores: <code>412044110n</code> is 412 millicores.</p>
+
+<h3 id="c22-custom-external">Custom and external metrics</h3>
+
+<p>CPU is a poor signal for many services. A queue worker can sit at low CPU while ten thousand messages wait, and a service that mostly waits on a database saturates its connection pool long before its CPU. The two other metrics APIs exist for these cases.</p>
+
+<p>The <dfn>custom metrics API</dfn> (<code>custom.metrics.k8s.io</code>) serves metrics that describe a Kubernetes object, such as "HTTP requests per second for Pod <code>checkout-6c9b7d5f4-7d9fq</code>". The <dfn>external metrics API</dfn> (<code>external.metrics.k8s.io</code>) serves metrics that belong to nothing in the cluster, such as "active messages in the Service Bus queue <code>email-jobs</code>". An adapter translates each API request into a query against a real metrics source. With Prometheus Adapter, the source is Prometheus, the metrics database that <a class="xref" href="#ch-24">Chapter 24</a> covers in depth. With KEDA, the source is whatever event system its triggers poll.</p>
+
+<figure class="fig" id="c22-fig-metrics-pipeline">
+<div class="fig-frame">
+<svg viewBox="0 0 960 476" role="img" aria-label="Three pipelines: the kubelet feeds metrics-server, which serves metrics.k8s.io; Prometheus feeds Prometheus Adapter, which serves custom.metrics.k8s.io; an event source feeds the KEDA metrics server, which serves external.metrics.k8s.io. All three API groups are served through the kube-apiserver aggregation layer to the HPA controller; kubectl top and the VPA recommender read only metrics.k8s.io.">
+  <rect class="d-soft" x="480" y="32" width="248" height="352" rx="10"/>
+  <text class="t-cap" x="496" y="54">kube-apiserver · aggregation</text>
+
+  <!-- row 1: external -->
+  <rect class="d-box" x="24" y="72" width="176" height="64" rx="8"/>
+  <text class="t-b t-mid" x="112" y="100">Event source</text>
+  <text class="t-sm t-mid" x="112" y="120">queue, topic, cron</text>
+  <rect class="d-cp" x="248" y="72" width="192" height="64" rx="8"/>
+  <text class="t-b t-mid" x="344" y="100">KEDA metrics server</text>
+  <text class="t-sm t-mid" x="344" y="120">polls scalers</text>
+  <rect class="d-net" x="496" y="72" width="216" height="64" rx="8"/>
+  <text class="t-mono t-mid" x="604" y="100">external.metrics.k8s.io</text>
+  <text class="t-sm t-mid" x="604" y="120">queue depth, lag</text>
+
+  <!-- row 2: custom -->
+  <rect class="d-store" x="24" y="184" width="176" height="64" rx="8"/>
+  <text class="t-b t-mid" x="112" y="212">Prometheus</text>
+  <text class="t-sm t-mid" x="112" y="232">scraped app metrics</text>
+  <rect class="d-cp" x="248" y="184" width="192" height="64" rx="8"/>
+  <text class="t-b t-mid" x="344" y="212">Prometheus Adapter</text>
+  <text class="t-sm t-mid" x="344" y="232">PromQL rules</text>
+  <rect class="d-net" x="496" y="184" width="216" height="64" rx="8"/>
+  <text class="t-mono t-mid" x="604" y="212">custom.metrics.k8s.io</text>
+  <text class="t-sm t-mid" x="604" y="232">per Pod, per object</text>
+
+  <!-- row 3: resource -->
+  <rect class="d-box" x="24" y="296" width="176" height="64" rx="8"/>
+  <text class="t-b t-mid" x="112" y="324">kubelet</text>
+  <text class="t-sm t-mid" x="112" y="344">cAdvisor + CRI stats</text>
+  <rect class="d-cp" x="248" y="296" width="192" height="64" rx="8"/>
+  <text class="t-b t-mid" x="344" y="324">metrics-server</text>
+  <text class="t-sm t-mid" x="344" y="344">scrapes every 15 s</text>
+  <rect class="d-net" x="496" y="296" width="216" height="64" rx="8"/>
+  <text class="t-mono t-mid" x="604" y="324">metrics.k8s.io</text>
+  <text class="t-sm t-mid" x="604" y="344">CPU and memory only</text>
+
+  <!-- HPA -->
+  <rect class="d-cp" x="776" y="72" width="160" height="288" rx="8"/>
+  <text class="t-b t-mid" x="856" y="206">HPA controller</text>
+  <text class="t-sm t-mid" x="856" y="226">queries every 15 s</text>
+
+  <!-- bottom consumers -->
+  <rect class="d-box" x="480" y="416" width="104" height="44" rx="6"/>
+  <text class="t-mono t-mid" x="532" y="443">kubectl top</text>
+  <rect class="d-box" x="600" y="416" width="152" height="44" rx="6"/>
+  <text class="t-mid" x="676" y="443">VPA recommender</text>
+
+  <!-- arrows row 1 -->
+  <line class="d-ln plum" x1="200" y1="104" x2="244" y2="104" marker-end="url(#ah-plum)"/>
+  <line class="d-ln plum" x1="440" y1="104" x2="492" y2="104" marker-end="url(#ah-plum)"/>
+  <line class="d-ln plum" x1="712" y1="104" x2="772" y2="104" marker-end="url(#ah-plum)"/>
+  <!-- arrows row 2 -->
+  <line class="d-ln brass" x1="200" y1="216" x2="244" y2="216" marker-end="url(#ah-brass)"/>
+  <line class="d-ln brass" x1="440" y1="216" x2="492" y2="216" marker-end="url(#ah-brass)"/>
+  <line class="d-ln brass" x1="712" y1="216" x2="772" y2="216" marker-end="url(#ah-brass)"/>
+  <!-- arrows row 3 -->
+  <line class="d-ln acc" x1="200" y1="328" x2="244" y2="328" marker-end="url(#ah-acc)"/>
+  <line class="d-ln acc" x1="440" y1="328" x2="492" y2="328" marker-end="url(#ah-acc)"/>
+  <line class="d-ln acc" x1="712" y1="328" x2="772" y2="328" marker-end="url(#ah-acc)"/>
+  <line class="d-ln acc" x1="532" y1="360" x2="532" y2="412" marker-end="url(#ah-acc)"/>
+  <line class="d-ln acc" x1="676" y1="360" x2="676" y2="412" marker-end="url(#ah-acc)"/>
+</svg>
+</div>
+<figcaption>Three separate pipelines end in the same place. The HPA controller only ever talks to the API server; the aggregation layer routes each metrics API group to whichever adapter registered for it.</figcaption>
+</figure>
+
+<p>Each API group can be served by only one APIService registration at a time. You cannot run two providers of <code>external.metrics.k8s.io</code> side by side. If you install KEDA in a cluster that already runs another external metrics adapter, one of them stops being reachable. Decide early which component owns each group.</p>
+
+<aside class="note debug">
+<p class="note-t">Debug it: the metrics API is missing</p>
+<p><strong>Symptom:</strong> <code>kubectl top pods</code> prints <code>error: Metrics API not available</code>, and every HPA on CPU shows <code>&lt;unknown&gt;</code> as its current value. <strong>Check:</strong> <code>kubectl get apiservice v1beta1.metrics.k8s.io</code>. <code>AVAILABLE</code> should be <code>True</code>. <code>False (MissingEndpoints)</code> means the metrics-server Pods are not ready; look at them with <code>kubectl -n kube-system get pods -l k8s-app=metrics-server</code>. <code>False (FailedDiscoveryCheck)</code> means the API server cannot reach the Service, usually a NetworkPolicy or firewall between the control plane and the Pod network. <strong>Then:</strong> <code>kubectl -n kube-system logs deploy/metrics-server</code>. Certificate errors scraping kubelets (common on kind and self-built clusters, whose kubelet serving certificates are self-signed) need either properly signed kubelet certificates or, in a lab only, the <code>--kubelet-insecure-tls</code> flag.</p>
+</aside>
+
+<aside class="note cloud">
+<p class="note-t">On AKS, EKS and GKE</p>
+<p>AKS and GKE install and manage metrics-server for you in <code>kube-system</code>; do not install a second copy. On EKS you install it yourself. All three offer a managed Prometheus service (Azure Monitor managed service for Prometheus, Amazon Managed Service for Prometheus, Google Cloud Managed Service for Prometheus), but none of them serves the custom or external metrics APIs on its own. You still need an adapter or KEDA for that.</p>
+</aside>
+
+<aside class="note lab">
+<p class="note-t">Try it: follow a metric through the pipeline</p>
+<p>Your kind cluster <code>codex</code> already runs metrics-server from <a class="xref" href="#ch-05">Chapter 5</a>. Run <code>kubectl top nodes</code>, then the same data raw: <code>kubectl get --raw /apis/metrics.k8s.io/v1beta1/nodes | head -c 600</code>. Now go one level lower and read what metrics-server reads: <code>kubectl get --raw /api/v1/nodes/codex-worker/proxy/metrics/resource | grep container_cpu_usage_seconds_total | head -3</code>. That counter, in CPU-seconds, is the raw material for every CPU-based autoscaling decision in the cluster. Run it twice 15 seconds apart and compute the rate yourself.</p>
+</aside>

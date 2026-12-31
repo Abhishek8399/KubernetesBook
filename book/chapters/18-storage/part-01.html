@@ -1,0 +1,272 @@
+<p>Every container you have run so far has had amnesia. Restart it and the files it wrote are gone. That is a feature for stateless services such as <code>storefront</code> and <code>checkout</code>, which you can kill and replace at will. It is a disaster for <code>orders-db</code>, whose whole job is to remember Tidewater's orders. This chapter covers how Kubernetes lets data outlive a container, a Pod and a node. It builds up from the simplest scratch directory to the CSI drivers that attach cloud disks, and it ends with the failures that wake storage engineers at night: claims that never bind, disks that will not attach, and volumes stranded on a dead node.</p>
+
+<h2 id="c18-why-volumes">Why containers forget</h2>
+
+<h3 id="c18-writable-layer">The writable layer dies with the container</h3>
+
+<p>Chapter 2 showed that a container's root filesystem is an overlay. The image layers are read-only and shared. On top sits a thin, empty <dfn>writable layer</dfn> (the overlayfs upper directory) that holds every file the process creates or changes. The runtime creates that upper directory when it creates the container and deletes it when the container is removed. When the kubelet restarts a crashed container, it does not reuse the old one. It creates a new container from the same image, with a new, empty writable layer.</p>
+
+<p>You can watch this happen. The Pod below writes the current date to a file, sleeps ten seconds and exits with an error, so the kubelet restarts it. On each start it prints the previous note if it can find one.</p>
+
+<pre class="code" data-lang="yaml" data-title="amnesia.yaml" data-hl="11-16"><code>apiVersion: v1
+kind: Pod
+metadata:
+  name: amnesia
+  namespace: tidewater
+spec:
+  containers:
+    - name: writer
+      image: busybox:1.37
+      command: ["sh", "-c", "cat /tmp/note 2&gt;/dev/null || echo 'no note'; date &gt; /tmp/note; sleep 10; exit 1"]
+      volumeMounts:
+        - name: work
+          mountPath: /tmp
+  volumes:
+    - name: work
+      emptyDir: {}</code></pre>
+
+<p>Delete the highlighted <code>volumeMounts</code> and <code>volumes</code> lines and the logs say <code>no note</code> after every restart, because <code>/tmp</code> lives in the writable layer. Keep them and the second run prints the date the first run wrote:</p>
+
+<pre class="term"><code>$ kubectl logs -n tidewater amnesia
+Fri Dec 26 10:14:07 UTC 2026</code></pre>
+
+<h3 id="c18-volume-abstraction">A volume is a directory with a lifetime</h3>
+
+<p>A <dfn>volume</dfn> is a directory that Kubernetes prepares before the containers start and mounts into them at a path you choose. You declare it once in the Pod's <code>spec.volumes</code> list, giving it a name and a type. Each container that needs it lists a <code>volumeMounts</code> entry with that name and a <code>mountPath</code>. Two containers in the same Pod can mount the same volume, which is how a sidecar reads the log files its neighbour writes.</p>
+
+<p>The volume's <em>type</em> decides two things: where the bytes physically live and how long they survive. That is the most important fact in this chapter. Every type is a point on the same scale, from "gone when the container restarts" to "outlives the node and the Pod". <a class="xref" href="#c18-fig-where-bytes-live"></a> shows the scale as nested boundaries.</p>
+
+<figure class="fig" id="c18-fig-where-bytes-live">
+<div class="fig-frame">
+<svg viewBox="0 0 960 392" role="img" aria-label="Nested boxes: a container with its writable layer sits inside a Pod that holds emptyDir and config volumes; the Pod sits inside a node that holds hostPath data; outside the node, in the same zone, sits a PersistentVolume backed by a network-attached disk.">
+  <rect class="d-zone" x="16" y="16" width="928" height="360" rx="10"/>
+  <text class="t-cap" x="680" y="44">Availability zone</text>
+  <text class="t-sm" x="680" y="64">a PersistentVolume outlives</text>
+  <text class="t-sm" x="680" y="82">the Pod and the node</text>
+
+  <rect class="d-zone" x="40" y="40" width="600" height="320" rx="10"/>
+  <text class="t-cap" x="56" y="64">Node</text>
+  <text class="t-sm" x="104" y="64">hostPath data stays with the node</text>
+
+  <rect class="d-zone-fill" x="64" y="80" width="400" height="256" rx="10"/>
+  <text class="t-cap" x="80" y="104">Pod</text>
+  <text class="t-sm" x="116" y="104">emptyDir dies with the Pod</text>
+
+  <rect class="d-pod" x="88" y="120" width="184" height="196" rx="8"/>
+  <text class="t-cap" x="104" y="144">Container</text>
+  <text class="t-xs" x="104" y="162">erased on every restart</text>
+  <rect class="d-box" x="104" y="176" width="152" height="44" rx="6"/>
+  <text class="t-mid" x="180" y="203">app process</text>
+  <line class="d-ln" x1="180" y1="220" x2="180" y2="232" marker-end="url(#ah)"/>
+  <rect class="d-store" x="104" y="236" width="152" height="56" rx="6"/>
+  <text class="t-b t-mid" x="180" y="260">writable layer</text>
+  <text class="t-sm t-mid" x="180" y="278">overlay upper dir</text>
+
+  <rect class="d-store" x="296" y="128" width="144" height="56" rx="6"/>
+  <text class="t-b t-mid" x="368" y="152">emptyDir</text>
+  <text class="t-sm t-mid" x="368" y="170">scratch, cache</text>
+  <rect class="d-store" x="296" y="264" width="144" height="56" rx="6"/>
+  <text class="t-b t-mid" x="368" y="288">config volumes</text>
+  <text class="t-sm t-mid" x="368" y="306">configMap, secret</text>
+
+  <rect class="d-store" x="488" y="196" width="128" height="56" rx="6"/>
+  <text class="t-b t-mid" x="552" y="220">hostPath</text>
+  <text class="t-sm t-mono t-mid" x="552" y="238">/srv/data</text>
+
+  <rect class="d-store" x="680" y="196" width="232" height="56" rx="8"/>
+  <text class="t-b t-mid" x="796" y="220">PersistentVolume</text>
+  <text class="t-sm t-mid" x="796" y="238">Azure managed disk</text>
+
+  <line class="d-ln" x1="272" y1="156" x2="292" y2="156" marker-end="url(#ah)"/>
+  <line class="d-ln" x1="272" y1="292" x2="292" y2="292" marker-end="url(#ah)"/>
+  <line class="d-ln" x1="272" y1="224" x2="484" y2="224" marker-end="url(#ah)"/>
+  <path class="d-ln acc" d="M180 316 V348 H796 V256" marker-end="url(#ah-acc)"/>
+  <text class="t-sm t-acc" x="812" y="300">attached over</text>
+  <text class="t-sm t-acc" x="812" y="318">the network</text>
+</svg>
+</div>
+<figcaption>Each kind of storage lives at the level whose lifetime it shares. The writable layer is inside the container, emptyDir and config volumes belong to the Pod, hostPath belongs to the node, and a PersistentVolume lives outside the node altogether.</figcaption>
+</figure>
+
+<aside class="note analogy">
+<p class="note-t">Think of it like this</p>
+<p>A Pod is a rented workbench in a shared workshop. The writable layer is the paper on the bench: it goes in the bin at every shift change (container restart). An emptyDir is the drawer under the bench: it survives shift changes but is emptied when you give the bench back (Pod deletion). A hostPath is the workshop floor: it stays with the building, and the next tenant finds your mess. A PersistentVolume is a locker at a storage facility down the road. You can take it to any workshop you move to, as long as the workshop is in the same town, which in Kubernetes means the same availability zone.</p>
+</aside>
+
+<div class="tbl-wrap">
+<table>
+<thead><tr><th>Family</th><th>Examples</th><th>Bytes live in</th><th>Survives</th><th>Typical use</th></tr></thead>
+<tbody>
+<tr><td>Ephemeral</td><td><code>emptyDir</code>, <code>configMap</code>, <code>secret</code>, <code>projected</code>, <code>image</code>, generic ephemeral</td><td>Node disk, RAM, or a disk created for the Pod</td><td>Container restarts, not Pod deletion</td><td>Scratch space, caches, configuration, sockets shared with a sidecar</td></tr>
+<tr><td>Node-local</td><td><code>hostPath</code>, <code>local</code> PV</td><td>A fixed path or disk on one node</td><td>Pod deletion, not node loss</td><td>Node agents, very fast local databases with their own replication</td></tr>
+<tr><td>Persistent</td><td>PVC backed by a CSI driver</td><td>Network disk or file share</td><td>Pod deletion and node loss</td><td>Databases, queues, uploaded files</td></tr>
+</tbody>
+</table>
+</div>
+
+<h2 id="c18-ephemeral">Ephemeral volumes</h2>
+
+<p>An <dfn>ephemeral volume</dfn> is created when its Pod starts and destroyed when the Pod is deleted. It survives container restarts, which is often all you need. Kubernetes offers six kinds.</p>
+
+<h3 id="c18-emptydir">emptyDir: scratch space for one Pod</h3>
+
+<p>An <dfn>emptyDir</dfn> volume starts empty when the Pod lands on a node and is deleted when the Pod leaves that node. By default the kubelet creates it as a plain directory under its root, at <code>/var/lib/kubelet/pods/&lt;pod-uid&gt;/volumes/kubernetes.io~empty-dir/&lt;name&gt;</code>, on the node's main disk. That has three consequences. It is as fast or slow as the node's OS disk. It competes with images, logs and every other Pod's scratch data for that disk. And its usage counts toward the Pod's <code>ephemeral-storage</code> consumption, which <a class="xref" href="#ch-10">Chapter 10</a> covers in full along with node-pressure eviction.</p>
+
+<p>Set <code>sizeLimit</code> on every disk-backed emptyDir. The kubelet's eviction manager measures the volume periodically. When usage passes the limit, it evicts the Pod with the message <code>Usage of EmptyDir volume "scratch" exceeds the limit "64Mi".</code> Without a limit, a runaway temp file can fill the node disk and trigger evictions of innocent Pods instead.</p>
+
+<h3 id="c18-emptydir-memory">emptyDir with medium: Memory</h3>
+
+<p>Set <code>medium: Memory</code> and the kubelet mounts a <dfn>tmpfs</dfn>, a filesystem that lives entirely in RAM. Reads and writes run at memory speed and nothing touches the disk, which suits secrets you never want written to disk and small, hot scratch files. The cost is that the RAM has to come from somewhere, and Kubernetes charges it to you in two ways:</p>
+
+<ul>
+<li><strong>Size.</strong> The tmpfs is sized to the smallest of the volume's <code>sizeLimit</code>, the Pod's total memory limit and the node's allocatable memory. A write beyond that size fails with <code>No space left on device</code>.</li>
+<li><strong>Accounting.</strong> Every byte in the tmpfs counts against the memory limit of the container that wrote it. Files are memory. If <code>checkout</code> has a 256 MiB limit and writes 64 MiB of temp files, it has 192 MiB left for its heap, and crossing the limit gets it OOM-killed (exit code 137).</li>
+</ul>
+
+<pre class="code" data-lang="yaml" data-title="checkout-tmpfs.yaml" data-hl="24,30-32"><code>apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: checkout
+  namespace: tidewater
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: checkout
+  template:
+    metadata:
+      labels:
+        app: checkout
+    spec:
+      containers:
+        - name: checkout
+          image: ghcr.io/tidewater/checkout:1.8.2
+          resources:
+            requests:
+              cpu: 500m
+              memory: 256Mi
+            limits:
+              memory: 256Mi
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir:
+            medium: Memory
+            sizeLimit: 64Mi</code></pre>
+
+<aside class="note gotcha">
+<p class="note-t">Gotcha: tmpfs looks like a memory leak</p>
+<p>A container with a memory-backed emptyDir can be OOM-killed while its heap looks flat in every profiler. The process is not leaking. The files are. Check with <code>kubectl exec</code> and <code>du -sh</code> on the mount, and always set <code>sizeLimit</code> well below the container's memory limit so the application gets a clean <code>ENOSPC</code> error before the kernel kills it.</p>
+</aside>
+
+<h3 id="c18-config-volumes">configMap, secret, downwardAPI and projected</h3>
+
+<p>These four types turn API data into files. A <code>configMap</code> or <code>secret</code> volume writes one file per key. A <code>downwardAPI</code> volume writes facts about the Pod itself, such as its labels. A <code>projected</code> volume merges several of these sources, plus a short-lived service account token, into one directory. Secret and token volumes are tmpfs-backed, so credentials never reach the node's disk. The kubelet updates the files in place when the source object changes, after a delay of up to about a minute, except for files mounted with <code>subPath</code>, which never update. <a class="xref" href="#ch-09">Chapter 9</a> owns these volumes and their update behaviour.</p>
+
+<h3 id="c18-generic-ephemeral">Generic ephemeral volumes</h3>
+
+<p>Sometimes a Pod needs a lot of scratch space, more than the node's OS disk can spare, or faster than it can deliver. A <dfn>generic ephemeral volume</dfn> solves this by asking a storage driver for a real disk that lives exactly as long as the Pod. You put a claim template inline in the Pod. The ephemeral volume controller creates a PersistentVolumeClaim (a request for storage, explained fully in <a class="xref" href="#c18-pv-pvc"></a>) named <code>&lt;pod-name&gt;-&lt;volume-name&gt;</code> and makes the Pod its owner, so deleting the Pod deletes the claim and, through the class's reclaim policy, the disk.</p>
+
+<pre class="code" data-lang="yaml" data-title="nightly-report-cronjob.yaml" data-hl="21-31"><code>apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: nightly-report
+  namespace: tidewater
+spec:
+  schedule: "30 2 * * *"
+  jobTemplate:
+    spec:
+      template:
+        spec:
+          restartPolicy: OnFailure
+          containers:
+            - name: report
+              image: ghcr.io/tidewater/nightly-report:2.4.0
+              volumeMounts:
+                - name: scratch
+                  mountPath: /scratch
+          volumes:
+            - name: scratch
+              ephemeral:
+                volumeClaimTemplate:
+                  metadata:
+                    labels:
+                      app: nightly-report
+                  spec:
+                    accessModes: ["ReadWriteOnce"]
+                    storageClassName: managed-csi-premium
+                    resources:
+                      requests:
+                        storage: 200Gi</code></pre>
+
+<p>Because it is an ordinary claim underneath, a generic ephemeral volume supports everything the driver supports: expansion, snapshots, storage capacity tracking. It also counts toward the namespace's storage quota, which matters when a CronJob fans out.</p>
+
+<h3 id="c18-csi-ephemeral">CSI ephemeral volumes</h3>
+
+<p>A <dfn>CSI ephemeral volume</dfn> is declared inline with the <code>csi</code> volume type and handed straight to a node-side driver, with no claim and no provisioning step. The driver creates something small and local when the Pod starts and removes it when the Pod stops. Only drivers that declare the <code>Ephemeral</code> lifecycle mode accept this. The best-known example is the Secrets Store CSI Driver, which fetches secrets from Azure Key Vault at mount time (<a class="xref" href="#ch-09">Chapter 9</a>):</p>
+
+<pre class="code" data-lang="yaml" data-title="payments-pod-volumes.yaml (fragment)"><code>volumes:
+  - name: psp-credentials
+    csi:
+      driver: secrets-store.csi.k8s.io
+      readOnly: true
+      volumeAttributes:
+        secretProviderClass: payments-psp</code></pre>
+
+<h3 id="c18-image-volumes">Image volumes</h3>
+
+<p>An <dfn>image volume</dfn> <span class="ver">v1.36 stable</span> mounts the contents of an OCI image or artifact from a registry as a read-only directory. The kubelet pulls it like a container image, with the same <code>pullPolicy</code> rules and the same registry credentials, and the runtime mounts its layers. It lets you ship data separately from code. Tidewater's <code>catalog</code> service loads a product taxonomy that the merchandising team publishes as its own artifact, so a taxonomy change no longer means a new catalog image:</p>
+
+<pre class="code" data-lang="yaml" data-title="catalog-taxonomy-pod.yaml" data-hl="16-18"><code>apiVersion: v1
+kind: Pod
+metadata:
+  name: catalog-taxonomy-check
+  namespace: tidewater
+spec:
+  containers:
+    - name: catalog
+      image: ghcr.io/tidewater/catalog:3.2.1
+      volumeMounts:
+        - name: taxonomy
+          mountPath: /srv/taxonomy
+          readOnly: true
+  volumes:
+    - name: taxonomy
+      image:
+        reference: ghcr.io/tidewater/catalog-taxonomy:2026.12
+        pullPolicy: IfNotPresent</code></pre>
+
+<p>The container runtime must support image volumes; check your node image before you depend on them. <code>subPath</code> works with image volumes from v1.33 onward.</p>
+
+<aside class="note gotcha">
+<p class="note-t">Gotcha: gitRepo is gone</p>
+<p>Old manifests sometimes use the <code>gitRepo</code> volume type to clone a repository into a Pod. It ran <code>git</code> on the node as root and was a known escalation path. In v1.36 it is permanently disabled. Replace it with an init container that clones into an emptyDir, or with an image volume.</p>
+</aside>
+
+<aside class="note lab">
+<p class="note-t">Try it: watch a sizeLimit eviction</p>
+<p>On your kind cluster, create the Pod below. It writes 128 MiB into an emptyDir capped at 64 MiB.</p>
+<pre class="code" data-lang="yaml" data-title="scratch-hog.yaml"><code>apiVersion: v1
+kind: Pod
+metadata:
+  name: scratch-hog
+  namespace: tidewater
+spec:
+  containers:
+    - name: hog
+      image: busybox:1.37
+      command: ["sh", "-c", "dd if=/dev/zero of=/scratch/fill bs=1M count=128; sleep 3600"]
+      volumeMounts:
+        - name: scratch
+          mountPath: /scratch
+  volumes:
+    - name: scratch
+      emptyDir:
+        sizeLimit: 64Mi</code></pre>
+<p>Watch it with <code>kubectl get pod scratch-hog -n tidewater -w</code>. Note that <code>dd</code> succeeds: a disk-backed emptyDir has no hard cap, so the write itself is never refused. Within a minute the kubelet's eviction manager notices and evicts the Pod. Read the verdict:</p>
+<pre class="term"><code>$ kubectl get pod scratch-hog -n tidewater -o jsonpath='{.status.reason}: {.status.message}{"\n"}'
+Evicted: Usage of EmptyDir volume "scratch" exceeds the limit "64Mi". </code></pre>
+<p>Now change the volume to <code>medium: Memory</code> and recreate the Pod. This time <code>dd</code> stops at 64 MiB with <code>No space left on device</code>, because a tmpfs enforces its size in the kernel.</p>
+</aside>

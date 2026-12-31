@@ -1,0 +1,77 @@
+{
+  "title": "The Kubernetes Codex",
+  "subtitle": "From your first Pod to operating at scale",
+  "edition": "First edition · December 2026",
+  "baseline": "Kubernetes v1.36",
+  "parts": [
+    {"num": "I", "title": "Foundations", "blurb": "Why Kubernetes exists, what a container really is, how a cluster is built, and how to talk to it.",
+     "chapters": [
+       {"num": "01", "slug": "why-kubernetes", "title": "The World Before Kubernetes", "level": "Foundation"},
+       {"num": "02", "slug": "containers", "title": "Containers From the Inside", "level": "Foundation"},
+       {"num": "03", "slug": "architecture", "title": "Anatomy of a Cluster", "level": "Foundation"},
+       {"num": "04", "slug": "api-object-model", "title": "The API and the Object Model", "level": "Core"},
+       {"num": "05", "slug": "kubectl-lab", "title": "kubectl Mastery and Your Lab", "level": "Foundation"}
+     ]},
+    {"num": "II", "title": "Workloads", "blurb": "Pods, the controllers that keep them alive, configuration, and the resource model that decides who gets the CPU.",
+     "chapters": [
+       {"num": "06", "slug": "pods", "title": "Pods: The Atom of Kubernetes", "level": "Foundation"},
+       {"num": "07", "slug": "deployments", "title": "Deployments, ReplicaSets and Rollouts", "level": "Core"},
+       {"num": "08", "slug": "stateful-daemon-jobs", "title": "StatefulSets, DaemonSets, Jobs and CronJobs", "level": "Core"},
+       {"num": "09", "slug": "config-secrets", "title": "Configuration and Secrets", "level": "Core"},
+       {"num": "10", "slug": "resources-qos", "title": "Resources, QoS and Capacity", "level": "Advanced"}
+     ]},
+    {"num": "III", "title": "Scheduling", "blurb": "How the scheduler picks a node, and every lever you have to steer it.",
+     "chapters": [
+       {"num": "11", "slug": "scheduling", "title": "The Scheduler and Workload Placement", "level": "Advanced"}
+     ]},
+    {"num": "IV", "title": "Networking", "blurb": "Packets, Services, DNS, ingress, policy and meshes, followed hop by hop.",
+     "chapters": [
+       {"num": "12", "slug": "network-model", "title": "The Kubernetes Network Model", "level": "Advanced"},
+       {"num": "13", "slug": "services", "title": "Services and Service Discovery", "level": "Core"},
+       {"num": "14", "slug": "dns", "title": "DNS in Kubernetes", "level": "Advanced"},
+       {"num": "15", "slug": "ingress-gateway", "title": "Ingress, Gateway API and Traffic In", "level": "Core"},
+       {"num": "16", "slug": "network-policy", "title": "Network Policies and Zero-Trust Networking", "level": "Advanced"},
+       {"num": "17", "slug": "service-mesh", "title": "Service Mesh", "level": "Expert"}
+     ]},
+    {"num": "V", "title": "Storage", "blurb": "Volumes, claims, classes and CSI drivers, and how storage topology shapes recovery.",
+     "chapters": [
+       {"num": "18", "slug": "storage", "title": "Storage: Volumes, PVs and CSI", "level": "Advanced"}
+     ]},
+    {"num": "VI", "title": "Security", "blurb": "Who can call the API, what they may do, what gets admitted, and how workloads are locked down.",
+     "chapters": [
+       {"num": "19", "slug": "authn-rbac", "title": "Identity, Authentication and RBAC", "level": "Advanced"},
+       {"num": "20", "slug": "admission-policy", "title": "Admission Control and Policy", "level": "Advanced"},
+       {"num": "21", "slug": "workload-security", "title": "Securing Workloads and the Supply Chain", "level": "Expert"}
+     ]},
+    {"num": "VII", "title": "Scaling and Reliability", "blurb": "Autoscaling on every axis, and the engineering that keeps services up while everything moves.",
+     "chapters": [
+       {"num": "22", "slug": "autoscaling", "title": "Autoscaling", "level": "Advanced"},
+       {"num": "23", "slug": "reliability", "title": "Reliability Engineering on Kubernetes", "level": "Expert"}
+     ]},
+    {"num": "VIII", "title": "Observability and Performance", "blurb": "Seeing inside the cluster, and finding the milliseconds it hides.",
+     "chapters": [
+       {"num": "24", "slug": "observability", "title": "Observability: Logs, Metrics, Traces and Events", "level": "Advanced"},
+       {"num": "25", "slug": "performance", "title": "Performance and Latency Engineering", "level": "Expert"}
+     ]},
+    {"num": "IX", "title": "Operating Kubernetes", "blurb": "Building, upgrading, shipping to, extending and scaling out clusters as a platform team.",
+     "chapters": [
+       {"num": "26", "slug": "cluster-lifecycle", "title": "Cluster Lifecycle: Build, Upgrade, Maintain", "level": "Expert"},
+       {"num": "27", "slug": "delivery-gitops", "title": "Packaging, Delivery and GitOps", "level": "Core"},
+       {"num": "28", "slug": "extending", "title": "Extending Kubernetes: CRDs, Controllers and Operators", "level": "Expert"},
+       {"num": "29", "slug": "platform", "title": "Multi-Tenancy, Multi-Cluster and Platform Engineering", "level": "Expert"}
+     ]},
+    {"num": "X", "title": "Troubleshooting and Mastery", "blurb": "A method, a field manual of real failures, incident case files, and the road to mastery.",
+     "chapters": [
+       {"num": "30", "slug": "troubleshooting-method", "title": "The Troubleshooting Method", "level": "Core"},
+       {"num": "31", "slug": "field-manual-workloads", "title": "Field Manual I: Workloads, Scheduling and Nodes", "level": "Advanced"},
+       {"num": "32", "slug": "field-manual-platform", "title": "Field Manual II: Networking, Storage and Control Plane", "level": "Expert"},
+       {"num": "33", "slug": "war-stories", "title": "Incident Case Files", "level": "Expert"},
+       {"num": "34", "slug": "mastery", "title": "Production Readiness and the Road to Mastery", "level": "Expert"}
+     ]},
+    {"num": "App.", "title": "Appendices", "blurb": "Quick references to keep open beside your terminal.",
+     "chapters": [
+       {"num": "A", "slug": "quick-reference", "title": "kubectl and Manifest Quick Reference", "level": "Core"},
+       {"num": "B", "slug": "glossary", "title": "Glossary", "level": "Foundation"}
+     ]}
+  ]
+}

@@ -1,0 +1,69 @@
+<p>Playbooks teach you to recognise one symptom and walk it to one cause. Real outages are rarely that polite. The worst ones combine a default nobody chose, a limit nobody measured and a change that looked unrelated, and they arrive at the moment you are least able to think. This chapter is a casebook: two extended investigations and ten short drills at Tidewater, each told in the order the engineers lived it, including the hypotheses that felt certain and turned out wrong.</p>
+
+<h2 id="c33-reading">How to read a case file</h2>
+
+<p><a class="xref" href="#ch-30">Chapter 30</a> gave you a method: define the symptom, scope the blast radius, walk the layers, keep a timeline. <a class="xref" href="#ch-31">Chapter 31</a> and <a class="xref" href="#ch-32">Chapter 32</a> gave you playbooks for single symptoms. The case files show what happens when the method meets a messy system. Use this structure to unpack the two longer cases and to write your own notes for the shorter drills:</p>
+
+<ul>
+<li><strong>Context.</strong> What the system looked like before anything broke, including the decisions that later mattered.</li>
+<li><strong>Timeline.</strong> Timestamped events from the first signal to full recovery. Times are local to the team handling the incident.</li>
+<li><strong>Wrong turns.</strong> The first hypotheses, why they were reasonable, and the evidence that killed them.</li>
+<li><strong>Evidence.</strong> The commands and output that actually cracked the case.</li>
+<li><strong>Why it happened.</strong> The root cause, which is almost always several causes stacked together.</li>
+<li><strong>What changed.</strong> The fix, and the systemic guardrail that stops the same class of failure.</li>
+<li><strong>Case file.</strong> A one-screen summary you can keep beside your runbooks.</li>
+</ul>
+
+<p>Four terms recur in every case, so pin them down now. A <dfn>trigger</dfn> is the event that starts an incident: a rollout, a node upgrade, a traffic spike, a date on the calendar. A <dfn>latent condition</dfn> is a weakness that existed long before the trigger and did no harm until the trigger arrived: a webhook that validates its own Pods, a subnet sized for eight nodes, a certificate with a one-year life. Most incidents are one trigger meeting two or three latent conditions. A <dfn>mitigation</dfn> stops the damage without necessarily removing the cause (roll back, scale out, patch a failure policy); a <dfn>fix</dfn> removes the cause. Good responders mitigate first and fix second, and they track <dfn>time to mitigate</dfn>, the minutes from first signal to customers no longer hurting, as the number that matters most during the incident itself.</p>
+
+<aside class="note analogy">
+<p class="note-t">Think of it like this</p>
+<p>Aviation became safe by reading accident reports, not by blaming pilots. A good report reconstructs the minutes before the crash from the instruments, names every factor that lined up (fatigue, a confusing display, a maintenance shortcut, weather), and ends with changes to aircraft, procedures and training. A Kubernetes case file does the same job. The person who typed the command is the least interesting part of the story; the system that let one command do that much damage is the part you can change.</p>
+</aside>
+
+<p>The cases are written blamelessly, in the sense <a class="xref" href="#ch-30">Chapter 30</a> describes: people made reasonable decisions with the information they had, and the analysis asks why the information or the guardrails were missing. None of the engineers in these stories was careless. Several were very good, which is exactly why their wrong turns are worth studying.</p>
+
+<h3 id="c33-clusters">Tidewater's clusters</h3>
+
+<p>Most cases happen on the production AKS cluster you have followed through the book. Three happen on a cluster you have not met yet: the warehouse cluster in Tidewater's distribution centre, built with kubeadm on local servers because the handheld scanners must keep working when the internet link drops. It is the cluster everyone depended on and nobody owned, and it shows.</p>
+
+<div class="tbl-wrap">
+<table>
+<thead><tr><th>Cluster</th><th>What it is</th><th>Runs</th><th>Cases</th></tr></thead>
+<tbody>
+<tr><td><code>aks-tidewater-prod-weu</code></td><td>AKS, West Europe, three availability zones, Standard tier</td><td>The shop: storefront, checkout, payments, catalog, orders-db, cache, email-worker</td><td>1–4, 6–9, 12</td></tr>
+<tr><td><code>tw-dc1</code></td><td>kubeadm on six on-premises servers: three control plane nodes with stacked etcd, three workers</td><td>Warehouse apps: <code>pick-api</code> for the scanners, label printing, stock sync</td><td>5, 10, 11</td></tr>
+<tr><td><code>codex</code></td><td>Your kind lab: one control plane node and three workers</td><td>The <em>Try it</em> exercises in this chapter</td><td>Labs</td></tr>
+</tbody>
+</table>
+</div>
+
+<h3 id="c33-case-index">The case index</h3>
+
+<p>The cases are ordered by the layer where trouble started, top down, the same walk <a class="xref" href="#ch-30">Chapter 30</a> recommends. The last column points to the chapters that own the underlying mechanism; each case explains enough to stand alone and links there for the full treatment.</p>
+
+<div class="tbl-wrap">
+<table>
+<thead><tr><th>#</th><th>Case</th><th>Started in</th><th>The hidden trap</th><th>Owning chapters</th></tr></thead>
+<tbody>
+<tr><td>1</td><td>The leak everyone learned to ignore</td><td>Application</td><td>Restarts that look like noise; rollouts synchronise them</td><td>6, 10, 24</td></tr>
+<tr><td>2</td><td>The p99 cliff</td><td>Pod resources</td><td>CPU limits with <code>GOMAXPROCS</code> sized to the node</td><td>10, 25</td></tr>
+<tr><td>3</td><td>The autoscaler that chased its tail</td><td>Autoscaling</td><td>A latency metric and no scale-down stabilization</td><td>22</td></tr>
+<tr><td>4</td><td>The spot storm and the second outage</td><td>Nodes</td><td>Correlated spot evictions, then a drain with no PDB</td><td>11, 22, 23</td></tr>
+<tr><td>5</td><td>Five seconds on a Friday</td><td>DNS</td><td><code>ndots:5</code>, musl and a conntrack race</td><td>14, 12</td></tr>
+<tr><td>6</td><td>Payments and the 512 ports</td><td>Egress</td><td>SNAT ports that shrink as the cluster grows</td><td>12, 13, 25</td></tr>
+<tr><td>7</td><td>Out of addresses at the worst moment</td><td>Cluster networking</td><td>Azure CNI reserving IPs for Pods that never ran</td><td>12, 26</td></tr>
+<tr><td>8</td><td>The disk that could not follow</td><td>Storage</td><td>Zonal disks under a single-primary database</td><td>8, 18</td></tr>
+<tr><td>9</td><td>The guard that locked itself out</td><td>Admission</td><td>A webhook with <code>failurePolicy: Fail</code> validating its own Pods</td><td>20</td></tr>
+<tr><td>10</td><td>A night of copies</td><td>etcd</td><td>A controller hot loop filling the 2 GiB quota</td><td>26, 28</td></tr>
+<tr><td>11</td><td>Day 366</td><td>Control plane PKI</td><td>One-year kubeadm certificates on a cluster never upgraded</td><td>19, 26</td></tr>
+<tr><td>12</td><td>The wrong terminal</td><td>People and access</td><td>Standing admin rights and no source of truth</td><td>19, 27</td></tr>
+</tbody>
+</table>
+</div>
+
+<h3 id="c33-practise">How to practise with these cases</h3>
+
+<p>Reading a solved case teaches less than trying to solve it. For each case, read the context and the first two timeline entries, then stop. Write down your top three hypotheses and the first three commands you would run. Then read on and compare. You will often match the engineers' first wrong turn, which is the point: the wrong turns are the ones a competent person takes. The skill you are building is noticing which piece of evidence would separate your hypotheses fastest, and getting it before you act.</p>
+
+<p>Several cases include a <em>Try it</em> exercise that reproduces the core mechanism on your kind cluster in a few minutes. Reproducing a failure on purpose, in a lab, is the fastest way to recognise it at 03:00 in production.</p>

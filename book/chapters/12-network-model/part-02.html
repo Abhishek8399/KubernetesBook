@@ -1,0 +1,201 @@
+<h2 id="c12-linux-primer">A Linux networking primer</h2>
+
+<p>Kubernetes networking is ordinary Linux networking, repeated once per Pod. Seven kernel building blocks do all the work: network namespaces, veth pairs, bridges, ARP, routing tables, netfilter with connection tracking, and tunnel devices. Learn each once, with the command that shows it, and every CNI plugin becomes a recombination of parts you already know.</p>
+
+<aside class="note analogy">
+<p class="note-t">Think of it like this</p>
+<p>Picture an office building. Each network namespace is a soundproof room with its own phone directory. A veth pair is a cable drilled through a wall, one plug in each room. A bridge is a switch in the corridor that many cables plug into. The routing table is the receptionist's directory: "addresses starting 10.244.2 go down the east corridor". Netfilter is a set of guards at fixed checkpoints who may stamp, redirect or turn back each visitor, and conntrack is the guards' logbook, so a visitor already approved walks straight through next time.</p>
+</aside>
+
+<h3 id="c12-netns">Network namespaces</h3>
+
+<p>A network namespace gives the processes inside it their own interfaces, IP addresses, routing table, ARP table, firewall rules, connection-tracking table, sockets and <code>/proc/sys/net</code> settings. A new namespace contains only a loopback interface, switched off. Two processes in different namespaces can both bind port 8080 because they are using two different network stacks.</p>
+
+<p>Each Pod gets exactly one network namespace. The runtime creates it when it starts the Pod's sandbox (the <code>pause</code> container from Chapter 6), and every app container in the Pod joins it. containerd names these namespaces <code>cni-&lt;uuid&gt;</code> and pins them under <code>/var/run/netns</code>, so you can list and enter them from the node:</p>
+
+<pre class="term"><code>$ docker exec codex-worker ip netns list
+cni-3f5d2a1e-8c4b-6f0e-1d2a-9b7c4e5f6a10 (id: 2)
+cni-a81c0f47-2d36-9e5b-7a41-0c3e8f2b6d95 (id: 1)
+$ docker exec codex-worker ip netns exec cni-a81c0f47-2d36-9e5b-7a41-0c3e8f2b6d95 ip -brief addr
+lo               UNKNOWN        127.0.0.1/8 ::1/128
+eth0@if9         UP             10.244.1.6/24 fe80::d4e1:9cff:fe3a:21b7/64</code></pre>
+
+<p>On any Linux node you can also enter a running container's namespace by process ID: <code>nsenter -t &lt;pid&gt; -n ip addr</code>, where <code>crictl inspect</code> gives you the PID. That lets you use the node's tools inside a Pod whose image has none.</p>
+
+<h3 id="c12-veth">veth pairs</h3>
+
+<p>A <dfn>veth pair</dfn> is two virtual Ethernet interfaces joined back to back: a frame sent into one end comes out of the other. CNI plugins create a pair for every Pod, move one end into the Pod's namespace and rename it <code>eth0</code>, and leave the other end in the host namespace. The host end's name usually tells you the plugin: <code>veth…</code> for Flannel and kindnet, <code>cali…</code> for Calico, <code>lxc…</code> for Cilium, <code>azv…</code> for Azure CNI.</p>
+
+<p>In the output above, <code>eth0@if9</code> means "my peer is interface number 9 in another namespace". That number is how you find a Pod's host-side interface (<a class="xref" href="#c12-packet-walk"></a>).</p>
+
+<h3 id="c12-bridge-arp">Bridges and ARP</h3>
+
+<p>A <dfn>Linux bridge</dfn> is a software Ethernet switch. It learns which MAC address lives behind which of its ports and records that in its <dfn>forwarding database</dfn> (FDB). Frames for a known MAC go out one port; broadcasts and frames for unknown MACs are flooded to every port.</p>
+
+<p><dfn>ARP</dfn> (Address Resolution Protocol) is how a machine on an Ethernet segment learns the MAC address behind an IP. It broadcasts "who has 10.244.1.5? tell 10.244.1.4", the owner replies with its MAC, and the answer is cached in the neighbour table that <code>ip neigh</code> prints. A variation matters for Kubernetes: with <dfn>proxy ARP</dfn>, an interface answers ARP requests for addresses it does not own, so it receives the traffic and can route it onward. Calico relies on this.</p>
+
+<h3 id="c12-routing">Routing tables</h3>
+
+<p>Every namespace has its own routing table. For each outgoing packet the kernel picks the most specific matching route, called <dfn>longest prefix match</dfn>: a <code>/32</code> host route beats a <code>/24</code>, which beats the default route <code>0.0.0.0/0</code>. A route says one of two things. Either the destination is directly reachable on an interface (<code>dev eth0</code>: ARP for the destination itself), or it names a next hop (<code>via 172.18.0.4</code>: ARP for the next hop and send the frame there, with the IP header unchanged).</p>
+
+<p>Ask the kernel which route it would use with <code>ip route get</code>. This one runs on the kind node <code>codex-worker</code>:</p>
+
+<pre class="term"><code>$ docker exec codex-worker ip route get 10.244.2.3
+10.244.2.3 via 172.18.0.4 dev eth0 src 172.18.0.3 uid 0
+    cache</code></pre>
+
+<p>Two more facts complete the picture. A host forwards packets between its interfaces only when <code>net.ipv4.ip_forward=1</code>; every Kubernetes node has it on, and kubeadm's preflight checks refuse to continue without it. And Linux can hold several routing tables selected by rules (<code>ip rule</code>), called <dfn>policy routing</dfn>. AWS VPC CNI and Cilium use it to send traffic from different Pods out of different interfaces.</p>
+
+<h3 id="c12-netfilter">Netfilter: iptables and nftables</h3>
+
+<p><dfn>Netfilter</dfn> is the packet-processing framework inside the Linux kernel. It defines five <dfn>hooks</dfn>, fixed points on a packet's path where registered rules run: <strong>PREROUTING</strong> (every packet as it arrives), <strong>INPUT</strong> (packets addressed to this host), <strong>FORWARD</strong> (packets passing through to another interface), <strong>OUTPUT</strong> (packets this host creates) and <strong>POSTROUTING</strong> (every packet as it leaves). <a class="xref" href="#c12-fig-netfilter"></a> shows the order.</p>
+
+<figure class="fig" id="c12-fig-netfilter">
+<div class="fig-frame">
+<svg viewBox="0 0 960 420" role="img" aria-label="Netfilter hooks: an arriving packet passes PREROUTING, then a routing decision sends it either to INPUT and a local process, or to FORWARD; locally generated packets pass OUTPUT; all leaving packets pass POSTROUTING. kube-proxy chains attach at PREROUTING, OUTPUT, FORWARD and POSTROUTING, and the conntrack table underpins NAT.">
+  <text class="t-xs t-plum t-end" x="944" y="44">KUBE-* labels: chains kube-proxy adds</text>
+
+  <rect class="d-box" x="24" y="96" width="96" height="56" rx="8"/>
+  <text class="t-mid" x="72" y="129">packet in</text>
+
+  <rect class="d-net" x="152" y="84" width="152" height="80" rx="8"/>
+  <text class="t-b t-mid" x="228" y="112">PREROUTING</text>
+  <text class="t-sm t-mid" x="228" y="132">raw · conntrack</text>
+  <text class="t-sm t-mid" x="228" y="150">mangle · nat (DNAT)</text>
+
+  <rect class="d-box" x="336" y="96" width="136" height="56" rx="8"/>
+  <text class="t-b t-mid" x="404" y="120">routing</text>
+  <text class="t-sm t-mid" x="404" y="138">local or forward?</text>
+
+  <rect class="d-net" x="504" y="84" width="136" height="80" rx="8"/>
+  <text class="t-b t-mid" x="572" y="118">FORWARD</text>
+  <text class="t-sm t-mid" x="572" y="140">mangle · filter</text>
+
+  <rect class="d-net" x="672" y="84" width="152" height="80" rx="8"/>
+  <text class="t-b t-mid" x="748" y="112">POSTROUTING</text>
+  <text class="t-sm t-mid" x="748" y="132">mangle · nat (SNAT)</text>
+  <text class="t-sm t-mid" x="748" y="150">conntrack confirm</text>
+
+  <rect class="d-box" x="856" y="96" width="88" height="56" rx="8"/>
+  <text class="t-mid" x="900" y="120">packet</text>
+  <text class="t-mid" x="900" y="138">out</text>
+
+  <rect class="d-net" x="336" y="244" width="136" height="80" rx="8"/>
+  <text class="t-b t-mid" x="404" y="278">INPUT</text>
+  <text class="t-sm t-mid" x="404" y="300">mangle · filter</text>
+
+  <rect class="d-pod" x="504" y="244" width="136" height="80" rx="8"/>
+  <text class="t-b t-mid" x="572" y="278">local process</text>
+  <text class="t-sm t-mid" x="572" y="300">kubelet, sshd</text>
+
+  <rect class="d-net" x="672" y="244" width="152" height="80" rx="8"/>
+  <text class="t-b t-mid" x="748" y="272">OUTPUT</text>
+  <text class="t-sm t-mid" x="748" y="292">raw · conntrack</text>
+  <text class="t-sm t-mid" x="748" y="310">nat (DNAT) · filter</text>
+
+  <line class="d-ln acc" x1="120" y1="124" x2="148" y2="124" marker-end="url(#ah-acc)"/>
+  <line class="d-ln acc" x1="304" y1="124" x2="332" y2="124" marker-end="url(#ah-acc)"/>
+  <line class="d-ln acc" x1="472" y1="124" x2="500" y2="124" marker-end="url(#ah-acc)"/>
+  <line class="d-ln acc" x1="640" y1="124" x2="668" y2="124" marker-end="url(#ah-acc)"/>
+  <line class="d-ln acc" x1="824" y1="124" x2="852" y2="124" marker-end="url(#ah-acc)"/>
+  <line class="d-ln" x1="404" y1="152" x2="404" y2="240" marker-end="url(#ah)"/>
+  <text class="t-sm" x="412" y="204">for this host</text>
+  <line class="d-ln" x1="472" y1="284" x2="500" y2="284" marker-end="url(#ah)"/>
+  <line class="d-ln" x1="640" y1="284" x2="668" y2="284" marker-end="url(#ah)"/>
+  <line class="d-ln" x1="800" y1="244" x2="800" y2="168" marker-end="url(#ah)"/>
+  <text class="t-sm" x="808" y="208">from this host</text>
+
+  <text class="t-xs t-plum t-mid" x="228" y="182">KUBE-SERVICES</text>
+  <text class="t-xs t-plum t-mid" x="572" y="182">KUBE-FORWARD</text>
+  <text class="t-xs t-plum t-mid" x="728" y="182">KUBE-POSTROUTING</text>
+  <text class="t-xs t-plum t-mid" x="728" y="342">KUBE-SERVICES</text>
+
+  <line class="d-ln dot" x1="168" y1="164" x2="168" y2="352"/>
+  <line class="d-ln dot" x1="800" y1="324" x2="800" y2="352"/>
+  <rect class="d-store" x="24" y="356" width="920" height="48" rx="8"/>
+  <text class="t-b t-mid" x="484" y="377">conntrack table</text>
+  <text class="t-sm t-mid" x="484" y="395">NAT is decided on a flow's first packet; later packets and replies reuse the entry</text>
+</svg>
+</div>
+<figcaption>A packet from a Pod enters the host through its veth, so it meets PREROUTING (where Service DNAT happens), then FORWARD, then POSTROUTING (where masquerade happens). Traffic the node itself creates, such as kubelet probes, starts at OUTPUT instead.</figcaption>
+</figure>
+
+<p><dfn>iptables</dfn> is the classic command for installing rules at those hooks. Rules live in <dfn>tables</dfn>, and each table groups its rules into <dfn>chains</dfn>. A rule has a match (destination <code>10.96.0.40</code>, TCP port 80) and a target: <code>ACCEPT</code>, <code>DROP</code>, <code>DNAT</code>, <code>SNAT</code>, <code>MASQUERADE</code>, <code>MARK</code>, or a jump to another chain. kube-proxy creates its own chains, all named <code>KUBE-…</code>, and links them into the built-in ones.</p>
+
+<div class="tbl-wrap">
+<table>
+<thead><tr><th>Table</th><th>Purpose</th><th>Kubernetes example</th></tr></thead>
+<tbody>
+<tr><td><code>raw</code></td><td>Runs before conntrack; can exempt packets from tracking (<code>NOTRACK</code>)</td><td>NodeLocal DNSCache, a per-node DNS cache, skips conntrack for DNS traffic (<a class="xref" href="#ch-14">Chapter 14</a>)</td></tr>
+<tr><td><code>mangle</code></td><td>Changes packet fields and sets marks</td><td>Plugins mark packets for later routing decisions</td></tr>
+<tr><td><code>nat</code></td><td>Rewrites addresses: <code>DNAT</code>, <code>SNAT</code>, <code>MASQUERADE</code></td><td>Service virtual IP to Pod IP; Pod IP to node IP on the way out</td></tr>
+<tr><td><code>filter</code></td><td>Accepts or drops</td><td>NetworkPolicy in iptables-based plugins; <code>KUBE-FORWARD</code></td></tr>
+</tbody>
+</table>
+</div>
+
+<p><dfn>nftables</dfn> is netfilter's newer front end. It uses the same hooks but lets you define your own tables and chains, and it adds sets and maps, so one rule can match thousands of addresses with a single hash lookup. kube-proxy's nftables mode is stable <span class="ver">v1.33+</span> (<a class="xref" href="#ch-13">Chapter 13</a>). Most current distributions ship <code>iptables</code> as <code>iptables-nft</code>, a compatibility command that writes nftables rules underneath.</p>
+
+<aside class="note gotcha">
+<p class="note-t">Gotcha: two iptables that cannot see each other</p>
+<p>Linux has two iptables back ends, <code>iptables-legacy</code> and <code>iptables-nft</code>. Rules written by one are invisible to the other. If kube-proxy writes with one and you list with the other, <code>iptables -t nat -L</code> looks empty while Service traffic is being rewritten. Run <code>iptables --version</code>, which prints <code>(nf_tables)</code> or <code>(legacy)</code>, and use the matching binary, or read everything with <code>nft list ruleset</code>.</p>
+</aside>
+
+<h3 id="c12-conntrack">conntrack</h3>
+
+<p><dfn>conntrack</dfn> (connection tracking) is the netfilter component that remembers every flow passing through: protocol, addresses and ports, in both directions. Its table is what makes NAT work. When the first packet of a connection hits a <code>DNAT</code> rule, conntrack records the translation, and every later packet of that flow, and every reply, is translated from the table without the rules being consulted again. Here a <code>checkout</code> Pod is talking to the <code>catalog</code> Service:</p>
+
+<pre class="term"><code>$ docker exec codex-worker conntrack -L -d 10.96.0.40
+tcp      6 86395 ESTABLISHED src=10.244.1.6 dst=10.96.0.40 sport=51544 dport=80 src=10.244.2.3 dst=10.244.1.6 sport=8080 dport=51544 [ASSURED] mark=0 use=1
+conntrack v1.4.7 (conntrack-tools): 1 flow entries have been shown.</code></pre>
+
+<p>Read the entry as two tuples. The first is what the Pod sent: to the virtual IP <code>10.96.0.40:80</code>. The second is what the reply will look like: from <code>10.244.2.3:8080</code>. The difference between them is the DNAT. The number <code>86395</code> is seconds left before the idle entry expires; kube-proxy sets the established-TCP timeout to 24 hours.</p>
+
+<p>The table has a fixed size, <code>net.netfilter.nf_conntrack_max</code>. kube-proxy raises it to 32,768 entries per CPU core, with a minimum of 131,072. When it fills, the kernel logs <code>nf_conntrack: table full, dropping packet</code> and new connections fail at random. <a class="xref" href="#ch-25">Chapter 25</a> covers sizing and <a class="xref" href="#ch-32">Chapter 32</a> the playbook.</p>
+
+<aside class="note deep">
+<p class="note-t">Under the hood: why rule changes do not move live connections</p>
+<p>NAT is decided once, on the first packet, and stored in conntrack. When a Service endpoint disappears, kube-proxy rewrites its rules, but established TCP flows keep their conntrack entries and keep flowing to the old Pod until one side closes them. That is why a long-lived gRPC connection keeps hitting the same backend after a scale-up. UDP has no close, so kube-proxy deletes the conntrack entries that point at removed UDP endpoints itself; without that, DNS clients would keep sending queries to a CoreDNS Pod that no longer exists.</p>
+</aside>
+
+<h3 id="c12-tunnels">TUN/TAP and VXLAN devices</h3>
+
+<p>A <dfn>TUN device</dfn> is a virtual interface whose far end is a program instead of a wire: IP packets routed into it are handed to a userspace process through a file descriptor, and packets the process writes come out of it. A <dfn>TAP device</dfn> does the same with whole Ethernet frames. VPN clients use TUN; virtual machines, including Kata Containers, use TAP. Early overlay plugins tunnelled Pod traffic through a userspace TUN process, which was slow; modern plugins use tunnels built into the kernel.</p>
+
+<p>The most common in-kernel tunnel is VXLAN. A <dfn>VXLAN device</dfn> is a tunnel endpoint, or <dfn>VTEP</dfn>: it takes an Ethernet frame, wraps it in a UDP packet addressed to another node's VTEP, and the receiving kernel unwraps it. A 24-bit <dfn>VNI</dfn> (VXLAN network identifier) keeps separate virtual networks apart, and the device's forwarding database maps each inner MAC address to the IP of the node that owns it. IANA assigned UDP port 4789 to VXLAN, but the Linux kernel's older default, 8472, is what Flannel and Cilium use. <dfn>Geneve</dfn> is a newer tunnel format on UDP 6081 with room for extra metadata.</p>
+
+<pre class="term"><code>$ ip -d link show flannel.1
+5: flannel.1: &lt;BROADCAST,MULTICAST,UP,LOWER_UP&gt; mtu 1450 qdisc noqueue state UNKNOWN mode DEFAULT group default
+    link/ether 9a:3c:51:7e:0b:42 brd ff:ff:ff:ff:ff:ff promiscuity 0 minmtu 68 maxmtu 65535
+    vxlan id 1 local 192.168.0.4 dev eth0 srcport 0 0 dstport 8472 nolearning ttl auto ageing 300</code></pre>
+
+<p>Three details in that output come back later: VNI <code>id 1</code>, port <code>8472</code>, and an MTU of 1450 instead of 1500. <a class="xref" href="#c12-mtu"></a> explains the missing 50 bytes.</p>
+
+<aside class="note lab">
+<p class="note-t">Try it: build two Pods by hand</p>
+<p>You will wire two network namespaces to a bridge exactly as a simple CNI plugin would. Start a privileged debug Pod in the node's network namespace with <code>kubectl debug node/codex-worker -it --profile=sysadmin --image=nicolaka/netshoot</code>, then run the script below. The <code>10.99.0.0/24</code> range avoids the lab's Pod and Service ranges.</p>
+</aside>
+
+<pre class="code" data-lang="bash" data-title="two-pods-by-hand.sh"><code>ip netns add pod-a
+ip netns add pod-b
+ip link add br-lab type bridge
+ip addr add 10.99.0.1/24 dev br-lab
+ip link set br-lab up
+for p in a b; do
+  ip link add veth-$p type veth peer name eth0 netns pod-$p   # create the pair, push one end in
+  ip link set veth-$p master br-lab up                         # plug the host end into the bridge
+  ip -n pod-$p link set lo up
+  ip -n pod-$p link set eth0 up
+done
+ip -n pod-a addr add 10.99.0.2/24 dev eth0
+ip -n pod-b addr add 10.99.0.3/24 dev eth0</code></pre>
+
+<pre class="term"><code>$ ip netns exec pod-a ping -c 1 10.99.0.3
+PING 10.99.0.3 (10.99.0.3) 56(84) bytes of data.
+64 bytes from 10.99.0.3: icmp_seq=1 ttl=64 time=0.081 ms
+$ ip netns exec pod-a ip neigh
+10.99.0.3 dev eth0 lladdr 5e:91:0c:aa:31:7f REACHABLE
+$ ip netns exec pod-b ip route
+10.99.0.0/24 dev eth0 proto kernel scope link src 10.99.0.3</code></pre>
+
+<p>Each namespace has one route, created automatically when you assigned the address: the whole <code>/24</code> is on-link, so the Pods ARP for each other directly and the bridge switches the frames. Then explore: <code>bridge fdb show br br-lab</code> shows the MACs the bridge learned, and <code>tcpdump -ni veth-a</code> in a second debug session shows the ARP exchange when you ping again after <code>ip -n pod-a neigh flush all</code>. Clean up with <code>ip netns del pod-a; ip netns del pod-b; ip link del br-lab</code>; deleting a namespace destroys its veth pair.</p>

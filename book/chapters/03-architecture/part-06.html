@@ -1,0 +1,263 @@
+<h2 id="c03-node">On every node: kubelet, runtime and kube-proxy</h2>
+
+<p>The control plane decides; the nodes do. Every node runs the same three pieces of Kubernetes software, wired as <a class="xref" href="#c03-fig-node-anatomy"></a> shows.</p>
+
+<figure class="fig" id="c03-fig-node-anatomy">
+<div class="fig-frame">
+<svg viewBox="0 0 960 520" role="img" aria-label="Inside a worker node: the kubelet watches the API server for its Pods and asks containerd over CRI to run them; containerd calls the CNI plugin to give the Pod sandbox a network and uses a shim and runc to start containers; the kubelet probes the Pod; kube-proxy watches Services and EndpointSlices and programs kernel rules; the API server reaches the kubelet only for exec and logs.">
+  <!-- api server -->
+  <rect class="d-cp" x="280" y="16" width="240" height="48" rx="8"/>
+  <text class="t-b t-mid" x="400" y="45">kube-apiserver</text>
+
+  <!-- node zone -->
+  <rect class="d-zone" x="24" y="96" width="912" height="408" rx="10"/>
+  <text class="t-cap" x="40" y="122">Worker node</text>
+
+  <!-- components -->
+  <rect class="d-cp" x="56" y="144" width="200" height="56" rx="8"/>
+  <text class="t-b t-mid" x="156" y="168">kubelet</text>
+  <text class="t-sm t-mid" x="156" y="186">systemd service</text>
+  <rect class="d-net" x="696" y="144" width="208" height="56" rx="8"/>
+  <text class="t-b t-mid" x="800" y="168">kube-proxy</text>
+  <text class="t-sm t-mid" x="800" y="186">DaemonSet Pod</text>
+  <rect class="d-box" x="56" y="248" width="200" height="56" rx="8"/>
+  <text class="t-b t-mid" x="156" y="272">containerd</text>
+  <text class="t-sm t-mid" x="156" y="290">CRI runtime</text>
+  <rect class="d-net" x="320" y="248" width="208" height="56" rx="8"/>
+  <text class="t-b t-mid" x="424" y="272">CNI plugin</text>
+  <text class="t-sm t-mid" x="424" y="290">runs once per Pod sandbox</text>
+  <rect class="d-box" x="56" y="352" width="200" height="56" rx="8"/>
+  <text class="t-b t-mid" x="156" y="376">shim + runc</text>
+  <text class="t-sm t-mid" x="156" y="394">create the process</text>
+
+  <!-- pod -->
+  <rect class="d-zone" x="320" y="336" width="336" height="88" rx="10"/>
+  <text class="t-cap" x="336" y="356">Pod: one network namespace</text>
+  <rect class="d-box" x="344" y="368" width="120" height="40" rx="6"/>
+  <text class="t-mono t-mid" x="404" y="393">pause</text>
+  <rect class="d-pod" x="480" y="368" width="152" height="40" rx="6"/>
+  <text class="t-mono t-mid" x="556" y="393">checkout</text>
+
+  <!-- kernel -->
+  <rect class="d-soft" x="56" y="448" width="848" height="40" rx="8"/>
+  <text class="t-sm t-mid" x="480" y="473">Linux kernel: namespaces, cgroups, netfilter rules</text>
+
+  <!-- api connections -->
+  <path class="d-ln sig" d="M200 144 V40 H276" marker-end="url(#ah-sig)"/>
+  <text class="t-sm t-sig t-end" x="192" y="64">watch my Pods,</text>
+  <text class="t-sm t-sig t-end" x="192" y="80">status, Lease</text>
+  <path class="d-ln dash" d="M300 64 V156 H260" marker-end="url(#ah)"/>
+  <text class="t-sm" x="308" y="124">exec, logs</text>
+  <path class="d-ln plum" d="M800 144 V40 H524" marker-end="url(#ah-plum)"/>
+  <text class="t-sm t-plum t-mid" x="662" y="30">watch Services, EndpointSlices</text>
+
+  <!-- local flows -->
+  <path class="d-ln sig dash" d="M256 184 H600 V332" marker-end="url(#ah-sig)"/>
+  <text class="t-sm t-sig t-mid" x="440" y="176">probes</text>
+  <line class="d-ln" x1="156" y1="200" x2="156" y2="244" marker-end="url(#ah)"/>
+  <text class="t-sm" x="164" y="228">CRI (gRPC)</text>
+  <line class="d-ln" x1="256" y1="276" x2="316" y2="276" marker-end="url(#ah)"/>
+  <text class="t-sm t-mid" x="286" y="266">ADD</text>
+  <line class="d-ln" x1="156" y1="304" x2="156" y2="348" marker-end="url(#ah)"/>
+  <text class="t-sm" x="164" y="332">start</text>
+  <line class="d-ln" x1="256" y1="388" x2="316" y2="388" marker-end="url(#ah)"/>
+  <line class="d-ln plum" x1="424" y1="304" x2="424" y2="332" marker-end="url(#ah-plum)"/>
+  <text class="t-sm" x="432" y="324">veth, IP</text>
+  <line class="d-ln plum" x1="800" y1="200" x2="800" y2="444" marker-end="url(#ah-plum)"/>
+  <text class="t-sm t-end" x="792" y="330">program rules</text>
+</svg>
+</div>
+<figcaption>Only two programs on the node talk to the control plane: the kubelet and kube-proxy. Everything else is local, so a node keeps running its containers and its Service rules when the control plane is unreachable.</figcaption>
+</figure>
+
+<h3 id="c03-kubelet">The kubelet</h3>
+
+<p>The <dfn>kubelet</dfn> is the agent on every node that turns Pod specs into running containers and reports what happened. It runs directly on the host as a systemd service, not as a Pod, because it is the thing that starts Pods. Its work, in the order a Pod meets it:</p>
+
+<ul>
+<li><strong>Registers the node.</strong> On first start it creates its Node object and reports capacity, allocatable resources, addresses and labels.</li>
+<li><strong>Finds its Pods.</strong> It watches the API server for Pods whose <code>spec.nodeName</code> is its own name, and it also reads static Pod manifests from a local directory.</li>
+<li><strong>Admits and prepares.</strong> It checks the Pod fits, creates its cgroup, and mounts its volumes: Secrets, ConfigMaps, the projected ServiceAccount token, and CSI volumes (<a class="xref" href="#ch-18">Chapter 18</a>).</li>
+<li><strong>Runs containers through CRI.</strong> It asks the runtime to create the Pod sandbox, pull images, and create and start each container. To notice changes inside the runtime, its Pod Lifecycle Event Generator (PLEG) relists container states every second; "PLEG is not healthy" in a node's status means those relists have become too slow (<a class="xref" href="#ch-31">Chapter 31</a>).</li>
+<li><strong>Probes.</strong> It runs every liveness, readiness and startup probe itself, from the node (<a class="xref" href="#ch-06">Chapter 6</a>).</li>
+<li><strong>Reports.</strong> It writes Pod status (phase, conditions, container states, Pod IP) back to the API server, and keeps the node's heartbeats going (<a class="xref" href="#c03-heartbeats"></a>).</li>
+<li><strong>Protects the node.</strong> It enforces resource limits through cgroups and evicts Pods when memory or disk runs low (<a class="xref" href="#ch-10">Chapter 10</a>).</li>
+<li><strong>Serves an API.</strong> On port 10250 it serves logs, exec, attach and port-forward, plus metrics that monitoring and metrics-server scrape.</li>
+</ul>
+
+<p>The kubelet keeps no important memory of its own. When it restarts, it lists its Pods from the API server and its containers from the runtime and reconciles the two. Restarting the kubelet does not restart your containers.</p>
+
+<h3 id="c03-static-pods">Static Pods: how the control plane runs itself</h3>
+
+<p>There is a chicken-and-egg problem in a kubeadm cluster: the API server runs as a Pod, but Pods are normally created through the API server and placed by the scheduler. The answer is the <dfn>static Pod</dfn>: a Pod defined by a manifest file in a directory on the node (<code>/etc/kubernetes/manifests</code> in kubeadm and kind), which the kubelet runs directly with no API server involved. kubeadm writes four such files on each control plane node, for etcd, the API server, the controller manager and the scheduler. The kubelet starts them, and restarts them if they crash.</p>
+
+<pre class="code" data-lang="yaml" data-title="/etc/kubernetes/manifests/kube-scheduler.yaml (trimmed)"><code>apiVersion: v1
+kind: Pod
+metadata:
+  name: kube-scheduler
+  namespace: kube-system
+  labels:
+    component: kube-scheduler
+    tier: control-plane
+spec:
+  hostNetwork: true
+  priorityClassName: system-node-critical
+  containers:
+    - name: kube-scheduler
+      image: registry.k8s.io/kube-scheduler:v1.36.0
+      command:
+        - kube-scheduler
+        - --kubeconfig=/etc/kubernetes/scheduler.conf
+        - --leader-elect=true
+        - --bind-address=127.0.0.1
+      volumeMounts:
+        - name: kubeconfig
+          mountPath: /etc/kubernetes/scheduler.conf
+          readOnly: true
+  volumes:
+    - name: kubeconfig
+      hostPath:
+        path: /etc/kubernetes/scheduler.conf
+        type: FileOrCreate</code></pre>
+
+<p>So that you can see static Pods with <code>kubectl</code>, the kubelet creates a read-only <dfn>mirror Pod</dfn> for each one in the API, named after the manifest plus the node name: <code>kube-scheduler-codex-control-plane</code>. The mirror is a reflection, not the real thing.</p>
+
+<aside class="note gotcha">
+<p class="note-t">Gotcha: you cannot kubectl-edit a static Pod</p>
+<p><code>kubectl delete pod kube-scheduler-codex-control-plane -n kube-system</code> deletes only the mirror; the kubelet recreates it within seconds, and the scheduler process never stopped. <code>kubectl edit</code> changes nothing either. To change a static Pod, edit the file on the node. The kubelet checks the directory every 20 seconds by default and restarts the Pod with the new spec.</p>
+</aside>
+
+<h3 id="c03-heartbeats">Heartbeats: Leases and node status</h3>
+
+<p>The control plane needs to know which nodes are alive. A <dfn>heartbeat</dfn> is a small periodic write that says "I am still here". The kubelet sends two kinds:</p>
+
+<ul>
+<li><strong>A Lease.</strong> A <dfn>Lease</dfn> is a tiny object whose main field is a timestamp. Each node has one in the <code>kube-node-lease</code> namespace, and the kubelet renews it every 10 seconds.</li>
+<li><strong>Node status.</strong> The full <code>.status</code> of the Node (conditions, capacity, images, addresses) is written when something changes, and otherwise at least every 5 minutes.</li>
+</ul>
+
+<p>Two channels exist for cost reasons. The Node status object is large; when every kubelet rewrote it every 10 seconds, a 5,000-node cluster spent much of its etcd write capacity on heartbeats. A Lease write is a few hundred bytes.</p>
+
+<pre class="code" data-lang="yaml" data-title="kubectl get lease codex-worker -n kube-node-lease -o yaml (trimmed)"><code>apiVersion: coordination.k8s.io/v1
+kind: Lease
+metadata:
+  name: codex-worker
+  namespace: kube-node-lease
+  ownerReferences:
+    - apiVersion: v1
+      kind: Node
+      name: codex-worker
+      uid: 3f6d2c1e-8a4b-4c2d-9e1f-7b5a6c4d3e21
+spec:
+  holderIdentity: codex-worker
+  leaseDurationSeconds: 40
+  renewTime: "2026-12-26T10:41:39.102345Z"</code></pre>
+
+<p>The <dfn>node lifecycle controller</dfn> in the controller manager checks every node every 5 seconds (<code>--node-monitor-period</code>). If a node's heartbeat is older than <code>--node-monitor-grace-period</code>, 50 seconds in current releases (older releases used 40), it sets the node's <code>Ready</code> condition to <code>Unknown</code>, adds the taints <code>node.kubernetes.io/unreachable:NoSchedule</code> and <code>node.kubernetes.io/unreachable:NoExecute</code>, and marks every Pod on the node as not ready. If the kubelet is alive but reports a problem, such as a dead container runtime, the condition becomes <code>False</code> and the taint key is <code>node.kubernetes.io/not-ready</code> instead.</p>
+
+<p>A <code>NoExecute</code> taint evicts Pods that do not tolerate it. Every Pod is given two tolerations by default, by the <code>DefaultTolerationSeconds</code> admission plugin, unless it sets its own:</p>
+
+<pre class="code" data-lang="yaml" data-title="Default tolerations on every Pod"><code>tolerations:
+  - key: node.kubernetes.io/not-ready
+    operator: Exists
+    effect: NoExecute
+    tolerationSeconds: 300
+  - key: node.kubernetes.io/unreachable
+    operator: Exists
+    effect: NoExecute
+    tolerationSeconds: 300</code></pre>
+
+<p>A <dfn>toleration</dfn> lets a Pod stay on, or be scheduled to, a node with a matching taint; <code>tolerationSeconds</code> limits how long (<a class="xref" href="#ch-11">Chapter 11</a>). When the 300 seconds run out, the taint eviction controller deletes the Pods, their owners create replacements, and the scheduler places those on healthy nodes. <a class="xref" href="#c03-fig-node-failure"></a> puts the whole sequence on one time line.</p>
+
+<figure class="fig" id="c03-fig-node-failure">
+<div class="fig-frame">
+<svg viewBox="0 0 960 300" role="img" aria-label="Time line of a node failure: at 0 seconds the kubelet stops and Lease renewals are missed every 10 seconds; at about 50 seconds the node becomes Unknown, gets unreachable taints and its Pods are marked not ready; at about 350 seconds the 300-second tolerations expire and the Pods are evicted and replaced.">
+  <!-- cards -->
+  <rect class="d-bad" x="24" y="48" width="176" height="88" rx="8"/>
+  <text class="t-b t-mid" x="112" y="76">0 s</text>
+  <text class="t-sm t-mid" x="112" y="96">kubelet stops</text>
+  <text class="t-sm t-mid" x="112" y="114">Lease not renewed</text>
+  <rect class="d-cp" x="288" y="40" width="192" height="104" rx="8"/>
+  <text class="t-b t-mid" x="384" y="64">≈ 50 s</text>
+  <text class="t-sm t-mid" x="384" y="84">Node Ready = Unknown</text>
+  <text class="t-sm t-mid" x="384" y="102">unreachable taints added</text>
+  <text class="t-sm t-mid" x="384" y="120">Pods marked not ready</text>
+  <rect class="d-cp" x="744" y="40" width="192" height="104" rx="8"/>
+  <text class="t-b t-mid" x="840" y="64">≈ 350 s</text>
+  <text class="t-sm t-mid" x="840" y="84">300 s toleration expires</text>
+  <text class="t-sm t-mid" x="840" y="102">Pods evicted</text>
+  <text class="t-sm t-mid" x="840" y="120">replacements scheduled</text>
+
+  <!-- connectors -->
+  <line class="d-ln thin" x1="64" y1="136" x2="64" y2="206"/>
+  <line class="d-ln thin" x1="384" y1="144" x2="384" y2="206"/>
+  <line class="d-ln thin" x1="855" y1="144" x2="855" y2="206"/>
+
+  <!-- missed renewals -->
+  <text class="t-xs t-bad t-mid" x="224" y="182">missed Lease renewals</text>
+  <text class="t-b t-bad t-mid" x="128" y="204">×</text>
+  <text class="t-b t-bad t-mid" x="192" y="204">×</text>
+  <text class="t-b t-bad t-mid" x="256" y="204">×</text>
+  <text class="t-b t-bad t-mid" x="320" y="204">×</text>
+
+  <!-- axis -->
+  <line class="d-ln" x1="64" y1="212" x2="460" y2="212"/>
+  <path class="d-ln" d="M468 222 L476 202"/>
+  <path class="d-ln" d="M484 222 L492 202"/>
+  <line class="d-ln" x1="500" y1="212" x2="912" y2="212" marker-end="url(#ah)"/>
+  <line class="d-ln thin" x1="64" y1="208" x2="64" y2="216"/>
+  <line class="d-ln thin" x1="128" y1="208" x2="128" y2="216"/>
+  <line class="d-ln thin" x1="192" y1="208" x2="192" y2="216"/>
+  <line class="d-ln thin" x1="256" y1="208" x2="256" y2="216"/>
+  <line class="d-ln thin" x1="320" y1="208" x2="320" y2="216"/>
+  <line class="d-ln thin" x1="384" y1="208" x2="384" y2="216"/>
+  <line class="d-ln thin" x1="448" y1="208" x2="448" y2="216"/>
+  <line class="d-ln thin" x1="569" y1="208" x2="569" y2="216"/>
+  <line class="d-ln thin" x1="855" y1="208" x2="855" y2="216"/>
+  <text class="t-xs t-mid" x="64" y="232">0 s</text>
+  <text class="t-xs t-mid" x="128" y="232">10</text>
+  <text class="t-xs t-mid" x="192" y="232">20</text>
+  <text class="t-xs t-mid" x="256" y="232">30</text>
+  <text class="t-xs t-mid" x="320" y="232">40</text>
+  <text class="t-xs t-mid" x="384" y="232">50</text>
+  <text class="t-xs t-mid" x="448" y="232">60</text>
+  <text class="t-xs t-mid" x="569" y="232">300</text>
+  <text class="t-xs t-mid" x="855" y="232">350</text>
+
+  <!-- bands -->
+  <rect class="d-bad" x="64" y="244" width="320" height="12" rx="3"/>
+  <rect class="d-store" x="384" y="244" width="64" height="12" rx="3"/>
+  <rect class="d-store" x="512" y="244" width="343" height="12" rx="3"/>
+  <rect class="d-cp" x="855" y="244" width="57" height="12" rx="3"/>
+  <text class="t-sm t-bad t-mid" x="224" y="280">still in Services: requests to it fail</text>
+  <text class="t-sm t-brass t-mid" x="660" y="280">out of Services, not yet replaced</text>
+  <text class="t-xs t-acc t-mid" x="884" y="280">new Pods</text>
+</svg>
+</div>
+<figcaption>With default settings, a Pod on a dead node keeps receiving traffic for about 50 seconds and is replaced only after about six minutes. Both numbers are tunable, and both matter more than most teams realize.</figcaption>
+</figure>
+
+<p>Three details complete the picture. First, the evicted Pods do not vanish: with the kubelet gone, nobody can confirm the containers stopped, so the old Pods show <code>Terminating</code> until the node returns or its Node object is deleted. ReplicaSets do not wait for them, but StatefulSets do, which is why a StatefulSet Pod on a dead node is not replaced automatically (<a class="xref" href="#ch-08">Chapter 8</a>). Second, the node lifecycle controller limits how fast it evicts: by default one node every 10 seconds (<code>--node-eviction-rate=0.1</code>), much slower when 55% or more of a zone's nodes are unhealthy, and not at all in small clusters of 50 nodes or fewer in that situation. Third, if every node in every zone goes silent at once, it assumes the problem is its own network and evicts nothing. These rules keep a control plane network blip from emptying a healthy cluster.</p>
+
+<aside class="note prod">
+<p class="note-t">In production: the 50-second blind spot</p>
+<p>Readiness probes cannot save you when a node dies, because the kubelet that runs them died with it. For up to 50 seconds plus a second or two of propagation, Services keep sending a share of new connections to Pods that no longer exist. Design for it: client timeouts and retries on idempotent calls, connection-level health checks in your ingress or mesh, and enough replicas that losing one node's share is tolerable. For stateless services that start quickly, such as Tidewater's <code>checkout</code>, many teams also set <code>tolerationSeconds: 30</code> for the two taints so replacements start in under two minutes; the price is more Pod churn when the network flaps.</p>
+</aside>
+
+<aside class="note debug">
+<p class="note-t">Debug it: a node is NotReady</p>
+<p><strong>Symptom:</strong> <code>kubectl get nodes</code> shows <code>NotReady</code>. <strong>Check:</strong> <code>kubectl describe node codex-worker2</code> and read the Conditions and Taints; then <code>kubectl get lease codex-worker2 -n kube-node-lease -o jsonpath='{.spec.renewTime}'</code>. <strong>Interpret:</strong> <code>Unknown</code> with the message <code>Kubelet stopped posting node status.</code> means the heartbeats stopped arriving: the kubelet is dead, the machine is off, or the node cannot reach the API server. Log on (or use a node debug Pod, <a class="xref" href="#ch-30">Chapter 30</a>) and run <code>systemctl status kubelet</code> and <code>journalctl -u kubelet --since "15 min ago"</code>. <code>False</code> with a reason such as <code>KubeletNotReady</code> means the kubelet is alive and telling you what is wrong; the message names it, often the container runtime or the network plugin. <a class="xref" href="#ch-31">Chapter 31</a> has the full playbook.</p>
+</aside>
+
+<aside class="note lab">
+<p class="note-t">Try it: kill a kubelet and time the control plane</p>
+<p>With the four-node lab, start <code>kubectl get nodes -w</code> in one terminal and note the time. In another, stop one kubelet: <code>docker exec codex-worker2 systemctl stop kubelet</code>. The node flips to <code>NotReady</code> after roughly 50 seconds. Run <code>kubectl describe node codex-worker2</code> to see the two <code>unreachable</code> taints. Deployment Pods on that node are evicted about five minutes later (DaemonSet Pods such as <code>kube-proxy</code> tolerate the taint forever and stay); watch it with <code>kubectl get pods -A -o wide -w</code>. Note that the containers on <code>codex-worker2</code> are still running the whole time (check with <code>docker exec codex-worker2 crictl ps</code>), because stopping the kubelet does not stop them. Restart it with <code>docker exec codex-worker2 systemctl start kubelet</code>.</p>
+</aside>
+
+<h3 id="c03-runtime">The container runtime</h3>
+
+<p><a class="xref" href="#ch-02">Chapter 2</a> took the runtime stack apart. From the cluster's point of view, only three facts matter. The kubelet talks to the runtime, usually containerd or CRI-O, over the Container Runtime Interface (CRI): gRPC on a local Unix socket such as <code>/run/containerd/containerd.sock</code>. The runtime, not the kubelet, calls the CNI plugin when it creates a Pod sandbox, which is how each Pod gets its network. And each container is parented by a small shim process, so restarting containerd or the kubelet leaves running containers alone. When the kubelet cannot reach the runtime, the node goes <code>NotReady</code> even though every existing container keeps serving.</p>
+
+<h3 id="c03-kube-proxy">kube-proxy, in brief</h3>
+
+<p><dfn>kube-proxy</dfn> runs on every node, usually as a DaemonSet, and makes Services work. It watches Services and <dfn>EndpointSlices</dfn> (objects that list the ready Pod IPs behind each Service) and programs the node's kernel so that traffic sent to a Service's virtual IP is rewritten to one of those Pod IPs. In its iptables, IPVS and nftables modes (nftables is stable since <span class="ver">v1.33+</span>) it does not forward packets itself; the kernel does, using the rules kube-proxy wrote. The name is historical. Some network plugins, such as Cilium, replace kube-proxy entirely with eBPF programs. <a class="xref" href="#ch-13">Chapter 13</a> walks through every rule.</p>

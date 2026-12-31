@@ -1,0 +1,144 @@
+<p>Kubernetes adds layers between a user and your code: a cloud load balancer, a gateway proxy, a virtual Service IP, a CNI datapath, a cgroup that rations CPU, a shared node, a control plane that starts and moves your Pods. Each layer costs a little time on a normal request and occasionally costs a lot. Performance engineering on Kubernetes is the craft of knowing where those costs hide, measuring them, and removing the ones that land in the slowest requests.</p>
+
+<p>This chapter assumes the resource model from <a class="xref" href="#ch-10">Chapter 10</a>, the networking chapters (<a class="xref" href="#ch-12">Chapter 12</a> to <a class="xref" href="#ch-14">Chapter 14</a>) and the metrics tooling from <a class="xref" href="#ch-24">Chapter 24</a>. It climbs from a model of where time goes in one request, through CPU, memory, network, storage and startup, to the control plane and the scalability limits of a whole cluster, and ends with a method you can repeat on any latency problem.</p>
+
+<h2 id="c25-budget">Where the milliseconds go</h2>
+
+<p><dfn>Latency</dfn> is the time between a client sending a request and receiving the complete response. You never have one latency; you have a distribution of them, because every request takes a slightly different path through queues, caches, CPUs and networks. The first skill in this chapter is learning to look at that distribution correctly.</p>
+
+<h3 id="c25-percentiles">Averages hide the pain: percentiles and the tail</h3>
+
+<p>A <dfn>percentile</dfn> answers "how slow are the slowest N% of requests?". The p50 (median) is the latency that half of requests beat. The p99 is the latency that 99% of requests beat, so 1 request in 100 is slower. The slow end of the distribution, roughly p99 and beyond, is called the <dfn>tail latency</dfn>.</p>
+
+<p>Averages are almost useless for latency. Suppose <code>checkout</code> serves 985 requests in 50 ms and 15 requests in 2,000 ms. The mean is 79 ms, which looks healthy. The p99 is 2,000 ms: more than one request in a hundred takes two seconds, and a customer who loads five pages has a 1 − 0.985<sup>5</sup> ≈ 7% chance of waiting that long at least once. Users remember the slow page, not the average one.</p>
+
+<aside class="note analogy">
+<p class="note-t">Think of it like this</p>
+<p>A supermarket with ten checkout lanes reports an "average wait of two minutes". That hides the one lane where a price check has stalled the queue for fifteen minutes. The customers stuck in that lane are your p99. Most performance work in Kubernetes is finding the stalled lane: one throttled container, one Pod with all the connections, one disk at its IOPS cap.</p>
+</aside>
+
+<p>Two rules follow. Always report latency as percentiles (p50, p95, p99, and p99.9 for high-volume services), computed from histograms rather than averaged from per-Pod percentiles, because percentiles cannot be averaged. And always ask which requests are in the tail, since the tail usually has a different cause from the median.</p>
+
+<h3 id="c25-fanout">Fan-out makes the tail everyone's problem</h3>
+
+<p><dfn>Fan-out</dfn> is the number of downstream calls one request makes. A checkout request at Tidewater calls the cache, <code>payments</code>, <code>orders-db</code> and DNS, and <code>payments</code> calls the external payment provider. The request is as slow as the slowest call on its critical path.</p>
+
+<p>The maths is unforgiving. If each of five sequential dependencies is slow 1% of the time, the chance that a checkout request hits at least one slow call is 1 − 0.99<sup>5</sup> ≈ 4.9%. Your p99 is now shaped by your dependencies' p99.9. A page that fans out to 100 backends in parallel, each slow 1% of the time, is slow 1 − 0.99<sup>100</sup> ≈ 63% of the time. This is why a small, rare stall in a shared layer (a CFS throttle, a DNS timeout, a dropped SYN) shows up as a large tail problem at the edge.</p>
+
+<h3 id="c25-budget-model">A latency budget for one checkout request</h3>
+
+<p>A <dfn>latency budget</dfn> splits an end-to-end target into an allowance per hop, so every team knows how much time it may spend and you can see which hop overspends. Tidewater's target for <code>POST /orders</code> is p99 under 300 ms at the load balancer. <a class="xref" href="#c25-fig-budget"></a> shows the median trace of one request and, on the right, what typically pushes each hop into the tail.</p>
+
+<figure class="fig" id="c25-fig-budget">
+<div class="fig-frame">
+<svg viewBox="0 0 960 420" role="img" aria-label="A trace waterfall of one checkout request: internet transit, load balancer, gateway proxy, the checkout handler and its child calls to DNS, cache, payments, the external payment provider and the database, with the events that inflate each hop in the tail listed on the right.">
+  <text class="t-cap" x="24" y="40">Span</text>
+  <text class="t-cap" x="272" y="40">p50 timeline, 0 to 140 ms</text>
+  <text class="t-cap" x="712" y="40">What stretches the tail</text>
+
+  <!-- row 1 -->
+  <text x="24" y="71">Internet (client ↔ LB)</text>
+  <rect class="d-box" x="272" y="56" width="60" height="20" rx="4"/>
+  <text class="t-sm t-mid" x="302" y="70">20 ms</text>
+  <rect class="d-box" x="617" y="56" width="60" height="20" rx="4"/>
+  <text class="t-sm t-mid" x="647" y="70">20 ms</text>
+  <text class="t-sm t-bad" x="712" y="71">loss: 200 ms+ retransmit</text>
+
+  <!-- row 2 -->
+  <text x="24" y="107">Azure LB → node</text>
+  <rect class="d-net" x="332" y="92" width="4" height="20" rx="1"/>
+  <rect class="d-net" x="614" y="92" width="4" height="20" rx="1"/>
+  <text class="t-sm" x="344" y="107">under 1 ms each way</text>
+  <text class="t-sm t-bad" x="712" y="107">cross-zone hop: +1 to 2 ms</text>
+
+  <!-- row 3 -->
+  <text x="24" y="143">Gateway proxy (Envoy)</text>
+  <rect class="d-net" x="335" y="128" width="6" height="20" rx="1"/>
+  <rect class="d-net" x="608" y="128" width="6" height="20" rx="1"/>
+  <text class="t-sm" x="349" y="143">1 to 2 ms each way</text>
+
+  <!-- row 4 -->
+  <text class="t-b" x="24" y="179">checkout handler</text>
+  <rect class="d-pod" x="341" y="164" width="267" height="20" rx="4"/>
+  <text class="t-sm t-mid" x="474" y="178">89 ms span</text>
+  <text class="t-sm t-bad" x="712" y="179">CFS throttling: +10 to 90 ms</text>
+
+  <!-- row 5 -->
+  <text x="40" y="215">DNS lookup (cached)</text>
+  <rect class="d-net" x="344" y="200" width="4" height="20" rx="1"/>
+  <text class="t-sm" x="356" y="215">under 1 ms</text>
+  <text class="t-sm t-bad" x="712" y="215">ndots miss, timeout: +5 s</text>
+
+  <!-- row 6 -->
+  <text x="40" y="251">cache GET (Redis)</text>
+  <rect class="d-store" x="347" y="236" width="6" height="20" rx="1"/>
+  <text class="t-sm" x="361" y="251">2 ms</text>
+
+  <!-- row 7 -->
+  <text x="40" y="287">payments.Authorize gRPC</text>
+  <rect class="d-pod" x="356" y="272" width="210" height="20" rx="4"/>
+  <text class="t-sm t-mid" x="461" y="286">70 ms</text>
+  <text class="t-sm t-bad" x="712" y="287">pinned gRPC conn: hot Pod</text>
+
+  <!-- row 8 -->
+  <text x="56" y="323">PSP API via SNAT</text>
+  <rect class="d-box" x="377" y="308" width="165" height="20" rx="4"/>
+  <text class="t-sm t-mid" x="459" y="322">55 ms</text>
+  <text class="t-sm t-bad" x="712" y="323">SNAT exhausted: connect fails</text>
+
+  <!-- row 9 -->
+  <text x="40" y="359">orders-db INSERT + fsync</text>
+  <rect class="d-store" x="569" y="344" width="30" height="20" rx="2"/>
+  <text class="t-sm" x="607" y="359">10 ms</text>
+  <text class="t-sm t-bad" x="712" y="359">throttled disk: fsync 50 ms+</text>
+
+  <!-- axis -->
+  <line class="d-ln thin" x1="272" y1="384" x2="692" y2="384"/>
+  <line class="d-ln thin" x1="272" y1="384" x2="272" y2="390"/>
+  <line class="d-ln thin" x1="332" y1="384" x2="332" y2="390"/>
+  <line class="d-ln thin" x1="392" y1="384" x2="392" y2="390"/>
+  <line class="d-ln thin" x1="452" y1="384" x2="452" y2="390"/>
+  <line class="d-ln thin" x1="512" y1="384" x2="512" y2="390"/>
+  <line class="d-ln thin" x1="572" y1="384" x2="572" y2="390"/>
+  <line class="d-ln thin" x1="632" y1="384" x2="632" y2="390"/>
+  <line class="d-ln thin" x1="692" y1="384" x2="692" y2="390"/>
+  <text class="t-xs t-mid" x="272" y="406">0</text>
+  <text class="t-xs t-mid" x="332" y="406">20</text>
+  <text class="t-xs t-mid" x="392" y="406">40</text>
+  <text class="t-xs t-mid" x="452" y="406">60</text>
+  <text class="t-xs t-mid" x="512" y="406">80</text>
+  <text class="t-xs t-mid" x="572" y="406">100</text>
+  <text class="t-xs t-mid" x="632" y="406">120</text>
+  <text class="t-xs t-mid" x="692" y="406">140 ms</text>
+</svg>
+</div>
+<figcaption>At the median, Kubernetes itself (load balancer hop, proxy, Service translation, DNS) costs a few milliseconds of a 135 ms request. In the tail, the same layers can add tens of milliseconds to seconds, which is why tail analysis starts with the platform and not only with the code.</figcaption>
+</figure>
+
+<p>The table puts typical numbers on each hop. Treat them as orders of magnitude for a healthy cluster in one Azure region; your own traces are the real source.</p>
+
+<div class="tbl-wrap">
+<table>
+<thead><tr><th>Hop</th><th>Typical p50</th><th>What pushes it into the tail</th><th>Owner chapter</th></tr></thead>
+<tbody>
+<tr><td>DNS lookup</td><td>&lt; 1 ms from a node cache; 1–2 ms from CoreDNS</td><td><code>ndots:5</code> search-list misses, conntrack races (5 s timeouts), CoreDNS saturation</td><td><a class="xref" href="#ch-14">Ch 14</a></td></tr>
+<tr><td>Client to cloud load balancer</td><td>10–80 ms over the internet; &lt; 1 ms inside a region</td><td>Packet loss and retransmits, new TLS handshakes</td><td><a class="xref" href="#ch-15">Ch 15</a></td></tr>
+<tr><td>Load balancer to node to Pod</td><td>0.1–0.5 ms per hop in one zone</td><td>Extra node hop with <code>externalTrafficPolicy: Cluster</code>, cross-zone hops, conntrack drops</td><td><a class="xref" href="#ch-13">Ch 13</a></td></tr>
+<tr><td>Gateway or ingress proxy</td><td>0.2–2 ms</td><td>Proxy CPU limits, connection churn to backends, idle-timeout mismatches</td><td><a class="xref" href="#ch-15">Ch 15</a></td></tr>
+<tr><td>Service virtual IP (kube-proxy)</td><td>Microseconds after the first packet</td><td>First-packet rule walks at thousands of Services, full conntrack table</td><td>This chapter</td></tr>
+<tr><td>Mesh sidecar (if any)</td><td>Around 1 ms or less per hop</td><td>Proxy CPU starvation, retries multiplying load</td><td><a class="xref" href="#ch-17">Ch 17</a></td></tr>
+<tr><td>Your handler</td><td>Application-specific</td><td>CPU throttling, GC pauses, lock contention, thread pool exhaustion</td><td>This chapter</td></tr>
+<tr><td>Database write with fsync</td><td>Sub-ms (Premium SSD v2) to single-digit ms (Premium SSD)</td><td>Disk or VM IOPS caps, burst credits running out</td><td>This chapter, <a class="xref" href="#ch-18">Ch 18</a></td></tr>
+<tr><td>External API through SNAT</td><td>20–300 ms</td><td>SNAT port exhaustion, no connection reuse, provider throttling</td><td>This chapter</td></tr>
+</tbody>
+</table>
+</div>
+
+<h3 id="c25-budget-use">Using the budget</h3>
+
+<p>A budget is only useful if you can measure each line of it. That means distributed traces with spans for each dependency (<a class="xref" href="#ch-24">Chapter 24</a> covers OpenTelemetry), latency histograms at the gateway and in each service, and platform metrics that explain the gaps between spans: CPU throttling, conntrack drops, SNAT usage, disk latency. When a trace shows a handler span of 400 ms with child spans adding up to 60 ms, the missing 340 ms were spent inside the process: running, waiting for a CPU, or paused by the kernel. The next two sections explain the most common reason.</p>
+
+<aside class="note prod">
+<p class="note-t">In production</p>
+<p>Write the budget down per critical endpoint and alert on the edge p99, not on each hop. When the edge alert fires, the budget tells you where to look first. Re-derive the budget after architectural changes such as adding a mesh, moving to multiple zones or changing the egress path, because each one adds a hop.</p>
+</aside>

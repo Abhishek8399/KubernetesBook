@@ -1,0 +1,8 @@
+{
+  "lede": "A release has returned success. Half your customers still see the old design. Read the rollout from the outside in.",
+  "learn": [
+    "Follow replica ownership",
+    "Calculate temporary capacity",
+    "Recover a stalled rollout"
+  ]
+}

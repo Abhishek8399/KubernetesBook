@@ -1,0 +1,296 @@
+<h2 id="c34-checklist">The production readiness checklist</h2>
+
+<p>The checklist below is organised by area, in the order a reviewer usually walks it: first the workload's own spec, then how it survives failure, how it is secured, how traffic reaches it, where its data lives, how you see it, how you operate it and what it costs. Every row has three parts: the item, why it exists, and how to verify it with evidence. The "why" column is the important one. A rule you understand, you can adapt when your situation differs; a rule you only obey, you will follow off a cliff.</p>
+
+<h3 id="c34-cl-workload">Workload spec</h3>
+
+<div class="tbl-wrap">
+<table>
+<thead><tr><th>Item</th><th>Why it matters</th><th>Verify with</th></tr></thead>
+<tbody>
+<tr><td>CPU and memory requests on every container</td><td>The scheduler places Pods by requests, the HPA computes utilization against them, and eviction ranks Pods by usage above them. No requests means BestEffort QoS: first to be evicted, packed blindly (<a class="xref" href="#ch-10">Chapter 10</a>).</td><td><code>kubectl get pod -o jsonpath</code> on <code>.spec.containers[*].resources</code>; admission policy</td></tr>
+<tr><td>Memory limit equal to memory request for latency-critical services</td><td>Memory is incompressible. A limit above the request lets the Pod use memory the node never promised it, and it is then a likely victim of node pressure eviction at the worst moment.</td><td>Compare <code>requests.memory</code> and <code>limits.memory</code>; QoS class in <code>kubectl get pod -o yaml</code></td></tr>
+<tr><td>Readiness probe on every serving container; liveness checks only the process</td><td>Readiness gates traffic and rollouts. A liveness probe that checks a database restarts every replica when the database blips, turning a dependency hiccup into a full outage (<a class="xref" href="#ch-06">Chapter 6</a>).</td><td>Probe definitions; game day that stops the database and watches restarts</td></tr>
+<tr><td>Startup probe for anything that takes more than a few seconds to boot</td><td>It holds off liveness until the app is up, so a slow JVM or cache warm-up does not get killed in a restart loop.</td><td><code>startupProbe</code> present; restart count stays 0 across a deploy</td></tr>
+<tr><td>Image pinned to an immutable version, ideally a digest; never <code>:latest</code></td><td>Mutable tags make two nodes run different code under one name and make rollback meaningless.</td><td><code>kubectl get pods -o jsonpath='{..image}'</code>; registry allowlist policy</td></tr>
+<tr><td>Graceful shutdown designed end to end</td><td>The app must handle SIGTERM, a short preStop sleep must cover EndpointSlice propagation, and <code>terminationGracePeriodSeconds</code> must exceed the longest drain. Otherwise every deploy produces 502s (<a class="xref" href="#ch-23">Chapter 23</a>).</td><td>Error rate during a rollout under load is flat</td></tr>
+<tr><td>Restricted security context</td><td>Non-root, no privilege escalation, all capabilities dropped, read-only root filesystem and the RuntimeDefault seccomp profile remove most container-escape paths at no cost to a normal app (<a class="xref" href="#ch-21">Chapter 21</a>).</td><td>Namespace label <code>pod-security.kubernetes.io/enforce=restricted</code></td></tr>
+<tr><td>Recommended labels plus owner and cost labels</td><td>Selectors, dashboards, cost reports and on-call routing all key off labels. A Pod without an owner label is a Pod nobody gets paged for.</td><td><code>kubectl get deploy -L app.kubernetes.io/name,team</code></td></tr>
+</tbody>
+</table>
+</div>
+
+<h3 id="c34-cl-reliability">Reliability</h3>
+
+<div class="tbl-wrap">
+<table>
+<thead><tr><th>Item</th><th>Why it matters</th><th>Verify with</th></tr></thead>
+<tbody>
+<tr><td>At least three replicas for anything on the critical path</td><td>Two replicas leave one during a drain or a node replacement, so a single failure in that window is an outage. Three tolerates one planned and one unplanned loss of capacity, if they are spread.</td><td><code>kubectl get deploy</code>; HPA <code>minReplicas</code></td></tr>
+<tr><td>Zone spread with <code>whenUnsatisfiable: DoNotSchedule</code></td><td>Soft spreading (<code>ScheduleAnyway</code>) is a preference the scheduler can ignore when a zone is short of space, leaving every replica in one failure domain (<a class="xref" href="#ch-11">Chapter 11</a>).</td><td><code>kubectl get pods -o wide</code> joined with node zone labels</td></tr>
+<tr><td>A PodDisruptionBudget that selects the Pods and allows at least one disruption</td><td>Drains and node upgrades use the Eviction API, which consults PDBs. A budget that selects nothing protects nothing; one that allows zero disruptions blocks every upgrade.</td><td><code>kubectl get pdb</code>: ALLOWED DISRUPTIONS ≥ 1 and status <code>expectedPods</code> &gt; 0</td></tr>
+<tr><td>Autoscaling bounds and behaviour set deliberately</td><td>An HPA without a sane <code>maxReplicas</code> can scale into a quota wall or an IP shortage; without a scale-down stabilization window it thrashes (<a class="xref" href="#ch-22">Chapter 22</a>).</td><td><code>kubectl describe hpa</code>; replica count graph over a week</td></tr>
+<tr><td>A PriorityClass for critical workloads</td><td>When capacity runs out, the scheduler preempts lower-priority Pods. Without classes, your batch report and your checkout API are equals.</td><td><code>kubectl get pods -o custom-columns=NAME:.metadata.name,PRIO:.spec.priorityClassName</code></td></tr>
+<tr><td>Safe rollout settings and an automatic stop</td><td><code>maxUnavailable: 0</code>, a <code>progressDeadlineSeconds</code> and a pipeline gate, or a canary with metric analysis, stop a bad version before it reaches every Pod (<a class="xref" href="#ch-07">Chapter 7</a>).</td><td>Deliberately ship a crashing image to staging and watch it halt</td></tr>
+<tr><td>Timeouts, bounded retries and a fallback on every dependency call</td><td>Kubernetes heals Pods, not your call graph. An unbounded retry loop multiplies load on a struggling dependency.</td><td>Code review; fault injection in staging</td></tr>
+<tr><td>An SLO with an error budget</td><td>Without a target, "is it reliable enough" has no answer and every alert is an argument.</td><td>SLO dashboard and burn-rate alerts exist</td></tr>
+</tbody>
+</table>
+</div>
+
+<h3 id="c34-cl-security">Security</h3>
+
+<div class="tbl-wrap">
+<table>
+<thead><tr><th>Item</th><th>Why it matters</th><th>Verify with</th></tr></thead>
+<tbody>
+<tr><td>Pod Security Admission <code>restricted</code> enforced on application namespaces</td><td>It blocks privileged Pods, host namespaces and hostPath at the API, the cheapest defence against node takeover (<a class="xref" href="#ch-20">Chapter 20</a>).</td><td><code>kubectl get ns -L pod-security.kubernetes.io/enforce</code></td></tr>
+<tr><td>A dedicated ServiceAccount per workload, token automount off unless needed</td><td>A stolen token from an exploited app is only as dangerous as that account's RBAC. Most apps never call the Kubernetes API at all.</td><td><code>automountServiceAccountToken: false</code>; <code>kubectl auth can-i --list --as=system:serviceaccount:...</code></td></tr>
+<tr><td>Least-privilege RBAC, no wildcards, no cluster-admin for pipelines</td><td>Create-Pod rights in a namespace are close to read-all-Secrets in it; wildcards grant verbs that do not exist yet (<a class="xref" href="#ch-19">Chapter 19</a>).</td><td>Review RoleBindings to <code>cluster-admin</code>; <code>kubectl auth can-i</code> spot checks</td></tr>
+<tr><td>Workload identity instead of cloud keys</td><td>Federated tokens expire in hours and never live in a Secret; a client secret in a Secret lives until someone rotates it.</td><td>No cloud credentials in Secrets; ServiceAccount annotations</td></tr>
+<tr><td>Secrets from a vault, encrypted at rest</td><td>Secrets in Git, images or ConfigMaps leak through every clone, layer and <code>kubectl get</code> (<a class="xref" href="#ch-09">Chapter 9</a>).</td><td>Secret source (CSI driver or External Secrets); KMS encryption enabled</td></tr>
+<tr><td>Images scanned, signed and verified at admission from allowed registries</td><td>The supply chain is the most common way in. Verification at admission means an unsigned image never runs, however it got pushed.</td><td>Admission policy in Deny mode; CI scan gate</td></tr>
+<tr><td>Default-deny NetworkPolicy plus explicit allows, including DNS</td><td>The Kubernetes network is allow-all by default, so one compromised Pod can reach every database (<a class="xref" href="#ch-16">Chapter 16</a>).</td><td>Connectivity matrix test from a debug Pod</td></tr>
+<tr><td>Control plane endpoint private or IP-restricted, local accounts disabled, audit logs shipped</td><td>An API server on the internet with a static admin credential is one leaked kubeconfig from total compromise.</td><td>Cluster configuration; audit log query works</td></tr>
+</tbody>
+</table>
+</div>
+
+<h3 id="c34-cl-network">Networking</h3>
+
+<div class="tbl-wrap">
+<table>
+<thead><tr><th>Item</th><th>Why it matters</th><th>Verify with</th></tr></thead>
+<tbody>
+<tr><td>Services use named <code>targetPort</code>s and have endpoints</td><td>A renamed container port or a label typo leaves a Service with no endpoints and every client with "connection refused" (<a class="xref" href="#ch-13">Chapter 13</a>).</td><td><code>kubectl get endpointslices -l kubernetes.io/service-name=checkout</code></td></tr>
+<tr><td>Idle timeouts aligned along the path</td><td>Every server must keep idle connections open longer than the client in front of it, or the client reuses a connection the server already closed and you see sporadic 502s (<a class="xref" href="#ch-15">Chapter 15</a>).</td><td>Table of LB, proxy and app idle timeouts</td></tr>
+<tr><td>Certificates issued and renewed automatically, with expiry alerts</td><td>Manual certificates expire on a weekend. Automation without an alert fails silently when the ACME challenge breaks.</td><td><code>kubectl get certificate -A</code>; alert on days-to-expiry</td></tr>
+<tr><td>DNS behaviour tuned for external names</td><td><code>ndots:5</code> turns one external lookup into several; at scale CoreDNS load and conntrack races follow (<a class="xref" href="#ch-14">Chapter 14</a>).</td><td>FQDNs with trailing dots or a lower <code>ndots</code>; CoreDNS request rate</td></tr>
+<tr><td>Egress path sized for SNAT</td><td>All outbound connections share a limited pool of source ports per public IP; exhausting it times out calls to external APIs (<a class="xref" href="#ch-25">Chapter 25</a>).</td><td>NAT gateway or firewall SNAT metrics</td></tr>
+<tr><td>IP address plan with headroom for maximum scale plus surge</td><td>Pods, nodes, surge nodes during upgrades and Services all consume addresses. Running out blocks scale-out exactly when you need it (<a class="xref" href="#ch-12">Chapter 12</a>).</td><td>Subnet and Pod CIDR utilization at max node count</td></tr>
+</tbody>
+</table>
+</div>
+
+<h3 id="c34-cl-storage">Storage</h3>
+
+<div class="tbl-wrap">
+<table>
+<thead><tr><th>Item</th><th>Why it matters</th><th>Verify with</th></tr></thead>
+<tbody>
+<tr><td>Zonal disks use a StorageClass with <code>volumeBindingMode: WaitForFirstConsumer</code></td><td>Immediate binding creates the disk before the scheduler picks a node, possibly in a zone where the Pod cannot run (<a class="xref" href="#ch-18">Chapter 18</a>).</td><td><code>kubectl get storageclass</code></td></tr>
+<tr><td>A plan for zone loss: zone-redundant storage or application-level replication</td><td>A zonal disk cannot follow its Pod to another zone. A single-replica database on one zonal disk is down for as long as its zone is.</td><td>Architecture diagram; zone-failure game day</td></tr>
+<tr><td>Backups with a tested restore, and a stated RPO and RTO</td><td>A backup you have never restored is a hypothesis. Restore drills find missing permissions, missing CRDs and broken snapshots before a disaster does.</td><td>Date and duration of the last restore drill</td></tr>
+<tr><td>Disk usage alerts and expansion enabled</td><td>A full volume crashes a database harder than a slow one. <code>allowVolumeExpansion: true</code> turns a 03:00 emergency into a patch.</td><td>Alert on <code>kubelet_volume_stats_available_bytes</code>; StorageClass field</td></tr>
+<tr><td><code>reclaimPolicy: Retain</code> for irreplaceable data</td><td>With <code>Delete</code>, removing a PVC by accident deletes the cloud disk too.</td><td><code>kubectl get pv</code> RECLAIM POLICY column</td></tr>
+</tbody>
+</table>
+</div>
+
+<h3 id="c34-cl-observability">Observability</h3>
+
+<div class="tbl-wrap">
+<table>
+<thead><tr><th>Item</th><th>Why it matters</th><th>Verify with</th></tr></thead>
+<tbody>
+<tr><td>Golden-signal metrics and a dashboard per service</td><td>Latency, traffic, errors and saturation answer "is it broken and how badly" in one screen (<a class="xref" href="#ch-24">Chapter 24</a>).</td><td>Dashboard link in the service catalog</td></tr>
+<tr><td>Symptom-based alerts routed to the owning team, each with a runbook link</td><td>Cause-based alerts ("CPU above 80%") page people for things users never notice; alerts without runbooks make every page an investigation from scratch.</td><td>Alert rules; routing tree; runbook URLs resolve</td></tr>
+<tr><td>Structured logs shipped off the node with known retention</td><td>Container logs rotate and vanish with the node. JSON logs make queries possible across replicas.</td><td>Query last week's logs for one Pod that no longer exists</td></tr>
+<tr><td>Distributed tracing with propagated context</td><td>A p99 problem in a call graph of six services is nearly impossible to locate from metrics alone.</td><td>One trace spans storefront, checkout and payments</td></tr>
+<tr><td>Events exported</td><td>Events are kept for one hour by default, so the evidence for last night's evictions is gone by morning.</td><td>Event exporter running; events searchable in the log backend</td></tr>
+<tr><td>Control plane metrics and logs enabled</td><td>API server latency, admission webhook duration and etcd size are leading indicators of cluster-wide incidents.</td><td>Diagnostic settings on AKS; API server dashboards</td></tr>
+</tbody>
+</table>
+</div>
+
+<h3 id="c34-cl-operations">Operations</h3>
+
+<div class="tbl-wrap">
+<table>
+<thead><tr><th>Item</th><th>Why it matters</th><th>Verify with</th></tr></thead>
+<tbody>
+<tr><td>Everything declared in Git and reconciled by GitOps</td><td>Git is the record of what should run; the GitOps controller corrects drift and makes a lost cluster rebuildable (<a class="xref" href="#ch-27">Chapter 27</a>).</td><td>Argo CD or Flux shows every app Synced; humans have read-only production access</td></tr>
+<tr><td>The cluster itself defined as code</td><td>A cluster built by hand cannot be rebuilt the same way in a disaster or cloned for a test.</td><td>Terraform or Bicep plan shows no drift</td></tr>
+<tr><td>An upgrade plan with a cadence and a removed-API scan</td><td>Falling behind turns a routine upgrade into a forced multi-version jump under deadline (<a class="xref" href="#ch-26">Chapter 26</a>).</td><td>Cluster version within support; scan report in CI</td></tr>
+<tr><td>Runbooks for the top failure modes, tested by someone who did not write them</td><td>At 03:00 the on-call engineer needs commands, not context.</td><td>A game day executed from the runbook alone</td></tr>
+<tr><td>Disaster recovery rehearsed in the last quarter</td><td>Rebuild time is not known until measured, and the first rehearsal always finds a missing step.</td><td>DR drill report with measured RTO</td></tr>
+<tr><td>Break-glass access that works when identity is down</td><td>If Entra ID or your OIDC provider is unavailable, someone still needs to reach the cluster, with an audit trail.</td><td>Documented procedure, tested twice a year</td></tr>
+</tbody>
+</table>
+</div>
+
+<h3 id="c34-cl-cost">Cost</h3>
+
+<div class="tbl-wrap">
+<table>
+<thead><tr><th>Item</th><th>Why it matters</th><th>Verify with</th></tr></thead>
+<tbody>
+<tr><td>Requests right-sized from observed p95 usage</td><td>You pay for requested capacity, not used capacity. Requests copied from a template are usually two to five times the real need.</td><td>Requests versus p95 usage per container; VPA recommendations</td></tr>
+<tr><td>Cost attributed to owners by labels</td><td>Showback by namespace and team label is what makes teams care about their requests.</td><td>OpenCost or the cloud cost view grouped by team</td></tr>
+<tr><td>Spot capacity for interruptible work</td><td>Batch jobs and queue workers that tolerate eviction run at a fraction of on-demand prices.</td><td><code>nightly-report</code> and <code>email-worker</code> tolerate the spot taint</td></tr>
+<tr><td>Non-production scaled down outside working hours</td><td>A staging cluster idle for 128 of 168 hours a week is mostly waste.</td><td>Schedule for node pool scale-down or cluster stop</td></tr>
+<tr><td>Orphans cleaned up</td><td>Released persistent volumes, unused public IPs and forgotten load balancers bill quietly forever.</td><td>Monthly report of unattached disks and idle IPs</td></tr>
+</tbody>
+</table>
+</div>
+
+<h3 id="c34-cl-reference">The checklist as one manifest</h3>
+
+<p>Most workload-spec and reliability items can be satisfied by one well-built set of manifests. Here is Tidewater's production <code>checkout</code> service as it comes out of the golden-path template. Read the comments: each one names the checklist item it satisfies.</p>
+
+<pre class="code" data-lang="yaml" data-title="checkout-prod.yaml" data-hl="9,28-35,57-62"><code>apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: checkout
+  namespace: tidewater-prod
+  labels:
+    app.kubernetes.io/name: checkout
+    app.kubernetes.io/part-of: tidewater
+    team: payments-platform              # owner label: who gets paged
+spec:
+  # no replicas field: the HPA owns the count (see the gotcha below)
+  revisionHistoryLimit: 5
+  progressDeadlineSeconds: 300
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 25%
+      maxUnavailable: 0                  # never drop below current capacity
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: checkout
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: checkout
+        team: payments-platform
+    spec:
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: DoNotSchedule   # hard: one zone down never takes all replicas
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: checkout
+          matchLabelKeys: ["pod-template-hash"]
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: checkout
+      priorityClassName: tidewater-critical
+      serviceAccountName: checkout
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 45
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: checkout
+          image: ghcr.io/tidewater/checkout:1.8.2@sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08
+          ports:
+            - name: http
+              containerPort: 8080
+          resources:
+            requests:
+              cpu: "2"
+              memory: 512Mi
+            limits:
+              memory: 512Mi              # equal to the request; no CPU limit
+          env:
+            - name: GOMAXPROCS           # match Go's thread count to the CPU request
+              valueFrom:
+                resourceFieldRef:
+                  resource: requests.cpu
+                  divisor: "1"
+            - name: GOMEMLIMIT
+              value: 460MiB              # about 90% of the memory limit
+          startupProbe:
+            httpGet: {path: /livez, port: http}
+            periodSeconds: 2
+            failureThreshold: 30         # up to 60 s to boot
+          livenessProbe:
+            httpGet: {path: /livez, port: http}   # process health only
+            periodSeconds: 10
+            failureThreshold: 3
+          readinessProbe:
+            httpGet: {path: /readyz, port: http}  # can I serve traffic right now?
+            periodSeconds: 5
+            failureThreshold: 2
+          lifecycle:
+            preStop:
+              sleep:
+                seconds: 5               # let EndpointSlice removal propagate
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: checkout
+  namespace: tidewater-prod
+spec:
+  maxUnavailable: 1
+  unhealthyPodEvictionPolicy: AlwaysAllow
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: checkout   # same labels as the Pod template
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: checkout
+  namespace: tidewater-prod
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: checkout
+  minReplicas: 3
+  maxReplicas: 30
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 65
+  behavior:
+    scaleDown:
+      stabilizationWindowSeconds: 300</code></pre>
+
+<p>Three choices in this manifest deserve a word. There is no CPU limit, because <code>checkout</code> is a latency-critical Go service and CFS throttling would cut its p99 (<a class="xref" href="#ch-10">Chapter 10</a> makes the full case and Chapter 33's third case file shows the cost); <code>GOMAXPROCS</code> is pinned to the request so the Go runtime does not schedule threads for every core on the node. The preStop hook uses the native <code>sleep</code> action <span class="ver">v1.30+</span>, so the image needs no shell. And <code>unhealthyPodEvictionPolicy: AlwaysAllow</code> lets a drain evict Pods that are already failing, so a crash-looping replica cannot block a node upgrade forever.</p>
+
+<aside class="note gotcha">
+<p class="note-t">Gotcha: replicas in Git fights the HPA</p>
+<p>If the Deployment manifest in Git sets <code>replicas: 3</code> and an HPA has scaled it to 14, every GitOps sync or <code>kubectl apply</code> resets it to 3 and the HPA scales back up a minute later. Under load that is a capacity cliff on every deploy. Omit <code>replicas</code> from any Deployment an HPA manages; on first creation it defaults to 1 and the HPA raises it to <code>minReplicas</code> on its next sync.</p>
+</aside>
+
+<aside class="note lab">
+<p class="note-t">Try it: audit the lab for readiness gaps</p>
+<p>Deploy the Tidewater services into the <code>tidewater</code> namespace of your kind cluster <code>codex</code>, then run this audit. It prints one row per container and flags missing requests, missing readiness probes and unpinned images.</p>
+<pre class="term"><code>$ kubectl get deploy -n tidewater -o json | jq -r '
+    .items[] | .metadata.name as $d | .spec.template.spec.containers[] |
+    [$d, .name,
+     (if .resources.requests.cpu    then "ok" else "MISSING" end),
+     (if .resources.requests.memory then "ok" else "MISSING" end),
+     (if .readinessProbe            then "ok" else "MISSING" end),
+     (if (.image | test(":latest$") or (contains(":") | not)) then "UNPINNED" else "ok" end)
+    ] | @tsv' | column -t
+catalog       catalog       MISSING  MISSING  MISSING  ok
+checkout      checkout      ok       ok       ok       ok
+email-worker  email-worker  ok       ok       MISSING  UNPINNED
+storefront    storefront    ok       ok       ok       ok</code></pre>
+<p>Then check the live rule from <a class="xref" href="#c34-fig-enforcement"></a>: does each PodDisruptionBudget select any Pods? A budget with <code>expectedPods</code> of 0 protects nothing.</p>
+<pre class="term"><code>$ kubectl get pdb -n tidewater -o json | jq -r '.items[] |
+    [.metadata.name, .status.expectedPods, .status.disruptionsAllowed] | @tsv'
+catalog    0   0
+checkout   3   1</code></pre>
+<p>Fix each gap in the manifests, re-apply and re-run both commands until every row is clean. A queue worker such as <code>email-worker</code> serves no traffic, so "MISSING" for its readiness probe can be a recorded exception rather than a bug.</p>
+</aside>

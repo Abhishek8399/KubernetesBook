@@ -1,0 +1,112 @@
+<h2 id="c12-ip-planning">IP address planning</h2>
+
+<p>Running out of addresses is one of the few Kubernetes failures you cannot fix with a rollout. The repair is usually a new subnet, a node pool migration or a new cluster. Planning takes an hour with a spreadsheet, and it is the networking decision most worth getting right on day one.</p>
+
+<h3 id="c12-three-ranges">The three ranges</h3>
+
+<p>Every cluster has three address ranges, and each has different rules:</p>
+
+<dl class="kv">
+  <dt>Node subnet</dt><dd>Real addresses in the VNet or data-centre network, one per node, plus one per Pod in VPC-native modes. Azure reserves 5 addresses in every subnet (the first four and the last).</dd>
+  <dt>Pod CIDR</dt><dd>Also called the cluster CIDR. The source of Pod addresses in overlay and routed modes, carved into per-node blocks.</dd>
+  <dt>Service CIDR</dt><dd>The virtual IPs for Services (<a class="xref" href="#ch-13">Chapter 13</a>). The first address goes to the <code>kubernetes</code> Service for the API server, and the cluster DNS Service conventionally takes the tenth.</dd>
+</dl>
+
+<div class="tbl-wrap">
+<table>
+<thead><tr><th>Default</th><th>kubeadm</th><th>kind</th><th>AKS (Azure CNI Overlay)</th></tr></thead>
+<tbody>
+<tr><td>Pod CIDR</td><td>None; you choose (<code>--pod-network-cidr</code>)</td><td><code>10.244.0.0/16</code></td><td><code>10.244.0.0/16</code></td></tr>
+<tr><td>Service CIDR</td><td><code>10.96.0.0/12</code></td><td><code>10.96.0.0/16</code></td><td><code>10.0.0.0/16</code></td></tr>
+<tr><td>DNS Service IP</td><td><code>10.96.0.10</code></td><td><code>10.96.0.10</code></td><td><code>10.0.0.10</code></td></tr>
+<tr><td>Pod block per node</td><td><code>/24</code></td><td><code>/24</code></td><td><code>/24</code>, fixed</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>The overlap rules are strict. The Pod and Service ranges must not overlap each other, any node subnet, any peered VNet, any on-premises range reachable over VPN or ExpressRoute (Azure's private circuit to on-premises), or any other cluster you might later connect without NAT. Service addresses never appear on the wire as destinations, because the node rewrites them first, but that is exactly the danger: a Pod sending to an on-premises server whose address falls inside the Service range has its packet captured on the node and never sent. Defaults are dangerous here. <code>10.0.0.0/16</code> as a Service range collides with the many corporate networks that use <code>10.0.0.0/8</code>.</p>
+
+<aside class="note gotcha">
+<p class="note-t">Gotcha: the Pod CIDR that swallowed a data centre</p>
+<p>If the Pod CIDR overlaps an external network, Pods cannot reach hosts in that network: the node routes the traffic into the Pod network instead. A cluster built with the default <code>10.244.0.0/16</code> could not reach an on-premises database at <code>10.244.18.7</code>, while VMs in the same VNet could. Nothing logged an error; connections just timed out. Check every range against the organisation's IP plan before the cluster exists. AKS also rejects a few reserved ranges outright, including <code>169.254.0.0/16</code>, <code>172.30.0.0/16</code>, <code>172.31.0.0/16</code> and <code>192.0.2.0/24</code>.</p>
+</aside>
+
+<h3 id="c12-node-math">Per-node blocks and the 110-Pod default</h3>
+
+<p>When Kubernetes allocates per-node blocks, the cluster CIDR and block size fix the maximum node count: 2<sup>(block mask − cluster mask)</sup>. A <code>/16</code> with <code>/24</code> blocks gives 256 nodes; a <code>/20</code> with <code>/24</code> blocks gives only 16. When the blocks run out, the next node gets no range, kube-controller-manager records a <code>CIDRNotAvailable</code> event on it, and no Pod can start there.</p>
+
+<p>A <code>/24</code> holds 254 usable addresses, yet the kubelet's default <code>maxPods</code> is 110. The gap is deliberate. It leaves room for addresses released by deleted Pods to rest before reuse, so a stale connection or cache entry never reaches the wrong Pod, and it absorbs churn during rollouts.</p>
+
+<h3 id="c12-azure-math">Exhaustion maths for Azure CNI</h3>
+
+<p>Each address mode has its own formula. Plan with the <em>maximum</em> node count (the autoscaler's ceiling, not today's count) plus the surge nodes that upgrades add.</p>
+
+<ul>
+  <li><strong>Node Subnet:</strong> addresses = (max nodes + surge nodes) × (maxPods + 1) + 5. For a pool that can grow to 40 nodes with 4 surge nodes and the default 30 Pods per node: 44 × 31 + 5 = 1,369 addresses, so a <code>/21</code> (2,048). Raise maxPods to 110 and it becomes 44 × 111 + 5 = 4,889, a <code>/19</code> (8,192).</li>
+  <li><strong>Pod Subnet, dynamic allocation:</strong> the node subnet needs (max nodes + surge) + 5. The pod subnet needs the peak Pod count plus up to 16 free addresses per node, because each node holds a batch in reserve.</li>
+  <li><strong>Overlay:</strong> the node subnet needs (max nodes + surge) + 5; 44 nodes fit in a <code>/26</code>. The Pod CIDR needs one <code>/24</code> per node, so a <code>/14</code> covers 1,024 nodes without touching the VNet.</li>
+</ul>
+
+<p>Here is Tidewater's production plan. The organisation uses <code>10.0.0.0/12</code> on premises and <code>10.40.0.0/13</code> for Azure, so the Pod and Service ranges sit well outside both:</p>
+
+<div class="tbl-wrap">
+<table>
+<thead><tr><th>Range</th><th>Value</th><th>Capacity</th><th>Why</th></tr></thead>
+<tbody>
+<tr><td>Spoke VNet</td><td><code>10.42.0.0/16</code></td><td>65,536</td><td>Inside the Azure allocation, peered to the hub</td></tr>
+<tr><td>System pool subnet</td><td><code>10.42.0.0/24</code></td><td>251 usable</td><td>3 to 6 nodes, room for surge</td></tr>
+<tr><td>User pool subnet</td><td><code>10.42.4.0/22</code></td><td>1,019 usable</td><td>Overlay needs one address per node; years of growth</td></tr>
+<tr><td>Pod CIDR</td><td><code>100.64.0.0/14</code></td><td>1,024 node blocks</td><td>Shared address space (RFC 6598), unused elsewhere at Tidewater</td></tr>
+<tr><td>Service CIDR</td><td><code>172.20.0.0/16</code></td><td>65,536 Services</td><td>Clear of <code>10.0.0.0/8</code> and AKS's reserved ranges</td></tr>
+<tr><td>DNS Service IP</td><td><code>172.20.0.10</code></td><td></td><td>Convention</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Two escape hatches exist if you still run short. On Linux-only Overlay clusters, AKS can expand the Pod CIDR to a larger range that contains the original. And since <span class="ver">v1.33+</span> the Service range can be extended in any cluster by adding a <code>ServiceCIDR</code> object:</p>
+
+<pre class="code" data-lang="yaml" data-title="servicecidr-extra.yaml"><code>apiVersion: networking.k8s.io/v1
+kind: ServiceCIDR
+metadata:
+  name: tidewater-extra
+spec:
+  cidrs:
+    - 172.21.0.0/16          # new Services can get addresses here once the first range fills</code></pre>
+
+<div class="incident" id="c12-incident-subnet">
+  <div class="inc-head"><p class="inc-title">The upgrade that ran out of addresses</p><p class="inc-tag">Incident file</p></div>
+  <dl>
+    <dt>Symptom</dt><dd><p>A year before the plan above, <code>aks-tidewater-prod-weu</code> ran Azure CNI Node Subnet. A routine upgrade from 1.35 to 1.36 failed within two minutes with <code>SubnetIsFull</code>: <code>Subnet aks-user with address prefix 10.42.4.0/23 does not have enough capacity for 31 IP addresses.</code> An hour later a flash sale began. The Cluster Autoscaler tried to add nodes for <code>Pending</code> <code>checkout</code> Pods and failed with the same error, and checkout p99 latency doubled.</p></dd>
+    <dt>Investigation</dt><dd><p>The on-call engineer counted addresses in use. A <code>/23</code> has 512 addresses, 507 usable after Azure's reservation:</p>
+<pre class="term"><code>$ az network vnet subnet show -g rg-tidewater-net --vnet-name vnet-tidewater-weu -n aks-user --query "{prefix:addressPrefix, used:length(ipConfigurations)}" -o json
+{
+  "prefix": "10.42.4.0/23",
+  "used": 500
+}</code></pre>
+<p>The pool had autoscaled to 16 nodes. At 31 addresses each that is 496, plus 4 internal load balancer frontends: 500 used, 7 free. The upgrade's 33% max surge wanted 6 extra nodes (186 addresses); the autoscaler wanted 31 per node. Meanwhile <code>kubectl get pods -A -o wide</code> showed an average of 9 Pods per node: more than 70% of the reserved addresses were idle.</p></dd>
+    <dt class="rc">Root cause</dt><dd><p>Node Subnet reserves maxPods + 1 addresses per node at creation, used or not. The subnet was sized for 12 nodes; the autoscaler maximum was later raised to 20 without recomputing, and nobody counted surge nodes.</p></dd>
+    <dt class="fix">Fix</dt><dd><p>The team added a new user node pool on a fresh <code>/21</code> subnet (<code>az aks nodepool add ... --vnet-subnet-id</code>), cordoned and drained the old pool, deleted it, and then finished the upgrade. Two weeks later, in a maintenance window, they migrated the cluster to Azure CNI Overlay with <code>az aks update --network-plugin-mode overlay --pod-cidr 100.64.0.0/14</code>, which reimaged every node.</p></dd>
+    <dt>Prevention</dt><dd><p>The address formula, with autoscaler maximum and surge, became part of every cluster design review. An Azure Monitor alert fires at 80% subnet utilisation. On Overlay, the node subnet now needs one address per node, so the same <code>/22</code> covers several hundred nodes.</p></dd>
+  </dl>
+</div>
+
+<h3 id="c12-dual-stack">Dual-stack IPv4/IPv6</h3>
+
+<p>In a <dfn>dual-stack</dfn> cluster every Pod gets one IPv4 and one IPv6 address. It has been stable since v1.23. It needs three things: a plugin that supports it, two ranges for Pods and Services (<code>--cluster-cidr</code> and <code>--service-cluster-ip-range</code> each take an IPv4 and an IPv6 CIDR, separated by a comma), and nodes with routable addresses in both families. Per-node blocks default to <code>/24</code> for IPv4 and <code>/64</code> for IPv6, and the Pod and Node objects grow plural fields:</p>
+
+<pre class="term"><code>$ kubectl -n tidewater get pod checkout-6c9b7d5f4-7d9fq -o jsonpath='{.status.podIPs}'
+[{"ip":"10.244.1.4"},{"ip":"fd00:10:244:1::4"}]
+$ kubectl get node codex-worker -o jsonpath='{.spec.podCIDRs}'
+["10.244.1.0/24","fd00:10:244:1::/64"]</code></pre>
+
+<p>Services stay single-stack by default even in a dual-stack cluster. A Service asks for both families with <code>ipFamilyPolicy: PreferDualStack</code> or <code>RequireDualStack</code>, and existing Services do not change when a cluster gains IPv6 (<a class="xref" href="#ch-13">Chapter 13</a>). Applications must cooperate too: a server that listens only on <code>0.0.0.0</code> accepts IPv4 alone, while one that listens on <code>[::]</code> usually accepts both. On AKS, dual-stack works with Azure CNI Overlay and with the Cilium dataplane; nodes take both address families from the VNet, Pods take them from separate ranges, and egress is translated to the node's address of the same family.</p>
+
+<pre class="code" data-lang="yaml" data-title="kind-dual-stack.yaml"><code>kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+name: codex-dual
+networking:
+  ipFamily: dual               # every Pod and node gets IPv4 and IPv6
+nodes:
+  - role: control-plane
+  - role: worker
+  - role: worker</code></pre>

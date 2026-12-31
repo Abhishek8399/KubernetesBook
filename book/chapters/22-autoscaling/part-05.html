@@ -1,0 +1,187 @@
+<h2 id="c22-cluster-autoscaler">Cluster Autoscaler</h2>
+
+<p>The Cluster Autoscaler answers two questions over and over. Are there Pods that cannot be scheduled, and would a new node fix that? Is there a node whose Pods could all run somewhere else, so it can be removed? It never measures CPU usage, network or anything else. It reasons only about Pods, their requests and their scheduling constraints.</p>
+
+<p>The CA works on <dfn>node groups</dfn>: sets of identical nodes that one cloud object manages and that can be resized by changing a single number. On AKS a node group is a node pool backed by a Virtual Machine Scale Set (VMSS); on EKS, an Auto Scaling group behind a managed node group; on GKE, a managed instance group behind a node pool. Each group has a minimum and maximum size, and the CA never goes outside them.</p>
+
+<h3 id="c22-ca-scale-up">Scale-up: simulation, not measurement</h3>
+
+<p>Every 10 seconds (<code>scan-interval</code>), the CA lists Pods whose <code>PodScheduled</code> condition is <code>False</code> with reason <code>Unschedulable</code>, the state the scheduler sets after a failed attempt (<a class="xref" href="#ch-11">Chapter 11</a>). Pods with a priority below <code>-10</code> (<code>expendable-pods-priority-cutoff</code>) are treated as expendable and never trigger a scale-up.</p>
+
+<p>For each node group, the CA builds a <em>template node</em>: an in-memory picture of what a new node from that group would look like, with its allocatable CPU and memory, labels, taints, zone, and the DaemonSet Pods that would land on it. Then it runs the scheduler's own filter plugins against the template. If the Pending Pods would fit, the group is an option. If no group fits, perhaps because a Pod asks for 64 GiB and the largest VM has 32, nothing happens except an event explaining why.</p>
+
+<p>When several groups fit, an <dfn>expander</dfn> chooses one:</p>
+
+<div class="tbl-wrap">
+<table>
+<thead><tr><th>Expander</th><th>Chooses the group that</th><th>When to use it</th></tr></thead>
+<tbody>
+<tr><td><code>least-waste</code></td><td>Leaves the least idle CPU and memory after the Pods are placed. Upstream default.</td><td>General purpose; good for cost</td></tr>
+<tr><td><code>random</code></td><td>Is picked at random. AKS default.</td><td>Groups that are truly interchangeable</td></tr>
+<tr><td><code>most-pods</code></td><td>Schedules the most Pending Pods</td><td>Bursty batch work</td></tr>
+<tr><td><code>least-nodes</code></td><td>Needs the fewest new nodes</td><td>Large Pods; fewer, bigger machines</td></tr>
+<tr><td><code>priority</code></td><td>Has the highest priority in a ConfigMap you write, <code>cluster-autoscaler-priority-expander</code></td><td>"Spot first, on-demand as fallback"</td></tr>
+<tr><td><code>price</code></td><td>Is cheapest, on clouds that support it</td><td>Cost-driven fleets on supported providers</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>The CA estimates how many nodes the Pending Pods need, raises the group's target size, and waits. If a node does not register within <code>max-node-provision-time</code> (15 minutes), or the cloud refuses with a capacity or quota error, the CA backs off from that group for a while and tries the next option. On the Pods it leaves events you can read:</p>
+
+<pre class="term"><code>$ kubectl get events -n tidewater --field-selector reason=TriggeredScaleUp
+LAST SEEN   TYPE     REASON             OBJECT                         MESSAGE
+41s         Normal   TriggeredScaleUp   pod/checkout-6c9b7d5f4-p8m2x   pod triggered scale-up: [{aks-user-27384910-vmss 6-&gt;8 (max: 20)}]
+$ kubectl get events -n tidewater --field-selector reason=NotTriggerScaleUp
+LAST SEEN   TYPE     REASON              OBJECT                          MESSAGE
+12s         Normal   NotTriggerScaleUp   pod/orders-db-2                 pod didn't trigger scale-up: 1 max node group size reached, 2 node(s) had volume node affinity conflict</code></pre>
+
+<p>The second event is the classic multi-zone storage trap. <code>orders-db-2</code> has a PersistentVolume on an Azure disk in zone 2, and a disk can only attach to a node in its own zone (<a class="xref" href="#ch-18">Chapter 18</a>). The CA cannot guarantee that a node pool spanning three zones adds its new node in zone 2. The fix, recommended by all three clouds, is one node group per zone for zonal stateful workloads, with <code>balance-similar-node-groups</code> enabled so the CA keeps the zonal groups the same size.</p>
+
+<h3 id="c22-ca-scale-down">Scale-down: everything must be true at once</h3>
+
+<p>Removing a node is riskier than adding one, so the CA checks a chain of conditions. All must hold:</p>
+
+<ol>
+  <li><strong>Low utilization.</strong> The sum of the requests of the Pods on the node, divided by its allocatable capacity, is below <code>scale-down-utilization-threshold</code> (0.5) for both CPU and memory. The larger of the two ratios counts. DaemonSet Pods are included by default.</li>
+  <li><strong>Every Pod can move.</strong> The CA simulates rescheduling each Pod onto the other nodes, with all scheduling constraints. One Pod that has nowhere else to go keeps the node.</li>
+  <li><strong>It stays that way.</strong> The node must be unneeded for <code>scale-down-unneeded-time</code> (10 minutes). Scale-down also pauses for <code>scale-down-delay-after-add</code> (10 minutes) after any scale-up, and for 3 minutes after a failed scale-down.</li>
+</ol>
+
+<p>Then the CA taints the node with <code>ToBeDeletedByClusterAutoscaler</code> so nothing new lands there, evicts its Pods through the Eviction API (which honours PDBs), waits up to <code>max-graceful-termination-sec</code> (600 seconds) for them to terminate, and deletes the virtual machine. Completely empty nodes skip the drain and are removed in bulk. <a class="xref" href="#c22-fig-ca-loop"></a> puts both loops side by side.</p>
+
+<figure class="fig" id="c22-fig-ca-loop">
+<div class="fig-frame">
+<svg viewBox="0 0 960 464" role="img" aria-label="Left: Cluster Autoscaler scale-up in five steps, from an unschedulable Pod through simulation on template nodes, expander choice and raising the node group size, to the node joining and the Pod binding. Right: scale-down in five steps, from finding low-utilization nodes through checking that every Pod can move, waiting ten minutes, tainting and draining, to deleting the virtual machine.">
+  <rect class="d-soft" x="24" y="24" width="440" height="424" rx="10"/>
+  <rect class="d-soft" x="496" y="24" width="440" height="424" rx="10"/>
+  <text class="t-h" x="48" y="58">Scale-up, every 10 s</text>
+  <text class="t-h" x="520" y="58">Scale-down, every 10 s</text>
+
+  <!-- left column -->
+  <rect class="d-bad" x="48" y="80" width="392" height="52" rx="8"/>
+  <g class="d-step bad"><circle cx="72" cy="106" r="10"/><text x="72" y="110">1</text></g>
+  <text class="t-b" x="96" y="102">Pod is unschedulable</text>
+  <text class="t-sm" x="96" y="120">PodScheduled=False, reason Unschedulable</text>
+
+  <rect class="d-cp" x="48" y="152" width="392" height="52" rx="8"/>
+  <g class="d-step"><circle cx="72" cy="178" r="10"/><text x="72" y="182">2</text></g>
+  <text class="t-b" x="96" y="174">Simulate each node group</text>
+  <text class="t-sm" x="96" y="192">scheduler filters on a template node</text>
+
+  <rect class="d-cp" x="48" y="224" width="392" height="52" rx="8"/>
+  <g class="d-step"><circle cx="72" cy="250" r="10"/><text x="72" y="254">3</text></g>
+  <text class="t-b" x="96" y="246">Expander picks a group</text>
+  <text class="t-sm" x="96" y="264">least-waste upstream, random on AKS</text>
+
+  <rect class="d-box" x="48" y="296" width="392" height="52" rx="8"/>
+  <g class="d-step"><circle cx="72" cy="322" r="10"/><text x="72" y="326">4</text></g>
+  <text class="t-b" x="96" y="318">Raise the group's size</text>
+  <text class="t-sm" x="96" y="336">VMSS capacity 6 → 8, never above max</text>
+
+  <rect class="d-pod" x="48" y="368" width="392" height="52" rx="8"/>
+  <g class="d-step"><circle cx="72" cy="394" r="10"/><text x="72" y="398">5</text></g>
+  <text class="t-b" x="96" y="390">Node joins, Pod binds</text>
+  <text class="t-sm" x="96" y="408">boot, kubelet, CNI: 1–4 min on AKS</text>
+
+  <line class="d-ln acc" x1="244" y1="132" x2="244" y2="148" marker-end="url(#ah-acc)"/>
+  <line class="d-ln acc" x1="244" y1="204" x2="244" y2="220" marker-end="url(#ah-acc)"/>
+  <line class="d-ln acc" x1="244" y1="276" x2="244" y2="292" marker-end="url(#ah-acc)"/>
+  <line class="d-ln acc" x1="244" y1="348" x2="244" y2="364" marker-end="url(#ah-acc)"/>
+
+  <!-- right column -->
+  <rect class="d-cp" x="520" y="80" width="392" height="52" rx="8"/>
+  <g class="d-step"><circle cx="544" cy="106" r="10"/><text x="544" y="110">1</text></g>
+  <text class="t-b" x="568" y="102">Find low-utilization nodes</text>
+  <text class="t-sm" x="568" y="120">max(CPU, memory) requests ÷ allocatable &lt; 0.5</text>
+
+  <rect class="d-cp" x="520" y="152" width="392" height="52" rx="8"/>
+  <g class="d-step"><circle cx="544" cy="178" r="10"/><text x="544" y="182">2</text></g>
+  <text class="t-b" x="568" y="174">Check every Pod can move</text>
+  <text class="t-sm" x="568" y="192">PDBs, local storage, safe-to-evict, affinity</text>
+
+  <rect class="d-cp" x="520" y="224" width="392" height="52" rx="8"/>
+  <g class="d-step"><circle cx="544" cy="250" r="10"/><text x="544" y="254">3</text></g>
+  <text class="t-b" x="568" y="246">Unneeded for 10 minutes</text>
+  <text class="t-sm" x="568" y="264">scale-down-unneeded-time, reset on change</text>
+
+  <rect class="d-bad" x="520" y="296" width="392" height="52" rx="8"/>
+  <g class="d-step bad"><circle cx="544" cy="322" r="10"/><text x="544" y="326">4</text></g>
+  <text class="t-b" x="568" y="318">Taint and drain</text>
+  <text class="t-sm" x="568" y="336">ToBeDeletedByClusterAutoscaler, evict via PDBs</text>
+
+  <rect class="d-box" x="520" y="368" width="392" height="52" rx="8"/>
+  <g class="d-step"><circle cx="544" cy="394" r="10"/><text x="544" y="398">5</text></g>
+  <text class="t-b" x="568" y="390">Delete the VM</text>
+  <text class="t-sm" x="568" y="408">group size 8 → 7, never below min</text>
+
+  <line class="d-ln" x1="716" y1="132" x2="716" y2="148" marker-end="url(#ah)"/>
+  <line class="d-ln" x1="716" y1="204" x2="716" y2="220" marker-end="url(#ah)"/>
+  <line class="d-ln" x1="716" y1="276" x2="716" y2="292" marker-end="url(#ah)"/>
+  <line class="d-ln" x1="716" y1="348" x2="716" y2="364" marker-end="url(#ah)"/>
+</svg>
+</div>
+<figcaption>Scale-up is triggered by a scheduling failure and decided by simulation. Scale-down needs low requests, movable Pods and ten quiet minutes, which is why nodes leave far more slowly than they arrive.</figcaption>
+</figure>
+
+<p>Most "the cluster never shrinks" tickets come from one of these blockers:</p>
+
+<div class="tbl-wrap">
+<table>
+<thead><tr><th>Blocker</th><th>Why the CA refuses</th><th>Fix</th></tr></thead>
+<tbody>
+<tr><td>PDB with no disruptions allowed</td><td>Evicting would violate the budget</td><td>Use <code>maxUnavailable: 1</code> instead of <code>minAvailable</code> equal to replicas (<a class="xref" href="#ch-23">Chapter 23</a>)</td></tr>
+<tr><td>Non-DaemonSet Pod in <code>kube-system</code> without a PDB</td><td><code>skip-nodes-with-system-pods</code> is true by default</td><td>Give add-ons such as metrics-server a PDB</td></tr>
+<tr><td>Pod with local storage (<code>hostPath</code>, disk-backed <code>emptyDir</code>)</td><td><code>skip-nodes-with-local-storage</code> is true upstream (false on AKS)</td><td>Annotate the Pod <code>cluster-autoscaler.kubernetes.io/safe-to-evict-local-volumes</code> with the volume names it may lose</td></tr>
+<tr><td>Bare Pod with no controller</td><td>Nothing would recreate it</td><td>Run it under a Deployment or Job</td></tr>
+<tr><td>Pod annotated <code>cluster-autoscaler.kubernetes.io/safe-to-evict: "false"</code></td><td>You told it not to</td><td>Use it only for work that truly cannot be interrupted</td></tr>
+<tr><td>Pod that fits nowhere else</td><td>Affinity, node selector or a zonal volume pins it</td><td>Loosen the constraint, or accept the node</td></tr>
+<tr><td>Node annotated <code>cluster-autoscaler.kubernetes.io/scale-down-disabled: "true"</code></td><td>The node is excluded</td><td>Remove the annotation when no longer needed</td></tr>
+</tbody>
+</table>
+</div>
+
+<aside class="note debug">
+<p class="note-t">Debug it: the node pool never shrinks</p>
+<p><strong>Symptom:</strong> at night the cluster runs 14 nodes at 20% requested, and nothing is removed. <strong>Check:</strong> <code>kubectl get configmap cluster-autoscaler-status -n kube-system -o yaml</code>. The status shows cluster-wide and per-group health and how many nodes are currently unneeded. A cluster-wide <code>Unhealthy</code> status, caused by too many <code>NotReady</code> nodes, pauses all scaling. Then list what lives on a candidate node: <code>kubectl get pods -A --field-selector spec.nodeName=aks-user-27384910-vmss000004 -o wide</code>, and look for the blockers in the table above. Warning events from the CA, <code>kubectl get events -A --field-selector source=cluster-autoscaler,type=Warning</code>, often name the exact Pod. On AKS the CA runs in the managed control plane, so its logs come from the <code>cluster-autoscaler</code> diagnostic log category, not from a Pod.</p>
+</aside>
+
+<aside class="note debug">
+<p class="note-t">Debug it: Pods stay Pending and nothing scales</p>
+<p><strong>Symptom:</strong> Pods have been <code>Pending</code> for minutes and no node is added. <strong>Check:</strong> <code>kubectl describe pod</code> and read the events. No <code>TriggeredScaleUp</code> and a <code>NotTriggerScaleUp</code> event means the CA looked and found no group that helps; its message lists why per group: <code>max node group size reached</code>, a node selector or affinity no group satisfies, a taint the Pod does not tolerate, a volume zone conflict. <code>TriggeredScaleUp</code> with no new node after several minutes points at the cloud: quota exhausted, VM size unavailable in the region or zone, or a subnet out of IP addresses. Check the node group's activity log in the cloud console. No CA events at all means the CA is not running, not enabled on that node pool, or the Pod has a priority below <code>-10</code>.</p>
+</aside>
+
+<h3 id="c22-ca-aks">The AKS cluster autoscaler profile</h3>
+
+<p>On AKS you enable the CA per node pool with <code>--enable-cluster-autoscaler --min-count --max-count</code>. Its tuning lives in one <em>cluster autoscaler profile</em> that applies to every autoscaled node pool in the cluster; you cannot set it per pool. The settings that matter most:</p>
+
+<div class="tbl-wrap">
+<table>
+<thead><tr><th>Setting</th><th>AKS default</th><th>What to change and why</th></tr></thead>
+<tbody>
+<tr><td><code>scan-interval</code></td><td>10 s</td><td>Leave it; shorter adds API load for little gain</td></tr>
+<tr><td><code>scale-down-delay-after-add</code></td><td>10 min</td><td>Keep or raise for bursty traffic, so fresh nodes survive until the next burst</td></tr>
+<tr><td><code>scale-down-unneeded-time</code></td><td>10 min</td><td>Lower (3–5 min) for batch clusters to cut cost; raise for spiky web traffic</td></tr>
+<tr><td><code>scale-down-utilization-threshold</code></td><td>0.5</td><td>Raise to 0.6–0.7 for tighter packing if Pods tolerate more frequent moves</td></tr>
+<tr><td><code>expander</code></td><td><code>random</code></td><td><code>least-waste</code> for cost, <code>priority</code> for spot-first</td></tr>
+<tr><td><code>skip-nodes-with-local-storage</code></td><td><code>false</code></td><td>Note that AKS differs from upstream here: Pods with <code>emptyDir</code> do not block scale-down</td></tr>
+<tr><td><code>balance-similar-node-groups</code></td><td><code>false</code></td><td>Set <code>true</code> with one node pool per zone</td></tr>
+<tr><td><code>max-node-provision-time</code></td><td>15 min</td><td>Lower to fail over faster to another pool when a VM size is out of capacity</td></tr>
+</tbody>
+</table>
+</div>
+
+<pre class="code" data-lang="bash" data-title="aks-autoscaler-profile.sh"><code>az aks update \
+  --resource-group rg-tidewater-prod \
+  --name aks-tidewater-prod-weu \
+  --cluster-autoscaler-profile \
+    expander=least-waste,balance-similar-node-groups=true,scale-down-unneeded-time=5m</code></pre>
+
+<aside class="note cloud">
+<p class="note-t">On AKS, EKS and GKE</p>
+<p>On AKS the CA is a managed component in the control plane; you configure it through the profile above and read its status from the <code>cluster-autoscaler-status</code> ConfigMap. On EKS you run the open-source CA yourself as a Deployment with IAM permissions to resize Auto Scaling groups, though most EKS users now choose Karpenter instead. GKE runs the CA for you and offers two autoscaling profiles: <code>balanced</code> and <code>optimize-utilization</code>, the latter scaling down more aggressively.</p>
+</aside>
+
+<aside class="note prod">
+<p class="note-t">In production</p>
+<p>Run system add-ons on a small dedicated system node pool with a fixed size, and let only user pools autoscale. Give every Deployment with more than one replica a PDB that allows at least one disruption. Set each pool's <code>max-count</code> from your subscription's vCPU quota and subnet size, not from hope: a scale-up that hits a quota limit fails in the middle of the incident that needed it.</p>
+</aside>

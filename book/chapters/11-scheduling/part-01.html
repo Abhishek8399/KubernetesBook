@@ -1,0 +1,154 @@
+<p>Every Pod you have created so far ended up on a node without you saying which one. Something chose. That something is the kube-scheduler, and its choices decide whether your checkout service survives a zone outage, whether your cloud bill carries half-empty nodes, and whether a batch job at 2 a.m. can push your payment API off the cluster. <a class="xref" href="#ch-10">Chapter 10</a> gave you the scheduler's most important input, resource requests. This chapter opens the scheduler itself: how it decides, how you steer it, and how to read its complaints when it cannot decide.</p>
+
+<h2 id="c11-decision">How the scheduler makes one decision</h2>
+
+<p>The <dfn>kube-scheduler</dfn> is the control plane component (<a class="xref" href="#ch-03">Chapter 3</a>) with a single job: for every Pod that has no node yet, pick one. It watches the API server for Pods whose <code>spec.nodeName</code> is empty and whose <code>spec.schedulerName</code> matches its own name, which is <code>default-scheduler</code> unless someone configured otherwise. For each such Pod it chooses a node and writes a <dfn>binding</dfn>: a small object posted to the Pod's <code>binding</code> subresource that sets <code>spec.nodeName</code>. That one write is the scheduler's entire output. The kubelet on the chosen node sees a Pod assigned to it and starts the containers.</p>
+
+<aside class="note analogy">
+<p class="note-t">Think of it like this</p>
+<p>The scheduler is the host at a busy restaurant. Parties wait at the door in order of importance. The host knows every table's size and which seats are already promised. For each party the host crosses off tables that cannot work (too small, reserved for staff, the party refuses to sit near the kitchen), picks the best of the rest (a window seat, near friends who are already eating), seats them, and turns to the next party. The host counts the seats each reservation asked for, not how much each diner eats. And once a party sits down, the host never asks it to move, even when a better table frees up.</p>
+</aside>
+
+<h3 id="c11-never">What the scheduler never does</h3>
+
+<p>The analogy carries four facts that explain most scheduling surprises.</p>
+
+<ul>
+<li><strong>It does not run anything.</strong> It writes <code>spec.nodeName</code> and moves on. Pulling images and starting containers is the kubelet's job, so a Pod can be bound successfully and still never start.</li>
+<li><strong>It does not look at real usage.</strong> It adds up the <em>requests</em> of the Pods already on a node and compares them with the node's allocatable capacity (<a class="xref" href="#ch-10">Chapter 10</a>). A node burning 95% of its CPU on Pods that requested little looks nearly empty to the scheduler.</li>
+<li><strong>It does not move running Pods.</strong> A placement lasts for the Pod's lifetime. When nodes are added, labels change or load shifts, running Pods stay where they are. The suffix <code>IgnoredDuringExecution</code> on the affinity fields you will meet later says exactly this. Rebalancing needs something that deletes Pods so their controllers create new ones, which the scheduler then places fresh; <a class="xref" href="#c11-descheduler"></a> covers that tool.</li>
+<li><strong>It is not the last word.</strong> The kubelet runs its own admission checks when a Pod arrives. If they fail (for example because a Pod bypassed the scheduler and the node lacks CPU), the kubelet rejects the Pod with a status such as <code>OutOfcpu</code>.</li>
+</ul>
+
+<h3 id="c11-cache">The scheduler's picture of the cluster</h3>
+
+<p>The scheduler never queries the API server in the middle of a decision. It keeps an in-memory cache fed by informers (<a class="xref" href="#ch-03">Chapter 3</a>) on Nodes, Pods, PersistentVolumes, PersistentVolumeClaims, StorageClasses, CSINodes, DRA ResourceSlices and a few other kinds. At the start of each attempt it takes a <dfn>snapshot</dfn> of that cache. For every node the snapshot holds the allocatable resources, the summed requests of the Pods on it, the host ports in use, the container images present and the Pods that carry affinity rules. Every check in that attempt reads the same snapshot, so the decision is consistent even while the cluster changes underneath.</p>
+
+<p>Only one scheduler instance works at a time. A highly available control plane runs two or three copies, but they compete for the Lease <code>kube-system/kube-scheduler</code> and only the leader schedules; the others wait to take over. Throughput therefore comes from speed, not from parallel instances, and the design choices below all serve speed.</p>
+
+<h3 id="c11-cycles">Two cycles: decide, then commit</h3>
+
+<p>Each scheduling attempt splits in two. The <dfn>scheduling cycle</dfn> chooses a node. It handles one Pod at a time, strictly in sequence, because every decision changes the picture for the next Pod. The <dfn>binding cycle</dfn> makes the choice real: it does any slow preparation, such as binding a PersistentVolume, then writes the binding to the API server. Binding cycles run concurrently in the background, so a slow volume operation for one Pod does not stall the placement of the next hundred.</p>
+
+<p>The trick that makes this safe is the <dfn>assumed Pod</dfn>. The moment the scheduling cycle picks a node, the scheduler records the Pod as running there in its own cache, before the API server has heard anything. The next Pod's cycle already sees those CPU and memory requests as taken. If the binding later fails, the scheduler drops the assumption, frees the resources in its cache and puts the Pod back in the queue. This is optimistic concurrency: assume success, repair on failure.</p>
+
+<p>Inside both cycles the real work is done by <dfn>plugins</dfn>, small pieces of code compiled into the scheduler and attached to named <dfn>extension points</dfn>. This design is called the <dfn>scheduling framework</dfn>. Every behaviour in this chapter, from taints to preemption, is a plugin at one or more of these points. <a class="xref" href="#c11-fig-framework"></a> shows the path a Pod takes through them.</p>
+
+<figure class="fig" id="c11-fig-framework">
+<div class="fig-frame">
+<svg viewBox="0 0 960 470" role="img" aria-label="A Pod leaves the queue, passes PreFilter, Filter, Score, Reserve and Permit in the serial scheduling cycle, then PreBind, Bind and PostBind in the background binding cycle, which writes the binding to the API server. If no node passes Filter, PostFilter tries preemption and the Pod returns to the queue.">
+  <rect class="d-zone" x="176" y="16" width="768" height="236" rx="10"/>
+  <text class="t-cap" x="192" y="40">Scheduling cycle: one Pod at a time, in order</text>
+  <rect class="d-zone" x="176" y="284" width="768" height="170" rx="10"/>
+  <text class="t-cap" x="192" y="308">Binding cycle: in the background, many at once</text>
+
+  <rect class="d-box" x="16" y="56" width="128" height="80" rx="8"/>
+  <text class="t-b t-mid" x="80" y="86">Queue</text>
+  <text class="t-sm t-mid" x="80" y="106">pops highest</text>
+  <text class="t-sm t-mid" x="80" y="122">priority first</text>
+
+  <rect class="d-cp" x="200" y="64" width="120" height="64" rx="8"/>
+  <text class="t-b t-mid" x="260" y="92">PreFilter</text>
+  <text class="t-sm t-mid" x="260" y="110">precompute</text>
+  <rect class="d-cp" x="344" y="64" width="120" height="64" rx="8"/>
+  <text class="t-b t-mid" x="404" y="92">Filter</text>
+  <text class="t-sm t-mid" x="404" y="110">12 → 5 nodes</text>
+  <rect class="d-cp" x="488" y="64" width="152" height="64" rx="8"/>
+  <text class="t-b t-mid" x="564" y="92">Score</text>
+  <text class="t-sm t-mid" x="564" y="110">weighted sum</text>
+  <rect class="d-cp" x="664" y="64" width="120" height="64" rx="8"/>
+  <text class="t-b t-mid" x="724" y="92">Reserve</text>
+  <text class="t-sm t-mid" x="724" y="110">assume Pod</text>
+  <rect class="d-cp" x="808" y="64" width="120" height="64" rx="8"/>
+  <text class="t-b t-mid" x="868" y="92">Permit</text>
+  <text class="t-sm t-mid" x="868" y="110">allow or wait</text>
+
+  <line class="d-ln acc" x1="144" y1="96" x2="196" y2="96" marker-end="url(#ah-acc)"/>
+  <line class="d-ln acc" x1="320" y1="96" x2="340" y2="96" marker-end="url(#ah-acc)"/>
+  <line class="d-ln acc" x1="464" y1="96" x2="484" y2="96" marker-end="url(#ah-acc)"/>
+  <line class="d-ln acc" x1="640" y1="96" x2="660" y2="96" marker-end="url(#ah-acc)"/>
+  <line class="d-ln acc" x1="784" y1="96" x2="804" y2="96" marker-end="url(#ah-acc)"/>
+
+  <rect class="d-bad" x="344" y="168" width="120" height="56" rx="8"/>
+  <text class="t-b t-mid" x="404" y="192">PostFilter</text>
+  <text class="t-sm t-mid" x="404" y="210">preemption</text>
+  <line class="d-ln bad" x1="404" y1="128" x2="404" y2="164" marker-end="url(#ah-bad)"/>
+  <text class="t-sm t-bad" x="414" y="152">none fit</text>
+  <path class="d-ln bad dash" d="M344 196 H80 V140" marker-end="url(#ah-bad)"/>
+  <text class="t-sm t-bad t-mid" x="212" y="216">back to the queue</text>
+
+  <line class="d-ln acc" x1="868" y1="128" x2="868" y2="332" marker-end="url(#ah-acc)"/>
+  <text class="t-sm" x="878" y="200">approved</text>
+  <text class="t-sm t-sig t-end" x="856" y="273">next Pod's cycle starts now</text>
+
+  <rect class="d-cp" x="808" y="336" width="120" height="64" rx="8"/>
+  <text class="t-b t-mid" x="868" y="364">PreBind</text>
+  <text class="t-sm t-mid" x="868" y="382">bind volumes</text>
+  <rect class="d-cp" x="664" y="336" width="120" height="64" rx="8"/>
+  <text class="t-b t-mid" x="724" y="364">Bind</text>
+  <text class="t-sm t-mid" x="724" y="382">write binding</text>
+  <rect class="d-box" x="520" y="336" width="120" height="64" rx="8"/>
+  <text class="t-b t-mid" x="580" y="364">PostBind</text>
+  <text class="t-sm t-mid" x="580" y="382">notify plugins</text>
+  <line class="d-ln acc" x1="808" y1="368" x2="788" y2="368" marker-end="url(#ah-acc)"/>
+  <line class="d-ln" x1="664" y1="368" x2="644" y2="368" marker-end="url(#ah)"/>
+
+  <rect class="d-cp" x="200" y="336" width="160" height="64" rx="8"/>
+  <text class="t-b t-mid" x="280" y="364">kube-apiserver</text>
+  <text class="t-sm t-mid" x="280" y="382">spec.nodeName set</text>
+  <path class="d-ln acc" d="M724 400 V432 H280 V404" marker-end="url(#ah-acc)"/>
+  <text class="t-sm t-mid" x="440" y="424">POST binding</text>
+</svg>
+</div>
+<figcaption>The scheduling cycle decides for one Pod at a time and records the decision in its own cache at Reserve. The slow work of binding then runs in the background while the next Pod's cycle begins. A Pod that fits nowhere goes to PostFilter, which may preempt other Pods, and then back to the queue.</figcaption>
+</figure>
+
+<p>The extension points, in the order a Pod meets them:</p>
+
+<div class="tbl-wrap">
+<table>
+<thead><tr><th>Extension point</th><th>When</th><th>What a plugin can do there</th><th>Default plugins using it (examples)</th></tr></thead>
+<tbody>
+<tr><td><code>PreEnqueue</code></td><td>Before the active queue</td><td>Keep a Pod out of scheduling until a condition holds</td><td><code>SchedulingGates</code></td></tr>
+<tr><td><code>QueueSort</code></td><td>Queue</td><td>Order the pending Pods; exactly one plugin allowed</td><td><code>PrioritySort</code></td></tr>
+<tr><td><code>PreFilter</code></td><td>Scheduling cycle</td><td>Compute per-Pod state once; reject early; narrow the node list</td><td><code>NodeResourcesFit</code>, <code>PodTopologySpread</code>, <code>InterPodAffinity</code>, <code>VolumeBinding</code></td></tr>
+<tr><td><code>Filter</code></td><td>Scheduling cycle</td><td>Answer yes or no for one node; runs in parallel across nodes</td><td><code>TaintToleration</code>, <code>NodeAffinity</code>, <code>NodeResourcesFit</code>, <code>PodTopologySpread</code></td></tr>
+<tr><td><code>PostFilter</code></td><td>Only if no node passed</td><td>Try to make a node feasible</td><td><code>DefaultPreemption</code></td></tr>
+<tr><td><code>PreScore</code></td><td>Scheduling cycle</td><td>Compute shared state for scoring</td><td><code>PodTopologySpread</code>, <code>InterPodAffinity</code>, <code>TaintToleration</code></td></tr>
+<tr><td><code>Score</code> and <code>NormalizeScore</code></td><td>Scheduling cycle</td><td>Rate each feasible node, then rescale to 0–100 before weights apply</td><td><code>NodeResourcesFit</code>, <code>ImageLocality</code>, <code>NodeAffinity</code></td></tr>
+<tr><td><code>Reserve</code> / <code>Unreserve</code></td><td>End of scheduling cycle</td><td>Claim node-local resources in plugin state; undo on any later failure</td><td><code>VolumeBinding</code>, <code>DynamicResources</code></td></tr>
+<tr><td><code>Permit</code></td><td>End of scheduling cycle</td><td>Approve, deny, or hold the Pod waiting (with a timeout)</td><td>None by default; used by gang-scheduling plugins</td></tr>
+<tr><td><code>PreBind</code></td><td>Binding cycle</td><td>Finish work that must precede binding</td><td><code>VolumeBinding</code></td></tr>
+<tr><td><code>Bind</code></td><td>Binding cycle</td><td>Write the binding; the first plugin that handles it wins</td><td><code>DefaultBinder</code></td></tr>
+<tr><td><code>PostBind</code></td><td>After success</td><td>Informational cleanup</td><td>None by default</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Follow one Tidewater Pod through it. The <code>checkout</code> Deployment in <code>tidewater-prod</code> scales up, and the ReplicaSet controller creates <code>checkout-6c9b7d5f4-k2x8p</code> with no node. The production cluster <code>aks-tidewater-prod-weu</code> has twelve nodes: three in the system pool, three in a memory-optimized pool reserved for <code>payments</code>, and six in the general user pool.</p>
+
+<ol class="steps">
+  <li><strong>Queue.</strong> The Pod enters the scheduling queue. No scheduling gate holds it, so it goes to the active queue, ordered by priority.</li>
+  <li><strong>PreFilter.</strong> Plugins compute what they need once: the Pod's total requests (500m CPU, 512Mi memory), its spread constraints and how many matching <code>checkout</code> Pods each zone already has.</li>
+  <li><strong>Filter.</strong> Sixteen goroutines test nodes in parallel. The system nodes fail <code>TaintToleration</code>, the memory pool fails <code>NodeAffinity</code>, and two general nodes fail <code>NodeResourcesFit</code>. Each node stops at the first plugin that rejects it.</li>
+  <li><strong>Score.</strong> Every score plugin rates the remaining nodes from 0 to 100. The scheduler multiplies each rating by the plugin's weight, adds them up, and takes the highest total, breaking ties at random.</li>
+  <li><strong>Reserve and Permit.</strong> The scheduler assumes the Pod onto the winner, <code>aks-user-27384910-vmss000004</code>, in its cache. No Permit plugin objects, so the scheduling cycle ends and the next Pod starts.</li>
+  <li><strong>Bind.</strong> In the background, <code>DefaultBinder</code> posts the binding. The API server sets <code>spec.nodeName</code>, the scheduler records a <code>Scheduled</code> event, and the kubelet on that node takes over.</li>
+</ol>
+
+<pre class="term"><code>$ kubectl get events -n tidewater-prod --field-selector involvedObject.name=checkout-6c9b7d5f4-k2x8p,reason=Scheduled
+LAST SEEN   TYPE     REASON      OBJECT                         MESSAGE
+14s         Normal   Scheduled   pod/checkout-6c9b7d5f4-k2x8p   Successfully assigned tidewater-prod/checkout-6c9b7d5f4-k2x8p to aks-user-27384910-vmss000004</code></pre>
+
+<p>The <code>Scheduled</code> event comes from <code>default-scheduler</code> and is the last thing the scheduler ever says about this Pod. Every later event (image pull, container start, probe failures) comes from the kubelet.</p>
+
+<aside class="note deep">
+<p class="note-t">Under the hood: how many nodes get checked</p>
+<p>In a large cluster the scheduler does not filter every node for every Pod. It stops filtering once it has found enough feasible nodes and scores only those. The threshold comes from <code>percentageOfNodesToScore</code>. Left at its default of 0, the scheduler computes it as <code>50 − nodes/125</code> percent, with a floor of 5%, and never looks for fewer than 100 feasible nodes. A 100-node cluster is always fully checked; a 1,000-node cluster stops at 42%, or 420 feasible nodes; a 5,000-node cluster stops at 10%, or 500.</p>
+<p>To keep this fair, the scheduler walks nodes round-robin across zones and resumes each new Pod where the previous one stopped, so the same nodes are not always the ones considered. Filtering and scoring fan out over <code>parallelism</code> goroutines (default 16). Lowering the percentage buys throughput at the cost of placement quality; the upstream guidance is to stay above 10% unless throughput truly dominates.</p>
+</aside>
+
+<aside class="note debug">
+<p class="note-t">Debug it: Pending with no events at all</p>
+<p><strong>Symptom:</strong> a Pod sits in <code>Pending</code> for minutes and <code>kubectl describe pod</code> shows no <code>FailedScheduling</code> event, nothing at all. <strong>Check:</strong> <code>kubectl get pod &lt;name&gt; -o jsonpath='{.spec.schedulerName}'</code>. A typo, or a Helm chart that sets a custom scheduler name, means no scheduler claims the Pod and nothing ever reports on it. If the name is <code>default-scheduler</code>, check the scheduler itself: <code>kubectl get lease kube-scheduler -n kube-system</code> shows the current leader and its last renewal; on a self-managed cluster also run <code>kubectl get pods -n kube-system -l component=kube-scheduler</code>. A scheduler that is down produces silence, never an error message.</p>
+</aside>

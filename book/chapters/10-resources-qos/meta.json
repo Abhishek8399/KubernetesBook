@@ -1,0 +1,12 @@
+{
+  "lede": "Two numbers per container decide where it runs, how much CPU it gets when the node is busy, and who dies first when memory runs out. Follow them from your manifest to the Linux kernel, and learn to set them so nothing surprises you at 3 a.m.",
+  "learn": [
+    "Explain what requests and limits control for CPU, memory and ephemeral storage",
+    "Read CFS throttling and OOM kills from cgroup files, metrics and exit codes",
+    "Predict a Pod's QoS class, oom_score_adj and place in the eviction order",
+    "Compute node allocatable and tune node-pressure eviction thresholds",
+    "Enforce sane defaults with LimitRange and ResourceQuota",
+    "Request GPUs through device plugins or Dynamic Resource Allocation, and resize Pods in place",
+    "Right-size workloads from usage data and decide when CPU limits belong"
+  ]
+}

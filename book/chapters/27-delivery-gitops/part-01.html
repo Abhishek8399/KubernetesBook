@@ -1,0 +1,30 @@
+<h2 id="c27-render">Three representations of checkout</h2>
+
+<p>An application team may start with plain YAML. Kustomize applies focused changes to a base, such as a production replica count. Helm renders templates using chart values. A GitOps reconciler compares a declared source with the cluster and tries to converge them. You can use a renderer without a reconciler or combine them. Assign one delivery owner per object.</p>
+
+<pre class="code" data-lang="bash"><code>kubectl kustomize overlays/staging
+helm template checkout ./chart -f values-staging.yaml</code></pre>
+
+<p>These are alternative examples for projects containing those paths. Inspect rendered kinds, namespaces, selectors, security settings and image references. Protect rendered output because some charts include confidential material. A successful render cannot validate an absent CRD or an admission rule.</p>
+
+<h2 id="c27-promote">Build once, promote the same bytes</h2>
+
+<figure class="fig" id="c27-fig-5"><div class="fig-frame"><svg viewBox="0 0 618 108" role="img" aria-label="Keep source revision, image digest and deployed configuration linked."><rect class="d-cp" x="10" y="16" width="176" height="76" rx="10"/><text x="98" y="49" text-anchor="middle" class="t-h">Build</text><text x="98" y="70" text-anchor="middle" class="t-sm">Record digest</text><path class="d-ln" d="M188 54h29" marker-end="url(#ah)"/><rect class="d-store" x="221" y="16" width="176" height="76" rx="10"/><text x="309" y="49" text-anchor="middle" class="t-h">Review</text><text x="309" y="70" text-anchor="middle" class="t-sm">Environment diff</text><path class="d-ln" d="M399 54h29" marker-end="url(#ah)"/><rect class="d-pod" x="432" y="16" width="176" height="76" rx="10"/><text x="520" y="49" text-anchor="middle" class="t-h">Reconcile</text><text x="520" y="70" text-anchor="middle" class="t-sm">Verify workload</text></svg></div><figcaption>Keep source revision, image digest and deployed configuration linked.</figcaption></figure>
+
+<p>Suppose staging tested digest A and the production pipeline rebuilds the same commit into digest B. A changed dependency could now ship untested. Promote A with its signed evidence. Review only intentional environment differences. Restrict what the deployment identity may write and keep credentials outside Git.</p>
+
+<p>Before accepting a change, validate schema, render overlays, check policy and test server dry-run on a representative cluster. During reconciliation distinguish source retrieval, render, API sync and health. A synced Deployment can still be serving a broken business operation.</p>
+
+<h2 id="c27-rollback">Revert the cause, verify the effect</h2>
+
+<p>At 11:00 an operator changes a timeout. At 11:04 it returns to the old value. Compare managed fields, audit records and reconciliation history. If Git owns the field, merge an approved correction there. For an urgent exception, limit any pause to the affected scope, record expiry, reconcile the emergency state back into source and confirm sync resumes.</p>
+
+<p>For a database change, first add compatible fields, release readers that understand both versions, migrate data with checks and only remove old fields after rollback is no longer needed. An image rollback cannot undo lost data.</p>
+
+<aside class="note lab"><p class="note-t">Try it</p><p>Design a release receipt. Include source commit, rendered configuration revision, expected digest, environment, observed workload version, health evidence and recovery owner. Explain how a responder could prove which build served a failed request.</p></aside>
+
+<div class="recap"><p class="note-t">Keep this in mind</p><p>Separate building, rendering, reconciling and accepting the release. Check each boundary.</p></div>
+
+<div class="quiz"><p class="note-t">Check your reasoning</p><details><summary>Why keep pruning under review?</summary><p>Removing a file from desired state can delete a live object. Inspect ownership and retention before approving removals.</p></details></div>
+
+<p class="deeper"><a href="https://opengitops.dev/">Go deeper · Packaging, Delivery and GitOps</a></p>

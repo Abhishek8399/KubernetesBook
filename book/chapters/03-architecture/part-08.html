@@ -1,0 +1,195 @@
+<h2 id="c03-ha">Highly available control planes</h2>
+
+<p>A production control plane must survive the loss of any one machine, and ideally any one availability zone. Three mechanisms make that possible, one per kind of component: etcd keeps a quorum, API servers sit behind a load balancer, and the scheduler and controller managers use leader election.</p>
+
+<figure class="fig" id="c03-fig-ha-topologies">
+<div class="fig-frame">
+<svg viewBox="0 0 960 440" role="img" aria-label="Left: stacked topology, where a load balancer fronts three control plane nodes and each node runs an API server, scheduler and controller manager, and an etcd member. Right: external topology, where three control plane nodes run only API servers, schedulers and controller managers, and every API server connects to a separate three-member etcd cluster.">
+  <!-- left panel -->
+  <rect class="d-soft" x="24" y="24" width="440" height="400" rx="10"/>
+  <text class="t-h" x="44" y="56">Stacked etcd</text>
+  <rect class="d-box" x="36" y="72" width="104" height="40" rx="6"/>
+  <text class="t-b t-mid" x="88" y="97">clients</text>
+  <rect class="d-net" x="180" y="72" width="160" height="40" rx="6"/>
+  <text class="t-b t-mid" x="260" y="97">load balancer</text>
+  <line class="d-ln" x1="140" y1="92" x2="176" y2="92" marker-end="url(#ah)"/>
+  <path class="d-ln" d="M260 112 V136"/>
+  <path class="d-ln" d="M100 136 H388"/>
+  <path class="d-ln" d="M100 136 V168" marker-end="url(#ah)"/>
+  <path class="d-ln" d="M244 136 V168" marker-end="url(#ah)"/>
+  <path class="d-ln" d="M388 136 V168" marker-end="url(#ah)"/>
+
+  <rect class="d-zone" x="36" y="152" width="128" height="160" rx="10"/>
+  <rect class="d-cp" x="48" y="172" width="104" height="32" rx="6"/>
+  <text class="t-sm t-mid" x="100" y="192">apiserver</text>
+  <rect class="d-cp" x="48" y="212" width="104" height="32" rx="6"/>
+  <text class="t-sm t-mid" x="100" y="232">sched, cm</text>
+  <rect class="d-store" x="48" y="252" width="104" height="32" rx="6"/>
+  <text class="t-sm t-mid" x="100" y="272">etcd</text>
+  <text class="t-xs t-mono t-mid" x="100" y="302">cp-1</text>
+
+  <rect class="d-zone" x="180" y="152" width="128" height="160" rx="10"/>
+  <rect class="d-cp" x="192" y="172" width="104" height="32" rx="6"/>
+  <text class="t-sm t-mid" x="244" y="192">apiserver</text>
+  <rect class="d-soft" x="192" y="212" width="104" height="32" rx="6"/>
+  <text class="t-sm t-mid" x="244" y="232">sched, cm</text>
+  <rect class="d-store" x="192" y="252" width="104" height="32" rx="6"/>
+  <text class="t-sm t-mid" x="244" y="272">etcd</text>
+  <text class="t-xs t-mono t-mid" x="244" y="302">cp-2</text>
+
+  <rect class="d-zone" x="324" y="152" width="128" height="160" rx="10"/>
+  <rect class="d-cp" x="336" y="172" width="104" height="32" rx="6"/>
+  <text class="t-sm t-mid" x="388" y="192">apiserver</text>
+  <rect class="d-soft" x="336" y="212" width="104" height="32" rx="6"/>
+  <text class="t-sm t-mid" x="388" y="232">sched, cm</text>
+  <rect class="d-store" x="336" y="252" width="104" height="32" rx="6"/>
+  <text class="t-sm t-mid" x="388" y="272">etcd</text>
+  <text class="t-xs t-mono t-mid" x="388" y="302">cp-3</text>
+
+  <line class="d-ln brass" x1="152" y1="268" x2="192" y2="268"/>
+  <line class="d-ln brass" x1="296" y1="268" x2="336" y2="268"/>
+  <text class="t-sm t-acc" x="44" y="384">+ fewest machines; the kubeadm default</text>
+  <text class="t-sm t-bad" x="44" y="404">− one failure costs an API server and an etcd member</text>
+
+  <!-- right panel -->
+  <rect class="d-soft" x="496" y="24" width="440" height="400" rx="10"/>
+  <text class="t-h" x="516" y="56">External etcd</text>
+  <rect class="d-box" x="508" y="72" width="104" height="40" rx="6"/>
+  <text class="t-b t-mid" x="560" y="97">clients</text>
+  <rect class="d-net" x="652" y="72" width="160" height="40" rx="6"/>
+  <text class="t-b t-mid" x="732" y="97">load balancer</text>
+  <line class="d-ln" x1="612" y1="92" x2="648" y2="92" marker-end="url(#ah)"/>
+  <path class="d-ln" d="M732 112 V136"/>
+  <path class="d-ln" d="M572 136 H860"/>
+  <path class="d-ln" d="M572 136 V168" marker-end="url(#ah)"/>
+  <path class="d-ln" d="M716 136 V168" marker-end="url(#ah)"/>
+  <path class="d-ln" d="M860 136 V168" marker-end="url(#ah)"/>
+
+  <rect class="d-zone" x="508" y="152" width="128" height="120" rx="10"/>
+  <rect class="d-cp" x="520" y="172" width="104" height="32" rx="6"/>
+  <text class="t-sm t-mid" x="572" y="192">apiserver</text>
+  <rect class="d-cp" x="520" y="212" width="104" height="32" rx="6"/>
+  <text class="t-sm t-mid" x="572" y="232">sched, cm</text>
+  <text class="t-xs t-mono t-mid" x="572" y="264">cp-1</text>
+
+  <rect class="d-zone" x="652" y="152" width="128" height="120" rx="10"/>
+  <rect class="d-cp" x="664" y="172" width="104" height="32" rx="6"/>
+  <text class="t-sm t-mid" x="716" y="192">apiserver</text>
+  <rect class="d-soft" x="664" y="212" width="104" height="32" rx="6"/>
+  <text class="t-sm t-mid" x="716" y="232">sched, cm</text>
+  <text class="t-xs t-mono t-mid" x="716" y="264">cp-2</text>
+
+  <rect class="d-zone" x="796" y="152" width="128" height="120" rx="10"/>
+  <rect class="d-cp" x="808" y="172" width="104" height="32" rx="6"/>
+  <text class="t-sm t-mid" x="860" y="192">apiserver</text>
+  <rect class="d-soft" x="808" y="212" width="104" height="32" rx="6"/>
+  <text class="t-sm t-mid" x="860" y="232">sched, cm</text>
+  <text class="t-xs t-mono t-mid" x="860" y="264">cp-3</text>
+
+  <path class="d-ln brass" d="M572 272 V292"/>
+  <path class="d-ln brass" d="M716 272 V292"/>
+  <path class="d-ln brass" d="M860 272 V292"/>
+  <path class="d-ln brass" d="M572 292 H860"/>
+  <path class="d-ln brass" d="M572 292 V316" marker-end="url(#ah-brass)"/>
+  <path class="d-ln brass" d="M716 292 V316" marker-end="url(#ah-brass)"/>
+  <path class="d-ln brass" d="M860 292 V316" marker-end="url(#ah-brass)"/>
+  <rect class="d-store" x="508" y="320" width="128" height="36" rx="6"/>
+  <text class="t-sm t-mono t-mid" x="572" y="343">etcd-1</text>
+  <rect class="d-store" x="652" y="320" width="128" height="36" rx="6"/>
+  <text class="t-sm t-mono t-mid" x="716" y="343">etcd-2</text>
+  <rect class="d-store" x="796" y="320" width="128" height="36" rx="6"/>
+  <text class="t-sm t-mono t-mid" x="860" y="343">etcd-3</text>
+  <line class="d-ln brass" x1="636" y1="338" x2="652" y2="338"/>
+  <line class="d-ln brass" x1="780" y1="338" x2="796" y2="338"/>
+  <text class="t-sm t-acc" x="516" y="384">+ etcd on its own disks, failing alone</text>
+  <text class="t-sm t-bad" x="516" y="404">− six machines to run, patch and secure</text>
+</svg>
+</div>
+<figcaption>Both topologies tolerate the loss of one control plane machine. Filled scheduler and controller-manager boxes mark the current leaders; the pale ones are standbys waiting on a Lease. The difference is what a single failure takes with it.</figcaption>
+</figure>
+
+<h3 id="c03-stacked-external">Stacked or external etcd</h3>
+
+<p>In a <dfn>stacked</dfn> topology, each control plane node runs an etcd member next to the API server, scheduler and controller manager. kubeadm builds this by default, and each API server talks to its local etcd member. It needs only three machines, but every node failure costs both an API server and an etcd member, and etcd shares disks and CPU with everything else on the node. In an <dfn>external</dfn> topology, etcd runs on its own three or five machines, and every API server is configured with all of their addresses. etcd gets dedicated disks and fails independently, at the price of twice the machines. Choose stacked for most self-managed clusters; choose external when the cluster is large, etcd disk latency is already a problem, or your organization runs etcd as a shared, separately operated service.</p>
+
+<h3 id="c03-api-lb">The load balancer in front of the API servers</h3>
+
+<p>Clients, including every kubelet, reach the API servers through one stable address: a TCP load balancer on port 6443. Point its health check at <code>/readyz</code> over HTTPS, not at the bare TCP port, so that an API server still loading its caches, or cut off from etcd, receives no traffic. Give the address a DNS name, set it as <code>controlPlaneEndpoint</code> before you build the cluster, and it ends up in every kubeconfig and in the API server certificates, so you can replace the load balancer later without re-issuing anything.</p>
+
+<pre class="code" data-lang="yaml" data-title="kubeadm-config.yaml (HA with external etcd)"><code>apiVersion: kubeadm.k8s.io/v1beta4
+kind: ClusterConfiguration
+kubernetesVersion: v1.36.0
+controlPlaneEndpoint: "k8s-api.tw-warehouse.internal:6443"
+etcd:
+  external:
+    endpoints:
+      - https://10.20.0.21:2379
+      - https://10.20.0.22:2379
+      - https://10.20.0.23:2379
+    caFile: /etc/kubernetes/pki/etcd/ca.crt
+    certFile: /etc/kubernetes/pki/apiserver-etcd-client.crt
+    keyFile: /etc/kubernetes/pki/apiserver-etcd-client.key</code></pre>
+
+<h3 id="c03-leader-election">Leader election for the scheduler and controller managers</h3>
+
+<p>API servers are interchangeable, but two schedulers placing the same Pods, or two ReplicaSet controllers creating Pods for the same ReplicaSet, would fight. So the scheduler, the controller manager and the cloud controller manager run on every control plane node, and only one copy of each does any work. This is <dfn>leader election</dfn>, and it uses the same Lease objects as node heartbeats, this time in <code>kube-system</code>:</p>
+
+<pre class="term"><code>$ kubectl get lease -n kube-system
+NAME                                   HOLDER                                                                      AGE
+apiserver-3vqkxm4yvd6cgwhmnzc5dvbqoe   apiserver-3vqkxm4yvd6cgwhmnzc5dvbqoe_5c3a1f0e-2b7d-4e8a-9d61-0f4b2c7e8a13   2d
+kube-controller-manager                codex-control-plane_6f1c2a9e-7d3b-4f0a-8e52-1b9c4d6a2f70                    2d
+kube-scheduler                         codex-control-plane_0d4b8e71-3c55-4b0a-9a5e-2f7f4f1b9c11                    2d</code></pre>
+
+<p>The holder renews its Lease every few seconds. Standbys keep trying to acquire it, and take over only if the holder fails to renew for the lease duration: 15 seconds by default (<code>--leader-elect-lease-duration</code>), with a 10-second renew deadline and a 2-second retry period. A leader that cannot renew in time exits rather than risk two leaders acting at once, and its process restarts as a standby. Failover therefore leaves a gap of up to about 15 seconds in scheduling and reconciliation, which running Pods never notice. The <code>apiserver-</code> Leases are different: they are not elections but identity records, one per API server, used to track which API servers exist.</p>
+
+<aside class="note prod">
+<p class="note-t">In production</p>
+<p>Put one control plane node in each of three availability zones, so a zone outage costs one etcd member and quorum survives. In a region with only two zones, three members cannot be balanced: the zone holding two of them is a single point of failure, and you should say so in your design review rather than pretend otherwise. Keep etcd round trips between zones in single-digit milliseconds.</p>
+</aside>
+
+<h2 id="c03-failure-modes">What breaks when a component dies</h2>
+
+<p>This table is the most useful page in the chapter during an incident. Each row answers three questions: what stops, what keeps working, and how the failure first shows itself.</p>
+
+<div class="tbl-wrap">
+<table>
+<thead><tr><th>Component down</th><th>What stops</th><th>What keeps working</th><th>First sign</th></tr></thead>
+<tbody>
+<tr><td>One API server of several</td><td>Nothing; the load balancer routes around it</td><td>Everything</td><td>A readiness alert, brief watch reconnects</td></tr>
+<tr><td>All API servers</td><td>Every change: deploys, scaling, scheduling, self-healing across nodes</td><td>Running Pods, Service routing, DNS answers for existing names</td><td><code>kubectl</code> fails; pipelines fail</td></tr>
+<tr><td>One etcd member of three</td><td>Nothing</td><td>Everything, with no failure margin left</td><td>etcd health alert</td></tr>
+<tr><td>etcd quorum</td><td>Same as all API servers down</td><td>Same as all API servers down</td><td><code>etcdserver: request timed out</code></td></tr>
+<tr><td>Scheduler</td><td>New Pods are not placed</td><td>Everything already running</td><td>Pods <code>Pending</code> with no events</td></tr>
+<tr><td>Controller manager</td><td>New ReplicaSets and Pods, node failure handling, endpoint updates, garbage collection, Jobs</td><td>Running Pods, existing endpoints</td><td>Deployments stuck at 0 ready, stale endpoints</td></tr>
+<tr><td>Cloud controller manager</td><td>New nodes stay tainted, LoadBalancers are not created, dead VMs keep their Node objects</td><td>Existing nodes, existing load balancers</td><td>Services stuck at <code>&lt;pending&gt;</code></td></tr>
+<tr><td>kubelet on one node</td><td>Pod changes and probes on that node; after 50 s the node is <code>NotReady</code></td><td>That node's containers keep running</td><td><code>NotReady</code>; evictions after about 5 minutes</td></tr>
+<tr><td>Container runtime on one node</td><td>New containers on that node</td><td>Existing containers (the shims keep them alive)</td><td>Node <code>NotReady</code>, <code>ContainerCreating</code> Pods</td></tr>
+<tr><td>kube-proxy on one node</td><td>Service changes on that node</td><td>Existing rules in the kernel</td><td>Stale routing from that node only</td></tr>
+<tr><td>CoreDNS</td><td>Name resolution for every Pod</td><td>Connections by IP and already-open connections</td><td>Widespread timeouts and <code>no such host</code> errors</td></tr>
+<tr><td>CNI agent on one node</td><td>New Pod networking on that node</td><td>Existing Pods, usually</td><td><code>FailedCreatePodSandBox</code> events</td></tr>
+<tr><td>metrics-server</td><td><code>kubectl top</code>, HPA scaling decisions</td><td>All workloads</td><td>HPA shows <code>&lt;unknown&gt;</code> targets</td></tr>
+</tbody>
+</table>
+</div>
+
+<h3 id="c03-data-plane-survives">Why the data plane keeps serving</h3>
+
+<p>The most important row is the second one. When the whole control plane is down, your customers usually notice nothing, because every piece of the data plane works from local state. The kubelet keeps its containers running and still restarts crashed ones according to their <code>restartPolicy</code>, a purely local decision. The Service rules kube-proxy wrote stay in the kernel. Routes and Pod networks stay configured. CoreDNS keeps answering from its in-memory copy of Services. Kubernetes was designed so that the control plane is needed to <em>change</em> things, not to keep them running.</p>
+
+<p>What it cannot do while the control plane is away is react. A Pod that is deleted or evicted is not replaced, a dead node's Pods are not rescheduled, the HPA cannot scale, and, most subtly, endpoints are not updated: a Pod that dies stays in every node's Service rules, so a share of connections fail until the control plane returns. When it does come back, every kubelet, controller and kube-proxy relists at once, a surge that API Priority and Fairness exists to absorb. And if all node heartbeats look stale at that moment, the node lifecycle controller treats it as its own outage and does not mass-evict, as described in <a class="xref" href="#c03-heartbeats"></a>.</p>
+
+<div class="incident">
+  <div class="inc-head"><p class="inc-title">Two is not more than one</p><p class="inc-tag">Incident file</p></div>
+  <dl>
+    <dt>Symptom</dt><dd><p>On a Tuesday morning, every <code>kubectl</code> command against <code>tw-warehouse</code>, Tidewater's self-managed kubeadm cluster in the main warehouse, failed with <code>Error from server: etcdserver: request timed out</code>. Argo CD syncs failed and the overnight report CronJob had not run. The barcode scanner APIs running on the cluster kept serving normally.</p></dd>
+    <dt>Investigation</dt><dd><p>The team checked etcd from the surviving control plane node, <code>tw-cp-1</code>:</p>
+<pre class="term"><code>$ etcdctl --endpoints=https://10.20.0.11:2379,https://10.20.0.12:2379 endpoint health
+https://10.20.0.11:2379 is unhealthy: failed to commit proposal: context deadline exceeded
+https://10.20.0.12:2379 is unhealthy: failed to commit proposal: context deadline exceeded
+Error: unhealthy cluster</code></pre>
+<p>The cluster had two etcd members. Six weeks earlier, someone had "added HA" by joining a second control plane node, <code>tw-cp-2</code>, with stacked etcd. During the night's patch window <code>tw-cp-2</code> rebooted and did not come back because of a failed disk. The member on <code>tw-cp-1</code> was healthy but alone, and its log repeated <code>is starting a new election at term</code> with a rising term number: it could never collect two votes.</p></dd>
+    <dt class="rc">Root cause</dt><dd><p>A two-member etcd cluster has a quorum of two, so it tolerates no failures, the same as one member, while doubling the number of machines that can take it down. The second member also blocked the obvious repair: removing a dead member is itself a write that needs quorum.</p></dd>
+    <dt class="fix">Fix</dt><dd><p>After copying the surviving member's data directory to a safe place, the team added <code>--force-new-cluster</code> to the etcd static Pod manifest on <code>tw-cp-1</code>. The member restarted as a one-member cluster with all its data, the API server recovered within a minute, and they removed the flag again immediately. Total control plane outage: 3 hours 40 minutes. Customer-facing impact: none.</p></dd>
+    <dt>Prevention</dt><dd><p>They rebuilt the control plane with three nodes on separate hosts and power feeds, added alerts on <code>etcd_server_has_leader</code> and on member count, and changed the patch runbook so each control plane node is patched only after <code>etcdctl endpoint health --cluster</code> reports every member healthy.</p></dd>
+  </dl>
+</div>

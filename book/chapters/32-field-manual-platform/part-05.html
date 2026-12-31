@@ -1,0 +1,140 @@
+<h2 id="c32-packet">The packet layer: policy, conntrack, SNAT, MTU and zones</h2>
+
+<p>Below Services and gateways sit the kernel and the cloud network. Their failures share three traits: they are usually silent drops (so you see timeouts, not errors), they often affect only some flows (large packets, one destination, one node), and they hide behind finite tables that fill up. <a class="xref" href="#ch-12">Chapter 12</a> explains conntrack, SNAT and MTU; <a class="xref" href="#ch-25">Chapter 25</a> covers their performance limits. These playbooks get you from a timeout to the table or rule responsible.</p>
+
+<div class="playbook">
+<h3 id="c32-pb-netpol">NetworkPolicy blocking traffic unexpectedly</h3>
+<p><span class="sym">lookup catalog.tidewater-prod.svc.cluster.local on 10.0.0.10:53: read udp 10.244.2.14:41562-&gt;10.0.0.10:53: i/o timeout</span></p>
+<h4>What you see</h4>
+<p>Minutes after a security change, every outbound call from <code>payments</code> fails, including calls to Services that have no policy at all. The first error is a DNS timeout.</p>
+<pre class="term"><code>$ kubectl get networkpolicy -n tidewater-prod
+NAME                  POD-SELECTOR   AGE
+default-deny-egress   &lt;none&gt;         6m
+allow-payments-psp    app=payments   6m</code></pre>
+<p><code>&lt;none&gt;</code> under <code>POD-SELECTOR</code> means the policy selects every Pod in the namespace.</p>
+<h4>Diagnose</h4>
+<ol>
+<li>List policies in both the source and destination namespaces. Egress rules on the client and ingress rules on the server must both allow the flow.</li>
+<li>For each policy that selects the failing Pod, read <code>policyTypes</code>. Once any policy with <code>Egress</code> selects a Pod, all egress not explicitly allowed is dropped, DNS included.</li>
+<li>Reproduce with a netshoot Pod carrying the same labels as the victim (<code>kubectl run t --labels=app=payments …</code>), then test DNS, the destination Pod IP and the Service.</li>
+<li>Where the CNI offers flow logs, ask it directly. With Cilium, <code>hubble observe --namespace tidewater-prod --verdict DROPPED</code> names the dropped flow and the policy verdict.</li>
+</ol>
+<h4>Likely causes</h4>
+<ol>
+<li><strong>Default-deny egress without a DNS exception.</strong> The single most common policy outage.</li>
+<li><strong>The AND/OR trap</strong>: <code>namespaceSelector</code> and <code>podSelector</code> written as two list items (OR) instead of one item (AND), or the reverse (<a class="xref" href="#ch-16">Chapter 16</a>).</li>
+<li><strong>NodeLocal DNSCache in use</strong>, so DNS goes to 169.254.20.10 on the node, which a kube-dns <code>podSelector</code> never matches.</li>
+<li><strong>Missing allowances</strong> for the ingress controller, monitoring scrapers or the API server.</li>
+</ol>
+<h4>Fix</h4>
+<p>Allow DNS on UDP and TCP port 53 to the CoreDNS Pods, alongside every default-deny-egress policy:</p>
+<pre class="code" data-lang="yaml" data-title="allow-dns-egress.yaml"><code>apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-dns-egress
+  namespace: tidewater-prod
+spec:
+  podSelector: {}
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53</code></pre>
+<p>With NodeLocal DNSCache, add an <code>ipBlock</code> rule for <code>169.254.20.10/32</code> as well.</p>
+<h4>Prevent</h4>
+<ul>
+<li>Ship default-deny and allow-DNS as one unit in your namespace template, never separately.</li>
+<li>Roll policies out in audit mode first where the CNI supports it, and test with a connectivity matrix before enforcing.</li>
+</ul>
+</div>
+
+<aside class="note analogy">
+<p class="note-t">Think of it like this</p>
+<p>Conntrack is the coat check at a busy venue. Every connection, even a one-second DNS query, gets a ticket and a hook, and the hook stays taken until the guest collects the coat or the attendant gives up waiting. When every hook is taken, new guests are turned away at the door, however empty the room is. The fix is rarely more hooks alone; it is fewer guests who drop off a coat and never come back.</p>
+</aside>
+
+<div class="playbook">
+<h3 id="c32-pb-conntrack">Conntrack table full and packet drops</h3>
+<p><span class="sym">nf_conntrack: nf_conntrack: table full, dropping packet</span></p>
+<h4>What you see</h4>
+<p>Random connection timeouts on one or a few busy nodes, across unrelated Pods, worst at peak traffic. The node's kernel log says why:</p>
+<pre class="term"><code>$ dmesg -T | grep conntrack | tail -2        # node shell
+[Fri Dec  4 14:02:11 2026] nf_conntrack: nf_conntrack: table full, dropping packet
+[Fri Dec  4 14:02:11 2026] nf_conntrack: nf_conntrack: table full, dropping packet
+$ cat /proc/sys/net/netfilter/nf_conntrack_count /proc/sys/net/netfilter/nf_conntrack_max
+262144
+262144
+$ conntrack -L 2&gt;/dev/null | awk '{print $1}' | sort | uniq -c | sort -rn
+ 231877 tcp
+  30240 udp
+     27 icmp</code></pre>
+<h4>Diagnose</h4>
+<ol>
+<li>Confirm on the node: the count equals the maximum, and <code>dmesg</code> shows <code>table full</code>. Fleet-wide, compare node-exporter's <code>node_nf_conntrack_entries</code> with <code>node_nf_conntrack_entries_limit</code>.</li>
+<li>Break the table down by protocol and state. Many <code>TIME_WAIT</code> TCP entries mean short-lived connections; many UDP entries usually mean DNS.</li>
+<li>Find the top talkers: <code>conntrack -L -p tcp 2&gt;/dev/null | grep -o 'dst=[0-9.]*' | sort | uniq -c | sort -rn | head</code>. One destination dominating points at a client opening a new connection per request.</li>
+<li>Check the configured limit. kube-proxy sets <code>nf_conntrack_max</code> from <code>conntrack.maxPerCore</code> (default 32768) times the core count, with a floor of <code>conntrack.min</code> (default 131072). Small nodes have small tables.</li>
+</ol>
+<h4>Likely causes</h4>
+<ol>
+<li><strong>No connection reuse.</strong> A client that opens a fresh TCP connection per request leaves one entry per request in <code>TIME_WAIT</code> for two minutes.</li>
+<li><strong>DNS volume</strong>, multiplied by search-list amplification, with each UDP entry living for 30 seconds or more.</li>
+<li><strong>A dense node</strong>: many busy Pods on a large node whose table was sized for an average one.</li>
+<li><strong>Abnormal traffic</strong>: a scan, a retry storm or a misbehaving client.</li>
+</ol>
+<h4>Fix</h4>
+<p>Raise the limit for immediate relief: through kube-proxy's <code>conntrack.maxPerCore</code>, or with node sysctls (AKS custom node configuration supports <code>net.netfilter.nf_conntrack_max</code>). Each entry costs a few hundred bytes of kernel memory, so a million entries is affordable on most nodes. Then remove the source: connection pooling and keep-alive in clients, NodeLocal DNSCache for DNS (it bypasses conntrack for Pod queries), lower <code>ndots</code>.</p>
+<h4>Prevent</h4>
+<ul>
+<li>Alert when <code>node_nf_conntrack_entries / node_nf_conntrack_entries_limit</code> exceeds 0.75.</li>
+<li>Require connection pooling in service templates; review new clients for per-request connections.</li>
+</ul>
+</div>
+
+<div class="playbook">
+<h3 id="c32-pb-snat">SNAT port exhaustion</h3>
+<p><span class="sym">java.net.SocketTimeoutException: Connect timed out</span></p>
+<h4>What you see</h4>
+<p>Under load, <code>payments</code> calls to the external payment provider fail to connect, while calls to in-cluster Services and to other external hosts succeed. Errors stop when traffic drops.</p>
+<pre class="term"><code>$ kubectl logs deploy/payments -n tidewater-prod --since=10m | grep -c 'Connect timed out'
+1847
+$ conntrack -L -p tcp --dport 443 2&gt;/dev/null | grep -c 'dst=203.0.113.50'     # node shell
+1019</code></pre>
+<p>One node holds just over a thousand connections to the provider's single IP and port, close to its default allocation of outbound ports on the load balancer.</p>
+<h4>Diagnose</h4>
+<ol>
+<li>Confirm the pattern: only external destinations fail, mostly one busy destination, and only at high concurrency.</li>
+<li>Find the egress path: the cluster's outbound type (load balancer, NAT gateway, firewall with user-defined routes). Every Pod's outbound connection is translated to a node or gateway IP, and each translation consumes a <dfn>SNAT port</dfn> for that destination IP and port.</li>
+<li>Count concurrent connections per node to the failing destination (above), and compare them with the ports each node is allocated.</li>
+<li>Read the cloud's metrics. On an Azure Load Balancer, look at SNAT connection count filtered to failed connections, and used against allocated SNAT ports. A NAT gateway reports SNAT connection count and dropped packets.</li>
+</ol>
+<h4>Likely causes</h4>
+<ol>
+<li><strong>No connection reuse</strong> to a single high-volume destination: every request a new connection, each holding a port through its close and timeout.</li>
+<li><strong>Default port allocation</strong> on a load-balancer outbound path, which gives each node a fixed share of a frontend IP's ports.</li>
+<li><strong>Too few outbound IPs</strong> for the node count and traffic.</li>
+<li><strong>Long idle connections</strong> held open without use, keeping ports reserved.</li>
+</ol>
+<h4>Fix</h4>
+<p>Reuse connections first: an HTTP client with a pooled, keep-alive connection manager turns thousands of short connections into dozens of long ones. Then add capacity: more outbound IPs, explicit per-node port allocation, or a NAT gateway, which provides 64,512 ports per public IP and allocates them on demand instead of per node. For Azure PaaS dependencies, use private endpoints so traffic never needs SNAT.</p>
+<h4>Prevent</h4>
+<ul>
+<li>Alert on SNAT failures in the cloud metrics before users notice.</li>
+<li>Load-test external dependencies at peak concurrency, and make pooled clients the platform default.</li>
+</ul>
+</div>
+
+<aside class="note cloud">
+<p class="note-t">On AKS, EKS and GKE</p>
+<p>AKS sets the outbound path with <code>outboundType</code>: <code>loadBalancer</code> (the default), <code>managedNATGateway</code>, <code>userAssignedNATGateway</code> or <code>userDefinedRouting</code>. With the load balancer, Azure's default allocation gives each node 1,024 ports per frontend IP for pools of up to 50 nodes, fewer for larger pools; <code>az aks update --load-balancer-managed-outbound-ip-count</code> and <code>--load-balancer-outbound-ports</code> change that, and the portal's "Diagnose and solve problems" blade has an SNAT detector. On EKS, outbound traffic from private subnets usually leaves through an AWS NAT gateway, which also caps concurrent connections to a single destination for each of its IPs. On GKE, Cloud NAT allocates a minimum number of ports per VM and can allocate dynamically. <a class="xref" href="#ch-33">Chapter 33</a> tells the story of a Tidewater outage caused by exactly this playbook.</p>
+</aside>

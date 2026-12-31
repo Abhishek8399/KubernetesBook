@@ -1,0 +1,78 @@
+<h2 id="c03-deciders">The deciders: scheduler and controller managers</h2>
+
+<p>Three control plane programs make decisions. None of them starts a container or touches a node; they read objects, decide, and write objects.</p>
+
+<h3 id="c03-scheduler">kube-scheduler: where should this Pod run?</h3>
+
+<p>The <dfn>kube-scheduler</dfn> assigns each new Pod to a node. It watches for Pods whose <code>spec.nodeName</code> is empty and whose <code>spec.schedulerName</code> is <code>default-scheduler</code> (the default). It takes them one at a time from a priority queue and runs two phases:</p>
+
+<ul>
+<li><strong>Filtering</strong> removes every node that cannot run the Pod: not enough unrequested CPU or memory, a <dfn>taint</dfn> (a mark on a node that repels Pods) that the Pod does not tolerate, a node selector that does not match, a volume that lives in another zone.</li>
+<li><strong>Scoring</strong> ranks the nodes that survive: spread replicas across zones, prefer nodes that already have the image, balance utilization.</li>
+</ul>
+
+<p>The scheduler then writes a <dfn>Binding</dfn>: a small object posted to the Pod's <code>binding</code> subresource that sets <code>spec.nodeName</code>. That write is the whole decision. The scheduler never contacts the node. The kubelet on that node notices the Pod through its own watch and takes over.</p>
+
+<p>It decides from resource <em>requests</em>, not actual usage, so a node at 10% CPU can still be "full" (<a class="xref" href="#ch-10">Chapter 10</a>). It never moves a running Pod. And when no node fits, it says why, per node, in a <code>FailedScheduling</code> event:</p>
+
+<pre class="term"><code>$ kubectl get events -n tidewater --field-selector reason=FailedScheduling
+LAST SEEN   TYPE      REASON             OBJECT                         MESSAGE
+12s         Warning   FailedScheduling   pod/payments-5d8f9c7b6-xk2lp   0/4 nodes are available: 1 node(s) had untolerated taint {node-role.kubernetes.io/control-plane: }, 3 Insufficient memory. preemption: 0/4 nodes are available: 1 Preemption is not helpful for scheduling, 3 No preemption victims found for incoming pod.</code></pre>
+
+<p>Read it as a tally: of four nodes, one was excluded by a taint and three lacked memory for the <code>payments</code> Pod's request. <a class="xref" href="#ch-11">Chapter 11</a> covers the scheduling framework, every plugin, and how to decode these messages piece by piece.</p>
+
+<h3 id="c03-kcm">kube-controller-manager: many loops in one process</h3>
+
+<p>A <dfn>controller</dfn> is a loop that watches some kinds of object, compares the desired state with the actual state, and acts to close the gap. The <dfn>kube-controller-manager</dfn> is a single binary that runs more than thirty of Kubernetes' built-in controllers inside one process. They are bundled for efficiency, not because they depend on each other: one process shares one cache per object type and one set of API connections (<a class="xref" href="#c03-informers"></a>). You can disable individual controllers with the <code>--controllers</code> flag, for example <code>--controllers=*,-taint-eviction-controller</code>.</p>
+
+<div class="tbl-wrap">
+<table>
+<thead><tr><th>Controller</th><th>Watches</th><th>Acts by</th><th>More in</th></tr></thead>
+<tbody>
+<tr><td>Deployment</td><td>Deployments, ReplicaSets</td><td>Creating and scaling ReplicaSets to roll out new versions</td><td>Ch 7</td></tr>
+<tr><td>ReplicaSet</td><td>ReplicaSets, Pods</td><td>Creating or deleting Pods until the count matches</td><td>Ch 7</td></tr>
+<tr><td>StatefulSet, DaemonSet, Job, CronJob</td><td>Their objects, Pods</td><td>Creating Pods with identity, one per node, to completion, on a schedule</td><td>Ch 8</td></tr>
+<tr><td>Node lifecycle</td><td>Nodes, node Leases</td><td>Marking silent nodes <code>Unknown</code>, adding taints, marking their Pods not ready</td><td><a class="xref" href="#c03-heartbeats"></a></td></tr>
+<tr><td>Taint eviction <span class="ver">v1.34+</span></td><td>Node taints, Pod tolerations</td><td>Deleting Pods from <code>NoExecute</code>-tainted nodes when their toleration runs out</td><td>Ch 11</td></tr>
+<tr><td>EndpointSlice</td><td>Services, Pods</td><td>Keeping each Service's list of ready Pod IPs current</td><td>Ch 13</td></tr>
+<tr><td>Namespace</td><td>Namespaces being deleted</td><td>Deleting everything inside, then the namespace itself</td><td>Ch 4</td></tr>
+<tr><td>Garbage collector</td><td>Owner references on all objects</td><td>Deleting dependents whose owner is gone</td><td>Ch 4</td></tr>
+<tr><td>ServiceAccount family</td><td>Namespaces, ServiceAccounts</td><td>Creating the <code>default</code> ServiceAccount and the <code>kube-root-ca.crt</code> ConfigMap in every namespace</td><td>Ch 19</td></tr>
+<tr><td>PersistentVolume binder, attach/detach</td><td>PVCs, PVs, Pods</td><td>Binding claims to volumes, attaching disks to nodes</td><td>Ch 18</td></tr>
+<tr><td>Horizontal Pod Autoscaler</td><td>HPAs, metrics</td><td>Changing <code>replicas</code> on a workload</td><td>Ch 22</td></tr>
+<tr><td>Pod garbage collector</td><td>Pods, Nodes</td><td>Deleting finished Pods beyond 12,500 and Pods bound to deleted nodes</td><td>Ch 6</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>No controller calls another. The Deployment controller creates a ReplicaSet <em>object</em>; the ReplicaSet controller sees it through its own watch and creates Pod objects; the scheduler sees those. Work moves as a chain of object changes, so if one link stops, the chain stops exactly there, and the last object written tells you where.</p>
+
+<h3 id="c03-ccm">cloud-controller-manager: the bridge to the cloud</h3>
+
+<p>The <dfn>cloud-controller-manager</dfn> (CCM) runs the controllers that must call a cloud provider's API, shipped by each vendor on its own schedule. Since <span class="ver">v1.31+</span>, Kubernetes itself contains no cloud-specific code. The CCM holds three controllers:</p>
+
+<ul>
+<li><strong>Node controller.</strong> When a new node registers, it asks the cloud about that machine and fills in the node's addresses, its provider ID, and the labels <code>topology.kubernetes.io/region</code>, <code>topology.kubernetes.io/zone</code> and <code>node.kubernetes.io/instance-type</code>. Then it removes the startup taint <code>node.cloudprovider.kubernetes.io/uninitialized</code>. When the cloud says a VM no longer exists, it deletes the Node object.</li>
+<li><strong>Route controller.</strong> In network models that need it, it programs the cloud's route tables so each node's Pod IP range is reachable from other nodes (<a class="xref" href="#ch-12">Chapter 12</a>).</li>
+<li><strong>Service controller.</strong> For each Service of type <code>LoadBalancer</code>, it creates and updates a cloud load balancer and writes the resulting IP into the Service's status (<a class="xref" href="#ch-13">Chapter 13</a>).</li>
+</ul>
+
+<aside class="note gotcha">
+<p class="note-t">Gotcha: new nodes that never take Pods</p>
+<p>Kubelets on cloud nodes start with <code>--cloud-provider=external</code>, which makes them register with the <code>node.cloudprovider.kubernetes.io/uninitialized</code> taint. If the CCM is down or lacks cloud permissions, that taint is never removed. The nodes show <code>Ready</code>, yet every new Pod stays <code>Pending</code> with <code>untolerated taint {node.cloudprovider.kubernetes.io/uninitialized: true}</code> in its scheduling event. Check the CCM's logs and its cloud credentials before touching the nodes.</p>
+</aside>
+
+<aside class="note cloud">
+<p class="note-t">On AKS, EKS and GKE</p>
+<p>AKS runs the Azure cloud-controller-manager inside the managed control plane, and you see only its node-side helper, the <code>cloud-node-manager</code> DaemonSet in <code>kube-system</code>. Its permissions come from the cluster's managed identity, so a broken role assignment on the node resource group shows up as LoadBalancer Services stuck at <code>&lt;pending&gt;</code>. EKS and GKE also run their cloud controllers on the managed side, where you cannot see them.</p>
+</aside>
+
+<aside class="note debug">
+<p class="note-t">Debug it: Pods stay Pending and have no events at all</p>
+<p><strong>Symptom:</strong> new Pods sit in <code>Pending</code>, and <code>kubectl describe pod</code> ends with <code>Events: &lt;none&gt;</code>. There is no <code>FailedScheduling</code> event either. <strong>Check:</strong> <code>kubectl get pod &lt;name&gt; -o jsonpath='{.spec.schedulerName}'</code>, then <code>kubectl get pods -n kube-system -l component=kube-scheduler</code> and <code>kubectl get lease kube-scheduler -n kube-system -o jsonpath='{.spec.renewTime}'</code>. <strong>Interpret:</strong> a scheduler that ran and failed would have written an event, so silence means no scheduler looked at the Pod. Either the Pod names a scheduler that does not exist (a typo in <code>schedulerName</code>, or a custom scheduler that is not running), or the default scheduler is down: its Pod is missing, or its Lease has not been renewed in the last 15 seconds. On a managed cluster, a stale scheduler Lease is a provider incident.</p>
+</aside>
+
+<aside class="note lab">
+<p class="note-t">Try it: turn off the scheduler</p>
+<p>In the kind cluster, move the scheduler's static Pod manifest out of the watched directory: <code>docker exec codex-control-plane mv /etc/kubernetes/manifests/kube-scheduler.yaml /root/</code>. Within about 20 seconds its Pod disappears from <code>kube-system</code>. Create a workload with <code>kubectl create deployment probe --image=registry.k8s.io/pause:3.10 --replicas=2</code> and run <code>kubectl get pods -l app=probe -o wide</code>: the Deployment, the ReplicaSet and both Pods exist, because those controllers still run, but the NODE column says <code>&lt;none&gt;</code> and <code>kubectl describe pod -l app=probe</code> shows no events. Move the file back with <code>docker exec codex-control-plane mv /root/kube-scheduler.yaml /etc/kubernetes/manifests/</code> and watch both Pods get scheduled within seconds. Clean up with <code>kubectl delete deployment probe</code>.</p>
+</aside>

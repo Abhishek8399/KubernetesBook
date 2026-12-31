@@ -1,0 +1,156 @@
+<h2 id="c34-certs">Certification guide: CKAD, CKA and CKS</h2>
+
+<p>The Cloud Native Computing Foundation and the Linux Foundation run three hands-on Kubernetes exams. Each is a <dfn>performance-based exam</dfn>: no multiple choice, just a terminal, live clusters and a list of tasks to complete in two hours. That format is why employers respect them. It also means you cannot pass by reading; you pass by having typed the commands hundreds of times. A certificate proves speed and fluency with the core API. It does not prove production judgment, which is what the rest of this chapter is for.</p>
+
+<div class="tbl-wrap">
+<table>
+<thead><tr><th></th><th>CKAD (application developer)</th><th>CKA (administrator)</th><th>CKS (security specialist)</th></tr></thead>
+<tbody>
+<tr><td>Focus</td><td>Building, configuring and exposing applications</td><td>Installing, operating and troubleshooting clusters</td><td>Hardening clusters, workloads and the supply chain</td></tr>
+<tr><td>Domains (weight)</td><td>Application Design and Build 20%; Application Deployment 20%; Application Observability and Maintenance 15%; Application Environment, Configuration and Security 25%; Services and Networking 20%</td><td>Troubleshooting 30%; Cluster Architecture, Installation and Configuration 25%; Services and Networking 20%; Workloads and Scheduling 15%; Storage 10%</td><td>Cluster Setup 15%; Cluster Hardening 15%; System Hardening 10%; Minimize Microservice Vulnerabilities 20%; Supply Chain Security 20%; Monitoring, Logging and Runtime Security 20%</td></tr>
+<tr><td>Prerequisite</td><td>None</td><td>None</td><td>An active CKA</td></tr>
+<tr><td>Passing score</td><td>66%</td><td>66%</td><td>67%</td></tr>
+<tr><td>Documentation allowed</td><td>kubernetes.io docs and blog, Helm docs</td><td>Same, plus the Gateway API docs</td><td>kubernetes.io docs and blog, plus Falco, etcd, Cilium, Istio and a few other tool docs</td></tr>
+<tr><td>Book chapters</td><td>6–9, 13, 15, 22, 27</td><td>3–5, 8, 10–14, 18, 19, 26, 30–32</td><td>16, 19–21, 24, 26</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>All three are two hours long, online and proctored, include one free retake and two sessions on the Killer.sh simulator (36 hours of access each), and are valid for two years. The exam clusters track Kubernetes closely: the environment moves to each new minor release within roughly four to eight weeks, so at the time of writing it had already passed this book's v1.36 baseline. Check the official curriculum and the "Important Instructions" page for your exam before you book, because domains and rules change.</p>
+
+<h3 id="c34-exam-env">The exam environment</h3>
+
+<p>You work in a remote Linux desktop inside the PSI Secure Browser, with a terminal and a browser restricted to the allowed documentation. CKA and CKAD have 15 to 20 tasks. Each task names a host: you <code>ssh</code> to it, do the work, and <code>exit</code> back to the base machine before the next task. On those hosts <code>kubectl</code> is installed with the alias <code>k</code> and Bash completion, along with <code>yq</code> and <code>curl</code>. In the terminal, copy and paste are <code>Ctrl+Shift+C</code> and <code>Ctrl+Shift+V</code>; the content panel lets you copy names straight out of the task, which avoids typos in resource names.</p>
+
+<aside class="note gotcha">
+<p class="note-t">Gotcha: right answer, wrong place</p>
+<p>The most common way to lose points with a correct solution is doing it on the wrong host, in the wrong namespace, or writing the output file to the wrong path. Before typing anything, ssh to the named host and run <code>k config set-context --current --namespace=&lt;ns&gt;</code> if the task names a namespace. Also note that shell aliases you define on one host do not exist on the next, so keep personal setup to a line or two.</p>
+</aside>
+
+<h3 id="c34-exam-time">Time management</h3>
+
+<p>Two hours across 15 to 20 tasks gives you six to eight minutes each, but tasks vary from one-liners to fifteen-minute troubleshooting puzzles, and each shows its weight. The winning strategy is <dfn>triage</dfn>: sort work by cost and value instead of doing it in order. <a class="xref" href="#c34-fig-exam-triage"></a> shows the loop.</p>
+
+<figure class="fig" id="c34-fig-exam-triage">
+<div class="fig-frame">
+<svg viewBox="0 0 960 380" role="img" aria-label="Exam triage loop: read the task, ssh to its host, decide whether it can be done in about six minutes; if yes solve and verify it, if no flag it; go to the next task; after the first pass do flagged tasks by weight, then use the last ten minutes to re-check.">
+  <rect class="d-box" x="24" y="48" width="152" height="56" rx="8"/>
+  <text class="t-b t-mid" x="100" y="72">Read the task</text>
+  <text class="t-sm t-mid" x="100" y="90">note its weight</text>
+  <rect class="d-box" x="200" y="48" width="152" height="56" rx="8"/>
+  <text class="t-b t-mid" x="276" y="72">ssh to its host</text>
+  <text class="t-sm t-mid" x="276" y="90">set the namespace</text>
+  <rect class="d-net" x="376" y="48" width="160" height="56" rx="8"/>
+  <text class="t-b t-mid" x="456" y="72">Done in ~6 min?</text>
+  <text class="t-sm t-mid" x="456" y="90">be honest</text>
+  <rect class="d-cp" x="592" y="48" width="160" height="56" rx="8"/>
+  <text class="t-b t-mid" x="672" y="72">Solve fast</text>
+  <text class="t-sm t-mid" x="672" y="90">imperative + edit</text>
+  <rect class="d-cp" x="784" y="48" width="152" height="56" rx="8"/>
+  <text class="t-b t-mid" x="860" y="72">Verify</text>
+  <text class="t-sm t-mid" x="860" y="90">get, describe</text>
+
+  <rect class="d-bad" x="376" y="176" width="160" height="56" rx="8"/>
+  <text class="t-b t-mid" x="456" y="200">Flag it</text>
+  <text class="t-sm t-mid" x="456" y="218">write down why</text>
+  <rect class="d-box" x="784" y="176" width="152" height="56" rx="8"/>
+  <text class="t-b t-mid" x="860" y="209">exit, next task</text>
+
+  <rect class="d-store" x="784" y="304" width="152" height="56" rx="8"/>
+  <text class="t-b t-mid" x="860" y="328">Pass 2</text>
+  <text class="t-sm t-mid" x="860" y="346">flagged, by weight</text>
+  <rect class="d-store" x="592" y="304" width="160" height="56" rx="8"/>
+  <text class="t-b t-mid" x="672" y="328">Last 10 minutes</text>
+  <text class="t-sm t-mid" x="672" y="346">re-check hosts</text>
+
+  <line class="d-ln" x1="176" y1="76" x2="196" y2="76" marker-end="url(#ah)"/>
+  <line class="d-ln" x1="352" y1="76" x2="372" y2="76" marker-end="url(#ah)"/>
+  <line class="d-ln acc" x1="536" y1="76" x2="588" y2="76" marker-end="url(#ah-acc)"/>
+  <text class="t-sm t-acc t-mid" x="562" y="66">yes</text>
+  <line class="d-ln" x1="752" y1="76" x2="780" y2="76" marker-end="url(#ah)"/>
+  <line class="d-ln bad" x1="456" y1="104" x2="456" y2="172" marker-end="url(#ah-bad)"/>
+  <text class="t-sm t-bad" x="466" y="144">no</text>
+  <line class="d-ln" x1="860" y1="104" x2="860" y2="172" marker-end="url(#ah)"/>
+  <line class="d-ln" x1="536" y1="204" x2="780" y2="204" marker-end="url(#ah)"/>
+  <path class="d-ln dash" d="M820 232 V268 H100 V108" marker-end="url(#ah)"/>
+  <text class="t-sm" x="110" y="196">more tasks</text>
+  <line class="d-ln" x1="900" y1="232" x2="900" y2="300" marker-end="url(#ah)"/>
+  <text class="t-sm t-end" x="892" y="292">all seen</text>
+  <line class="d-ln" x1="784" y1="332" x2="756" y2="332" marker-end="url(#ah)"/>
+  <text class="t-sm" x="24" y="336">120 min ÷ 15–20 tasks ≈ 6–8 min each</text>
+</svg>
+</div>
+<figcaption>Never let one hard task eat the time of three easy ones. A first pass that banks every quick task, followed by flagged tasks in order of weight, beats working through the list in order.</figcaption>
+</figure>
+
+<h3 id="c34-exam-speed">Speed: let kubectl write the YAML</h3>
+
+<p>Typing manifests from memory is slow and error-prone. Generate them imperatively, redirect to a file, edit only what the generator cannot set, and apply. The documentation is open, so copy complex fragments such as a NetworkPolicy or a PersistentVolume from it rather than recalling them.</p>
+
+<pre class="term"><code>$ export do="--dry-run=client -o yaml"          # one line of setup per host
+$ k create deploy catalog --image=ghcr.io/tidewater/catalog:2.4.0 --replicas=3 --port=8000 $do &gt; catalog.yaml
+$ k expose deploy catalog --port=80 --target-port=8000
+$ k create cronjob nightly-report --image=ghcr.io/tidewater/nightly-report:1.2.0 --schedule="30 2 * * *" $do &gt; cj.yaml
+$ k create job report-now --from=cronjob/nightly-report
+$ k set image deploy/catalog catalog=ghcr.io/tidewater/catalog:2.4.1 &amp;&amp; k rollout status deploy/catalog
+$ k run tmp --image=busybox:1.36 --rm -it --restart=Never -- wget -qO- http://catalog
+$ k explain pod.spec.containers.securityContext --recursive | less</code></pre>
+
+<p>Configure <code>vim</code> once for YAML with <code>set expandtab tabstop=2 shiftwidth=2</code>. Verify every task: <code>k get</code> the object, <code>k describe</code> it for events, and test behaviour (a <code>curl</code> through the Service, a <code>k auth can-i</code> for RBAC) rather than trusting that apply succeeded.</p>
+
+<h3 id="c34-exam-practice">Practice tasks with solutions</h3>
+
+<p><strong>Task 1 (CKA).</strong> Allow the ServiceAccount <code>ci-deployer</code> in namespace <code>tidewater</code> to get, list, update and patch Deployments there, and nothing else. Prove it.</p>
+<pre class="term"><code>$ k create sa ci-deployer -n tidewater
+$ k create role deployer -n tidewater --verb=get,list,update,patch --resource=deployments
+$ k create rolebinding ci-deployer -n tidewater --role=deployer --serviceaccount=tidewater:ci-deployer
+$ k auth can-i patch deployments -n tidewater --as=system:serviceaccount:tidewater:ci-deployer
+yes
+$ k auth can-i delete deployments -n tidewater --as=system:serviceaccount:tidewater:ci-deployer
+no</code></pre>
+
+<p><strong>Task 2 (CKA).</strong> Take a snapshot of etcd on a kubeadm control plane node to <code>/opt/backup/etcd.db</code>.</p>
+<pre class="term"><code>$ sudo etcdctl snapshot save /opt/backup/etcd.db \
+    --endpoints=https://127.0.0.1:2379 \
+    --cacert=/etc/kubernetes/pki/etcd/ca.crt \
+    --cert=/etc/kubernetes/pki/etcd/server.crt \
+    --key=/etc/kubernetes/pki/etcd/server.key
+$ sudo etcdutl snapshot status /opt/backup/etcd.db -w table</code></pre>
+
+<p><strong>Task 3 (CKA).</strong> Node <code>codex-worker2</code> is NotReady. Fix it. Solution: ssh to the node, run <code>systemctl status kubelet</code> and <code>journalctl -u kubelet --no-pager | tail -30</code>. In practice tasks the cause is usually a stopped kubelet, a wrong path or flag in its configuration, or a stopped container runtime. Fix the cause, then <code>systemctl daemon-reload &amp;&amp; systemctl restart kubelet</code> and watch <code>k get nodes</code> from the control plane.</p>
+
+<p><strong>Task 4 (CKAD/CKS).</strong> In <code>tidewater</code>, deny all ingress to Pods, then allow only <code>storefront</code> Pods to reach <code>checkout</code> on TCP 8080.</p>
+<pre class="code" data-lang="yaml" data-title="checkout-netpol.yaml"><code>apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-ingress
+  namespace: tidewater
+spec:
+  podSelector: {}
+  policyTypes: ["Ingress"]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: checkout-from-storefront
+  namespace: tidewater
+spec:
+  podSelector:
+    matchLabels:
+      app: checkout
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: storefront
+      ports:
+        - protocol: TCP
+          port: 8080</code></pre>
+
+<p><strong>Task 5 (CKS).</strong> Make namespace <code>tidewater</code> reject Pods that violate the restricted Pod Security Standard, and find existing violators first: <code>k label ns tidewater pod-security.kubernetes.io/enforce=restricted --dry-run=server</code> prints a warning for each existing Pod that would violate the policy without changing anything. Fix those Pods, then run the command again without <code>--dry-run</code>.</p>
+
+<aside class="note lab">
+<p class="note-t">Try it: a 40-minute timed drill</p>
+<p>On your kind cluster, set a timer for 40 minutes and do the following without notes, using only <code>kubectl explain</code> and the kubernetes.io docs: (1) create the <code>catalog</code> Deployment and Service above; (2) add a readiness probe on <code>/readyz</code> port 8000; (3) scale it to 5 and roll out image 2.4.1, then roll back; (4) create the <code>nightly-report</code> CronJob with <code>concurrencyPolicy: Forbid</code> and trigger one run from it; (5) Task 1's RBAC; (6) Task 4's NetworkPolicies; (7) a PVC of 1Gi with the kind default StorageClass mounted at <code>/data</code> in a Pod; (8) drain <code>codex-worker3</code>, observe where Pods go, then uncordon it. Score yourself on tasks fully verified. Repeat weekly until you finish in 25 minutes; that pace is comfortable exam speed.</p>
+</aside>

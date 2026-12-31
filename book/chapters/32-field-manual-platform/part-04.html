@@ -1,0 +1,143 @@
+<div class="playbook">
+<h3 id="c32-pb-404">Ingress or Gateway returns 404</h3>
+<p><span class="sym">Accepted   False   NotAllowedByListeners</span></p>
+<h4>What you see</h4>
+<pre class="term"><code>$ curl -s -o /dev/null -w '%{http_code}\n' https://shop.tidewater.example/api/cart
+404
+$ kubectl get httproute storefront -n tidewater-prod \
+    -o jsonpath='{range .status.parents[*].conditions[*]}{.type}{"\t"}{.status}{"\t"}{.reason}{"\n"}{end}'
+Accepted	False	NotAllowedByListeners
+ResolvedRefs	True	ResolvedRefs</code></pre>
+<p>The route exists but the Gateway refused it, so the proxy has no rule for the host and answers 404 itself. With Ingress the equivalent tell is an empty <code>ADDRESS</code> column in <code>kubectl get ingress</code>: no controller has claimed the object.</p>
+<h4>Diagnose</h4>
+<ol>
+<li>Decide who sent the 404 (the "who answered?" check above). A 404 page in your app's style means routing worked and the app does not know the path.</li>
+<li><strong>Gateway API:</strong> read the route's <code>status.parents[].conditions</code>. <code>Accepted: False</code> with <code>NotAllowedByListeners</code> means the listener's <code>allowedRoutes</code> excludes the route's namespace; <code>NoMatchingListenerHostname</code> means the route's hostnames do not intersect the listener's; <code>NoMatchingParent</code> means the <code>parentRefs</code> name, namespace or <code>sectionName</code> is wrong. <code>ResolvedRefs: False</code> with <code>RefNotPermitted</code> means a backend in another namespace lacks a ReferenceGrant.</li>
+<li><strong>Ingress:</strong> check <code>spec.ingressClassName</code> against <code>kubectl get ingressclass</code>. A missing or misspelt class means no controller programs the rules.</li>
+<li>Test with the exact <code>Host</code> header. A test by IP address without <code>-H 'Host: …'</code> matches no host rule and gets a 404 by design.</li>
+<li>Check path semantics. <code>PathPrefix</code> and Ingress <code>Prefix</code> match whole path elements: <code>/api</code> matches <code>/api</code> and <code>/api/cart</code>, but not <code>/apiv2</code>. <code>Exact</code> matches one path only.</li>
+</ol>
+<h4>Likely causes</h4>
+<ol>
+<li><strong>Route not attached</strong>: the Gateway lives in <code>ingress</code>, the route in <code>tidewater-prod</code>, and the listener uses the default <code>allowedRoutes.namespaces.from: Same</code>.</li>
+<li><strong>Missing or wrong <code>ingressClassName</code></strong>, common after migrating controllers.</li>
+<li><strong>Host mismatch</strong>: a typo, a wildcard that does not cover the name, or a test without the Host header.</li>
+<li><strong>Path mismatch or missing rewrite</strong>: the app expects <code>/cart</code> but receives <code>/api/cart</code>, and the 404 comes from the app.</li>
+</ol>
+<h4>Fix</h4>
+<p>Let the listener accept routes from labelled namespaces, then label the namespace (<code>kubectl label ns tidewater-prod gateway-access=public</code>):</p>
+<pre class="code" data-lang="yaml" data-title="public-gateway.yaml" data-hl="17-22"><code>apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: public
+  namespace: ingress
+spec:
+  gatewayClassName: envoy-gateway
+  listeners:
+    - name: https
+      protocol: HTTPS
+      port: 443
+      hostname: "*.tidewater.example"
+      tls:
+        mode: Terminate
+        certificateRefs:
+          - name: tidewater-wildcard-tls
+      allowedRoutes:
+        namespaces:
+          from: Selector
+          selector:
+            matchLabels:
+              gateway-access: public</code></pre>
+<h4>Prevent</h4>
+<ul>
+<li>Alert on any route with <code>Accepted: False</code> or <code>ResolvedRefs: False</code>; the conditions are there to be watched.</li>
+<li>Run a post-deploy smoke test that requests each public hostname with the real Host header.</li>
+</ul>
+</div>
+
+<div class="playbook">
+<h3 id="c32-pb-lb-pending">LoadBalancer Service stuck at &lt;pending&gt;</h3>
+<p><span class="sym">EXTERNAL-IP   &lt;pending&gt;</span></p>
+<h4>What you see</h4>
+<pre class="term"><code>$ kubectl get svc storefront-lb -n tidewater-prod
+NAME            TYPE           CLUSTER-IP    EXTERNAL-IP   PORT(S)         AGE
+storefront-lb   LoadBalancer   10.0.183.24   &lt;pending&gt;     443:31872/TCP   14m
+$ kubectl describe svc storefront-lb -n tidewater-prod | sed -n '/^Events/,$p'
+Events:
+  Type     Reason                  Age                From                Message
+  ----     ------                  ----               ----                -------
+  Normal   EnsuringLoadBalancer    2m (x8 over 14m)   service-controller  Ensuring load balancer
+  Warning  SyncLoadBalancerFailed  2m (x8 over 14m)   service-controller  Error syncing load balancer: failed to ensure load balancer: Retriable: false, RetryAfter: 0s, HTTPStatusCode: 403, RawError: {"error":{"code":"AuthorizationFailed","message":"The client 'a3c1…' with object id 'a3c1…' does not have authorization to perform action 'Microsoft.Network/virtualNetworks/subnets/join/action' over scope '/subscriptions/…/subnets/snet-aks-ingress' or the scope is invalid."}}</code></pre>
+<h4>Diagnose</h4>
+<ol>
+<li>Read the Service events. <strong>No events at all</strong> means no controller is even looking at the Service. Errors mean a controller tried and the cloud said no.</li>
+<li>With no events, check for a cloud controller. On kind, bare metal or a kubeadm lab, none exists until you install one (MetalLB, or cloud-provider-kind for kind). Also check <code>spec.loadBalancerClass</code>: a class that no controller handles is ignored by the default controller.</li>
+<li>With errors, read the cloud error code: authorization failures, public IP quota, a subnet with no free addresses, or an invalid annotation value.</li>
+<li>If you asked for a specific IP, check that it exists, sits in a resource group the cluster identity can use, and is not attached elsewhere.</li>
+</ol>
+<h4>Likely causes</h4>
+<ol>
+<li><strong>Cluster identity lacks permission</strong> on a bring-your-own VNet, subnet or resource group.</li>
+<li><strong>No load balancer controller</strong> in the cluster, or a <code>loadBalancerClass</code> nobody implements.</li>
+<li><strong>Quota or capacity</strong>: public IP limits, an exhausted internal subnet.</li>
+<li><strong>Bad annotations</strong>: a misspelt internal-LB annotation, a subnet name that does not exist.</li>
+</ol>
+<h4>Fix</h4>
+<p>Grant the missing permission to the identity the cloud controller uses, raise the quota, or correct the annotation; the controller retries with backoff and the IP appears without recreating the Service. In a lab, install a controller.</p>
+<h4>Prevent</h4>
+<ul>
+<li>Assign network permissions to the cluster identity in the same infrastructure code that creates the cluster.</li>
+<li>Alert on <code>SyncLoadBalancerFailed</code> events and on LoadBalancer Services without an address for more than five minutes.</li>
+</ul>
+</div>
+
+<aside class="note cloud">
+<p class="note-t">On AKS, EKS and GKE</p>
+<p>On AKS, the cluster's managed identity needs Network Contributor (or a narrower custom role) on a bring-your-own subnet; an internal load balancer needs <code>service.beta.kubernetes.io/azure-load-balancer-internal: "true"</code>, and a static IP in another resource group needs <code>service.beta.kubernetes.io/azure-load-balancer-resource-group</code>. Prefer the <code>service.beta.kubernetes.io/azure-load-balancer-ipv4</code> annotation to the deprecated <code>spec.loadBalancerIP</code>. On EKS, NLBs and ALBs come from the AWS Load Balancer Controller, so a missing or failing controller Pod leaves Services pending with no events from it. GKE's built-in controller reports its errors in the same Service events.</p>
+</aside>
+
+<div class="playbook">
+<h3 id="c32-pb-tls">Certificate not issued or expired</h3>
+<p><span class="sym">Waiting for HTTP-01 challenge propagation: wrong status code '404', expected '200'</span></p>
+<h4>What you see</h4>
+<pre class="term"><code>$ kubectl get certificate -n tidewater-prod
+NAME             READY   SECRET           AGE
+storefront-tls   False   storefront-tls   3h
+$ kubectl get challenges -n tidewater-prod
+NAME                                         STATE     DOMAIN                   AGE
+storefront-tls-1-2742941331-3312581212       pending   shop.tidewater.example   3h
+$ kubectl describe challenge storefront-tls-1-2742941331-3312581212 -n tidewater-prod | grep Reason
+  Reason:      Waiting for HTTP-01 challenge propagation: wrong status code '404', expected '200'</code></pre>
+<p>The other half of this playbook is the certificate that was issued once and then expired:</p>
+<pre class="term"><code>$ curl -sS https://shop.tidewater.example/ -o /dev/null
+curl: (60) SSL certificate problem: certificate has expired
+$ openssl s_client -connect shop.tidewater.example:443 -servername shop.tidewater.example &lt;/dev/null 2&gt;/dev/null | openssl x509 -noout -enddate
+notAfter=Dec  3 09:14:07 2026 GMT</code></pre>
+<h4>Diagnose</h4>
+<ol>
+<li>Walk cert-manager's chain from the top: Certificate, CertificateRequest, Order, Challenge (<a class="xref" href="#ch-15">Chapter 15</a>). The lowest object that is not ready holds the real reason.</li>
+<li>For HTTP-01, fetch the challenge URL from outside the cluster: <code>curl -i http://shop.tidewater.example/.well-known/acme-challenge/&lt;token&gt;</code>. A 404 means the solver route is not reachable: DNS still points elsewhere, the solver's Ingress or HTTPRoute is not attached to the Gateway, or a redirect or WAF rule eats the request.</li>
+<li>For DNS-01, check the TXT record (<code>dig +short TXT _acme-challenge.shop.tidewater.example</code>) and cert-manager's logs for DNS provider errors, usually permissions of its workload identity.</li>
+<li>For an expired certificate, compare the served expiry with the Secret's: <code>kubectl get secret storefront-tls -n tidewater-prod -o jsonpath='{.data.tls\.crt}' | base64 -d | openssl x509 -noout -enddate</code>. A fresh Secret with a stale served certificate means the consumer did not reload, or serves a different Secret.</li>
+</ol>
+<h4>Likely causes</h4>
+<ol>
+<li><strong>HTTP-01 solver not reachable</strong>: route not attached, DNS not yet cut over, HTTP blocked at the edge.</li>
+<li><strong>Renewal failing silently</strong> for weeks, with the Certificate <code>READY False</code> while the old certificate kept serving.</li>
+<li><strong>Consumer never reloads</strong>: an app that terminates TLS itself and reads the file only at startup.</li>
+<li><strong>A different certificate on the path</strong>: a CDN, Azure Front Door or a listener pointing at a manually created Secret.</li>
+<li><strong>ACME rate limits</strong> after repeated failed attempts.</li>
+</ol>
+<h4>Fix</h4>
+<p>Fix reachability or credentials, then let cert-manager retry; deleting the failed CertificateRequest triggers a fresh attempt. For an expired certificate whose Secret is already renewed, restart or reload the consumer.</p>
+<h4>Prevent</h4>
+<ul>
+<li>Alert when <code>certmanager_certificate_expiration_timestamp_seconds - time()</code> falls below 14 days, and when <code>certmanager_certificate_ready_status{condition="False"}</code> is 1 for more than an hour.</li>
+<li>Probe the certificate actually served at each public endpoint, not only the Secret.</li>
+</ul>
+</div>
+
+<aside class="note prod">
+<p class="note-t">In production</p>
+<p>Do not rely on your certificate authority to warn you. Let's Encrypt stopped sending expiry reminder emails in 2025, and public CAs are moving to shorter certificate lifetimes, so a renewal that fails quietly now bites sooner. The served-certificate probe and the cert-manager expiry alert are the two signals that catch every variant in this playbook.</p>
+</aside>

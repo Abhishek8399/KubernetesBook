@@ -1,0 +1,38 @@
+<h2 id="c26-build">Start with the responsibilities</h2>
+
+<p>A self-managed cluster needs reachable API endpoints, consensus storage, node bootstrapping, container runtimes, networking, DNS, storage drivers, certificates and monitoring. In a managed service the provider operates parts of that list. Write down who upgrades nodes, rotates each credential, backs up applications and responds when a provider component fails. A provider SLA is only one input to your service promise.</p>
+
+<p>Before installation reserve non-overlapping network ranges for nodes, Pods, Services and connected networks. Count addresses during surge. Identify the path to the API from administrators and build runners. Verify DNS, egress to registries and recovery access before restricting the old path.</p>
+
+<h2 id="c26-preflight">What might disappear?</h2>
+
+<p>Record the running versions of server, kubelets and add-ons. Review removal notices and the provider’s supported upgrade path for the exact source and destination. Check live API usage in audit metrics, including old clients that run monthly. Render future manifests and test webhooks, custom resources and backup tools against a staging cluster at the target version.</p>
+
+<pre class="code" data-lang="bash"><code>kubectl version
+kubectl get nodes -o wide
+kubectl get pdb -A
+kubectl get apiservices</code></pre>
+
+<p>A green staging Deployment is weak evidence if production has local volumes, strict placement or less spare capacity. Recreate those constraints and rehearse restoration. Validate certificate expiry and trust chains for webhooks and aggregated APIs too.</p>
+
+<h2 id="c26-sequence">One failure domain at a time</h2>
+
+<figure class="fig" id="c26-fig-8"><div class="fig-frame"><svg viewBox="0 0 618 108" role="img" aria-label="Every wave needs enough space for displaced work and a decision to continue."><rect class="d-cp" x="10" y="16" width="176" height="76" rx="10"/><text x="98" y="49" text-anchor="middle" class="t-h">Preflight</text><text x="98" y="70" text-anchor="middle" class="t-sm">Compatibility</text><path class="d-ln" d="M188 54h29" marker-end="url(#ah)"/><rect class="d-store" x="221" y="16" width="176" height="76" rx="10"/><text x="309" y="49" text-anchor="middle" class="t-h">Canary pool</text><text x="309" y="70" text-anchor="middle" class="t-sm">Drain and verify</text><path class="d-ln" d="M399 54h29" marker-end="url(#ah)"/><rect class="d-pod" x="432" y="16" width="176" height="76" rx="10"/><text x="520" y="49" text-anchor="middle" class="t-h">Expansion</text><text x="520" y="70" text-anchor="middle" class="t-sm">One wave at a time</text></svg></div><figcaption>Every wave needs enough space for displaced work and a decision to continue.</figcaption></figure>
+
+<p>Follow the supported control-plane sequence before bringing nodes to a newer minor. Never assume a downgrade exists. Keep a tested old node pool only where version skew permits. On the canary, stop new placements, request voluntary evictions and watch replacements. A drain can block on disruption budgets, unmanaged Pods or local data. Resolve the cause before proceeding.</p>
+
+<p>Compare DNS, storage attach, policy enforcement, ingress, workload identity, synthetic orders and p99 with the baseline. Stop expanding on unresolved regressions. A safe fallback can mean routing back to a compatible pool or a prepared replacement cluster.</p>
+
+<h2 id="c26-recovery">What a snapshot leaves out</h2>
+
+<p>For self-managed etcd, protect off-node snapshots and the encryption material needed by the authorized recovery team. Restore using the supported tools for that version into isolated infrastructure. Reestablish quorum and ensure controllers rebuild their view of state. An old snapshot can move revisions backward, which matters to watches. Use the documented revision-bump and compaction procedure where applicable.</p>
+
+<p>An etcd backup contains API state, not database volume contents. Reconcile external load balancers, disks, cloud identities and data recovery points before enabling writers. In managed clusters use the provider recovery process and your own independently tested application backups.</p>
+
+<aside class="note lab"><p class="note-t">Try it</p><p>Write a stop rule for a node upgrade. Example: pause after one node if any protected workload remains below its required ready count for five minutes or if a synthetic payment fails. Decide who can resume and which evidence they must see.</p></aside>
+
+<div class="recap"><p class="note-t">Keep this in mind</p><p>An upgrade plan is a sequence of measured decisions. A recovery plan must still work if a downgrade is unavailable.</p></div>
+
+<div class="quiz"><p class="note-t">Check your reasoning</p><details><summary>Why might the first replacement node fail before any Pod lands?</summary><p>Check subnet capacity, compute quota, node identity, image access and bootstrap connectivity before changing application manifests.</p></details></div>
+
+<p class="deeper"><a href="https://kubernetes.io/docs/tasks/administer-cluster/cluster-upgrade/">Go deeper · Cluster Lifecycle: Build, Upgrade, Maintain</a></p>

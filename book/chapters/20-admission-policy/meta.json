@@ -1,0 +1,8 @@
+{
+  "lede": "A policy designed to protect the cluster can block its own repair. Design a rule and its failure behavior together.",
+  "learn": [
+    "Choose validation or mutation",
+    "Reason about webhook outages",
+    "Roll out a rule with evidence"
+  ]
+}

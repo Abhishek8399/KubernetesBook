@@ -1,0 +1,34 @@
+<h2 id="c08-stable">The database remembers its name</h2>
+
+<p>A StatefulSet gives each Pod an ordinal such as <code>orders-db-0</code> and a stable network identity through its governing headless Service. A volumeClaimTemplate can allocate a separate claim per ordinal. After replacement the same ordinal can use its existing claim even if the Pod address changes.</p>
+
+<p>Ordered startup can prevent the next member starting until the previous one is ready. A readiness check that waits for all peers can therefore deadlock bootstrap. Design peer discovery separately from readiness for client traffic. Use the database’s supported election and replication protocol. Three database Pods with independent empty disks are three databases.</p>
+
+<h2 id="c08-daemon">Follow the machine</h2>
+
+<p>A DaemonSet runs a copy on each eligible node. Tidewater’s log agent must be near local log files. A node selector can restrict it to Linux nodes. A newly added node gets its own agent. A missing agent calls for a comparison of desired, current and ready counts, then labels, taints and events.</p>
+
+<pre class="code" data-lang="bash"><code>kubectl get daemonsets -A
+kubectl get nodes --show-labels</code></pre>
+
+<p>Privileged agents can read sensitive host data. Limit host mounts and access, set resource requests and include their overhead when sizing every new node.</p>
+
+<h2 id="c08-batch">Finish once, tolerate repeats</h2>
+
+<p>A Job tracks successful completions. Parallelism controls how many workers can run at once. A failed attempt can be retried up to its configured backoff policy. An active deadline bounds elapsed time. A CronJob creates Jobs on a schedule. Here is a schedule fragment for a report at 02:00 UTC.</p>
+
+<pre class="code" data-lang="yaml"><code>schedule: "0 2 * * *"
+timeZone: Etc/UTC
+concurrencyPolicy: Forbid
+startingDeadlineSeconds: 600
+successfulJobsHistoryLimit: 3</code></pre>
+
+<p>Forbid prevents overlap for this CronJob and can mean a missed run. A delayed controller has only a limited catch-up window. Neither setting guarantees exactly one external effect. Imagine a worker writes a report and dies before recording success. Its replacement must recognize the same reporting date.</p>
+
+<aside class="note lab"><p class="note-t">Try it</p><p>Give each report the unique key shop plus business date. Sketch two workers arriving together. Put the uniqueness rule in the durable store and publish only a completed report. Test a retry after the first worker writes half a file.</p></aside>
+
+<div class="recap"><p class="note-t">Keep this in mind</p><p>Use stable identities for distinct members, per-node placement for local work and completion tracking for finite work.</p></div>
+
+<div class="quiz"><p class="note-t">Check your reasoning</p><details><summary>Can a StatefulSet promote a replica after a failed primary on its own?</summary><p>It can replace a Pod. An application-aware system must decide which copy can accept writes and fence the old primary.</p></details><details><summary>Where do you look for a missing report?</summary><p>Look for the scheduled Job first. If it exists, inspect its Pods. If it does not, check suspension, time zone, deadline and the previous run.</p></details></div>
+
+<p class="deeper"><a href="https://kubernetes.io/docs/concepts/workloads/controllers/">Go deeper · StatefulSets, DaemonSets, Jobs and CronJobs</a></p>

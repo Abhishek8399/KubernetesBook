@@ -1,0 +1,38 @@
+<h2 id="c06-share">One address, one fate</h2>
+
+<p>Think of a Pod as a small apartment. Containers have separate rooms but share a street address. They can talk on localhost. Two servers cannot both bind the same address and TCP port. Files cross the boundary only through deliberately shared mounts or communication.</p>
+
+<p>A helper that renews a local file for exactly one server can live beside it. A payments service that needs to scale independently belongs elsewhere. If you cannot upgrade, schedule and replace both pieces together, do not put them in one Pod.</p>
+
+<p>Ordinary init containers finish in order before application containers start. They can prepare an emptyDir or check prerequisites. A native sidecar is an init container with <code>restartPolicy: Always</code> that keeps running. Waiting forever for an unavailable database in an init container simply moves the outage to initialization. Bound the wait and explain failures.</p>
+
+<h2 id="c06-probes">Three different questions</h2>
+
+<figure class="fig" id="c06-fig-5"><div class="fig-frame"><svg viewBox="0 0 618 108" role="img" aria-label="A startup probe gates the other checks. Liveness runs separately after startup."><rect class="d-cp" x="10" y="16" width="176" height="76" rx="10"/><text x="98" y="49" text-anchor="middle" class="t-h">Startup</text><text x="98" y="70" text-anchor="middle" class="t-sm">Has it started?</text><path class="d-ln" d="M188 54h29" marker-end="url(#ah)"/><rect class="d-store" x="221" y="16" width="176" height="76" rx="10"/><text x="309" y="49" text-anchor="middle" class="t-h">Readiness</text><text x="309" y="70" text-anchor="middle" class="t-sm">Can it serve?</text><path class="d-ln" d="M399 54h29" marker-end="url(#ah)"/><rect class="d-pod" x="432" y="16" width="176" height="76" rx="10"/><text x="520" y="49" text-anchor="middle" class="t-h">Endpoint</text><text x="520" y="70" text-anchor="middle" class="t-sm">Eligible for traffic</text></svg></div><figcaption>A startup probe gates the other checks. Liveness runs separately after startup.</figcaption></figure>
+
+<p>A startup probe allows a slow boot. A readiness failure normally takes this endpoint out of new Service traffic while the process keeps running. Repeated liveness failures restart the affected container when its restart policy allows. Liveness should detect a condition a restart can repair, such as a wedged event loop.</p>
+
+<pre class="code" data-lang="yaml"><code>startupProbe:
+  httpGet: {path: /started, port: http}
+  periodSeconds: 5
+  failureThreshold: 24
+readinessProbe:
+  httpGet: {path: /ready, port: http}
+  periodSeconds: 3
+livenessProbe:
+  httpGet: {path: /live, port: http}
+  periodSeconds: 10</code></pre>
+
+<p>This container fragment assumes a server that implements all three paths. Twenty-four five-second checks allow roughly two minutes of startup failures. Putting the same remote database check into liveness on every replica turns one database outage into a fleet of restarting clients.</p>
+
+<h2 id="c06-leave">Shutdown is a race</h2>
+
+<p>Deletion starts a grace period. The kubelet runs a configured preStop hook before requesting termination of a running container. That hook spends part of the same budget the process needs to finish. Meanwhile endpoint updates travel through other components. A client with an existing connection may still send work. Refuse new work safely, finish bounded requests and make retries safe. Test with a slow request during a rollout.</p>
+
+<aside class="note lab"><p class="note-t">Try it</p><p>In the Chapter 5 lab, change only the readiness path to <code>/missing</code> and apply the file to kind-codex. Inspect the new Pod’s events and restart count. The new process should stay alive while the rollout waits. Restore the path, apply again and wait for two ready replicas.</p></aside>
+
+<div class="recap"><p class="note-t">Keep this in mind</p><p>Choose a probe by what you want Kubernetes to do when the check fails.</p></div>
+
+<div class="quiz"><p class="note-t">Check your reasoning</p><details><summary>A Pod is Running and READY is 0/1. Should you restart it?</summary><p>Inspect the readiness failure and logs first. A wrong path or missing dependency will survive a restart.</p></details><details><summary>Does a container restart give the Pod a new UID?</summary><p>No. Check the restart counter. A replacement Pod gets a new UID.</p></details></div>
+
+<p class="deeper"><a href="https://kubernetes.io/docs/concepts/workloads/pods/pod-lifecycle/">Go deeper · Pods: The Atom of Kubernetes</a></p>

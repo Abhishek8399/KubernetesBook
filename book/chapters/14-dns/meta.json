@@ -1,0 +1,8 @@
+{
+  "lede": "One caller resolves checkout immediately. Another waits five seconds. Start with what each caller actually asked its resolver.",
+  "learn": [
+    "Expand a short name",
+    "Distinguish failure responses",
+    "Locate delay without guessing"
+  ]
+}

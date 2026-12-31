@@ -1,0 +1,208 @@
+<h2 id="c31-memory">Memory: OOM kills and runtime sizing</h2>
+
+<p>Memory cannot be throttled. When a container's cgroup reaches its memory limit and the kernel cannot reclaim enough page cache, the kernel kills a process (<a class="xref" href="#ch-10">Chapter 10</a> has the full mechanism). Three different deaths get confused in practice. A <dfn>cgroup OOM kill</dfn> happens when one container reaches its own limit; Last State says <code>OOMKilled</code> and the exit code is 137. A <dfn>system OOM kill</dfn> happens when the whole node runs out of memory before the kubelet reacts; the kubelet records a <code>SystemOOM</code> event on the node. A <dfn>kubelet eviction</dfn> happens when the kubelet sees the node crossing an eviction threshold and removes Pods on purpose; the Pod shows <code>Evicted</code> (see <a class="xref" href="#c31-pb-eviction">the eviction playbook</a>). And an out-of-memory error inside a runtime, such as <code>java.lang.OutOfMemoryError: Java heap space</code>, is none of these: the runtime hit its own internal ceiling while the container may have had memory to spare.</p>
+
+<div class="playbook">
+<h3 id="c31-pb-oomkilled">OOMKilled loop</h3>
+<p><span class="sym">Last State: Terminated  Reason: OOMKilled  Exit Code: 137</span></p>
+<h4>What you see</h4>
+<pre class="term"><code>$ kubectl get pods -n tidewater-prod -l app=payments
+NAME                        READY   STATUS             RESTARTS       AGE
+payments-6b7f4d9c8-2xkqp    0/1     CrashLoopBackOff   7 (3m1s ago)   52m
+payments-6b7f4d9c8-h8vzn    1/1     Running            6 (9m ago)     52m
+payments-6b7f4d9c8-tq4lr    0/1     OOMKilled          7 (1s ago)     52m
+$ kubectl describe pod payments-6b7f4d9c8-2xkqp -n tidewater-prod | grep -A 6 "Last State"
+    Last State:     Terminated
+      Reason:       OOMKilled
+      Exit Code:    137
+      Started:      Sat, 26 Dec 2026 10:41:17 +0000
+      Finished:     Sat, 26 Dec 2026 10:47:52 +0000
+    Ready:          False
+    Restart Count:  7
+$ kubectl top pod -n tidewater-prod -l app=payments --containers
+POD                        NAME       CPU(cores)   MEMORY(bytes)
+payments-6b7f4d9c8-h8vzn   payments   612m         1967Mi</code></pre>
+<h4>Diagnose</h4>
+<ol>
+<li>Confirm the reason is <code>OOMKilled</code>. An exit code of 137 with reason <code>Error</code> is a SIGKILL from somewhere else, most often the kubelet ending a container that ignored SIGTERM during a liveness restart.</li>
+<li>Compare the limit with the working set over time, not a single <code>kubectl top</code>: <code>container_memory_working_set_bytes{namespace="tidewater-prod",container="payments"}</code> against <code>kube_pod_container_resource_limits{resource="memory",container="payments"}</code>. A sawtooth that climbs to the limit every few hours is a leak; a flat line with spikes is load or a batch operation.</li>
+<li>Check the node's kernel log to see which process died, which matters in multi-process containers. Open a shell on the node with <code>kubectl debug node/aks-user-27384910-vmss000002 -it --image=busybox:1.36</code>, run <code>chroot /host</code>, then <code>dmesg -T | grep -i "out of memory"</code>; you see lines such as <code>Memory cgroup out of memory: Killed process 23817 (java)</code>.</li>
+<li>Rule out the node: <code>kubectl get events -A --field-selector reason=SystemOOM</code>. A system OOM means the node, not this container's limit, ran out.</li>
+<li>Look for memory you did not count: an <code>emptyDir</code> with <code>medium: Memory</code> and any tmpfs writes are charged to the container's cgroup (<a class="xref" href="#ch-18">Chapter 18</a>).</li>
+</ol>
+<h4>Likely causes</h4>
+<ol>
+<li><strong>The limit is below the real peak</strong>, because it was sized from average usage or traffic has grown since.</li>
+<li><strong>The runtime is not sized to the limit</strong>: a JVM heap plus everything outside the heap exceeds it, or Node.js picks a heap ceiling that does not match. See <a class="xref" href="#c31-pb-runtime-memory">the next playbook</a>.</li>
+<li><strong>A genuine leak</strong>, which restarts hide. Seven restarts a day at the same interval is a leak with a timer.</li>
+<li><strong>Memory-backed volumes or large in-memory caches</strong> that grow with data rather than traffic.</li>
+</ol>
+<h4>Fix</h4>
+<ul>
+<li>Raise the memory limit in the Deployment, and set the request equal to it for a latency-critical service so the Pod is Guaranteed and the scheduler reserves what it will use.</li>
+<li>For immediate relief on one Pod, resize it in place without a restart <span class="ver">v1.35+</span> (stable): <code>kubectl patch pod payments-6b7f4d9c8-h8vzn -n tidewater-prod --subresource resize --patch '{"spec":{"containers":[{"name":"payments","resources":{"requests":{"memory":"3Gi"},"limits":{"memory":"3Gi"}}}]}}'</code>. The ReplicaSet does not revert it, but the next rollout uses the template, so fix the template too.</li>
+<li>For a leak, capture evidence before the next kill: a heap dump on out-of-memory, or periodic profiles, then fix the code. Raising the limit only stretches the interval.</li>
+</ul>
+<h4>Prevent</h4>
+<ul>
+<li>Alert at 90% of the limit on the working set, and on <code>kube_pod_container_status_last_terminated_reason{reason="OOMKilled"}</code> so OOM restarts are visible even when the service stays up.</li>
+<li>Load test at production limits, with production data volumes, before raising traffic.</li>
+</ul>
+</div>
+
+<aside class="note deep">
+<p class="note-t">Under the hood: who gets killed, and why it changed</p>
+<p>On cgroup v2 the container's limit is the cgroup's <code>memory.max</code>. When usage reaches it and reclaim fails, the kernel's OOM killer picks a victim inside that cgroup and increments the <code>oom_kill</code> counter in <code>memory.events</code>; the runtime sees the counter and reports <code>OOMKilled</code>. Since v1.28 the kubelet also sets <code>memory.oom.group</code> to 1 on each container's cgroup, so the kernel kills every process in the container together. Before that, a container with a supervisor and workers (gunicorn, PHP-FPM, a Node.js cluster) could lose one worker, respawn it, and never restart, so the OOM was invisible. Teams moving to cgroup v2 nodes often see OOMKilled restarts appear "suddenly" for this reason. The kubelet setting <code>singleProcessOOMKill: true</code> <span class="ver">v1.32+</span> restores the old per-process behaviour if an application depends on it.</p>
+</aside>
+
+<div class="playbook">
+<h3 id="c31-pb-runtime-memory">JVM and Node.js memory sizing in containers</h3>
+<p><span class="sym">java.lang.OutOfMemoryError: Java heap space</span></p>
+<p>Managed runtimes have their own memory ceiling, and it is not the container limit. Get the two out of step and you see one of two opposite failures. If the runtime ceiling is too high, the container is OOM-killed while heap graphs look healthy, because memory outside the heap pushed the process over the limit. If it is too low, the runtime throws its own out-of-memory error while the container uses a fraction of its limit. <a class="xref" href="#c31-fig-jvm-memory"></a> shows where the memory of a JVM in a container goes.</p>
+<figure class="fig" id="c31-fig-jvm-memory">
+<div class="fig-frame">
+<svg viewBox="0 0 960 500" role="img" aria-label="Two stacked columns show a JVM's memory in a 2 GiB container. With MaxRAMPercentage 75, a 1,536 MiB heap plus metaspace, code cache, direct buffers, thread stacks and GC structures totals 2,512 MiB and crosses the 2 GiB limit. With MaxRAMPercentage 50, a 1,024 MiB heap plus the same areas totals 1,824 MiB and leaves 224 MiB of headroom.">
+  <!-- column A: 75% -->
+  <rect class="d-pod" x="240" y="194" width="120" height="246"/>
+  <rect class="d-store" x="240" y="163" width="120" height="31"/>
+  <rect class="d-cp" x="240" y="125" width="120" height="38"/>
+  <rect class="d-net" x="240" y="84" width="120" height="41"/>
+  <rect class="d-soft" x="240" y="58" width="120" height="26"/>
+  <rect class="d-box" x="240" y="38" width="120" height="20"/>
+  <text class="t-sm t-end" x="220" y="321">Java heap 1,536 MiB</text>
+  <text class="t-sm t-end" x="220" y="183">Metaspace 192 MiB</text>
+  <text class="t-sm t-end" x="220" y="148">Code cache 240 MiB</text>
+  <text class="t-sm t-end" x="220" y="109">Direct buffers 256 MiB</text>
+  <text class="t-sm t-end" x="220" y="75">Threads 160 MiB</text>
+  <text class="t-sm t-end" x="220" y="52">GC, other 128 MiB</text>
+
+  <!-- column B: 50% -->
+  <rect class="d-pod" x="700" y="276" width="120" height="164"/>
+  <rect class="d-store" x="700" y="245" width="120" height="31"/>
+  <rect class="d-cp" x="700" y="225" width="120" height="20"/>
+  <rect class="d-net" x="700" y="194" width="120" height="31"/>
+  <rect class="d-soft" x="700" y="168" width="120" height="26"/>
+  <rect class="d-box" x="700" y="148" width="120" height="20"/>
+  <rect class="d-zone" x="700" y="112" width="120" height="36"/>
+  <text class="t-sm t-end" x="680" y="362">Java heap 1,024 MiB</text>
+  <text class="t-sm t-end" x="680" y="265">Metaspace 192 MiB</text>
+  <text class="t-sm t-end" x="680" y="239">Code cache 128 MiB</text>
+  <text class="t-sm t-end" x="680" y="214">Direct buffers 192 MiB</text>
+  <text class="t-sm t-end" x="680" y="185">Threads 160 MiB</text>
+  <text class="t-sm t-end" x="680" y="162">GC, other 128 MiB</text>
+  <text class="t-sm t-end t-acc" x="680" y="134">Headroom 224 MiB</text>
+
+  <!-- limit lines -->
+  <line class="d-ln bad dash" x1="236" y1="112" x2="364" y2="112"/>
+  <text class="t-sm t-b t-bad" x="376" y="108">2 GiB limit</text>
+  <text class="t-sm t-bad" x="376" y="126">crossed: OOMKilled</text>
+  <line class="d-ln bad dash" x1="696" y1="112" x2="824" y2="112"/>
+  <text class="t-sm t-b t-bad" x="836" y="116">2 GiB limit</text>
+
+  <!-- baseline and titles -->
+  <line class="d-ln thin" x1="224" y1="440" x2="376" y2="440"/>
+  <line class="d-ln thin" x1="684" y1="440" x2="836" y2="440"/>
+  <text class="t-mono t-mid" x="300" y="464">MaxRAMPercentage=75</text>
+  <text class="t-sm t-mid" x="300" y="484">total 2,512 MiB</text>
+  <text class="t-mono t-mid" x="760" y="464">MaxRAMPercentage=50</text>
+  <text class="t-sm t-mid" x="760" y="484">total 1,824 MiB</text>
+</svg>
+</div>
+<figcaption>The heap is only part of a JVM's footprint. At 75% the non-heap areas push the process past the cgroup limit even though the heap never fills; at 50% the same service fits with room to spare. Measure the non-heap areas before choosing the percentage.</figcaption>
+</figure>
+<h4>What you see</h4>
+<pre class="term"><code>$ kubectl logs payments-6b7f4d9c8-h8vzn -n tidewater-prod | grep OutOfMemoryError | tail -1
+Exception in thread "http-nio-8080-exec-7" java.lang.OutOfMemoryError: Java heap space
+$ kubectl exec payments-6b7f4d9c8-h8vzn -n tidewater-prod -- jcmd 1 VM.flags -all | grep -E ' (MaxHeapSize|MaxRAMPercentage) '
+   size_t MaxHeapSize                              = 536870912                                 {product} {ergonomic}
+   double MaxRAMPercentage                         = 25.000000                                 {product} {default}</code></pre>
+<p>Here the JVM is running on its default: <code>MaxRAMPercentage</code> is 25, so a container with a 2 Gi limit gets a 512 MiB heap and leaves three quarters of its memory unused.</p>
+<h4>Diagnose</h4>
+<ol>
+<li>Ask the runtime what it thinks its ceiling is. JVM: <code>jcmd 1 VM.flags -all</code> (needs a JDK image; without <code>-all</code> it hides flags left at their defaults) or a throwaway <code>java -XX:+PrintFlagsFinal -version</code> run in the same container, which picks up <code>JAVA_TOOL_OPTIONS</code>. Node.js: <code>kubectl exec storefront-7d4f8b6c9-p2kxm -n tidewater-prod -- node -e "console.log(require('v8').getHeapStatistics().heap_size_limit / 1048576)"</code> prints the heap ceiling in MiB.</li>
+<li>Measure what lives outside the heap. Start the JVM with <code>-XX:NativeMemoryTracking=summary</code> and run <code>jcmd 1 VM.native_memory summary</code>; it lists heap, class metadata, threads, code cache, GC structures and internal or direct memory separately.</li>
+<li>Compare the container's working set with heap used. A working set far above the heap points at native memory: thread stacks, direct buffers (Netty), JNI libraries, or Node.js <code>Buffer</code> data, which lives outside the V8 heap.</li>
+<li>Count processes: a Node.js service run under a process manager with four workers has four heaps.</li>
+</ol>
+<h4>Likely causes</h4>
+<ol>
+<li><strong>A heap sized as if it were the only thing in the container</strong>: <code>-Xmx</code> equal to the limit, or <code>MaxRAMPercentage</code> of 75 to 90 with large non-heap areas.</li>
+<li><strong>The JVM default of 25%</strong>, which produces heap errors in a container that has memory to spare.</li>
+<li><strong>Growth outside the heap</strong>: a thread pool without a bound (each thread has its own stack), direct buffers, or metaspace growth from class loading.</li>
+<li><strong>Node.js heap defaults that do not match the limit</strong>. Node.js derives its default heap ceiling from the memory it detects, and that formula has changed across releases, so never rely on it in a container.</li>
+<li><strong>An old JDK without container support</strong> (before 8u191), which sizes itself from the node's memory.</li>
+</ol>
+<h4>Fix</h4>
+<p>Set the runtime ceiling explicitly, leaving room for everything else. For the JVM, start at 50% and adjust with NMT measurements; cap the areas that can grow:</p>
+<pre class="code" data-lang="yaml" data-title="payments-memory.yaml" data-hl="20-27"><code>apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: payments
+  namespace: tidewater-prod
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: payments
+  template:
+    metadata:
+      labels:
+        app: payments
+    spec:
+      containers:
+        - name: payments
+          image: ghcr.io/tidewater/payments:2.4.1
+          env:
+            - name: JAVA_TOOL_OPTIONS
+              value: >-
+                -XX:MaxRAMPercentage=50
+                -XX:MaxMetaspaceSize=256m
+                -XX:MaxDirectMemorySize=192m
+                -XX:ReservedCodeCacheSize=128m
+                -XX:+ExitOnOutOfMemoryError
+                -XX:NativeMemoryTracking=summary
+          resources:
+            requests:
+              cpu: "1"
+              memory: 2Gi
+            limits:
+              memory: 2Gi</code></pre>
+<p><code>-XX:+ExitOnOutOfMemoryError</code> makes the JVM exit on a heap error instead of limping on in a broken state, so the kubelet restarts it and your restart alerts fire. For Node.js, set <code>NODE_OPTIONS=--max-old-space-size=1536</code> (MiB) for a 2 Gi limit, about 75%, and run one Node.js process per container so each heap has its own limit. For Go, set <code>GOMEMLIMIT</code> a little below the limit (<a class="xref" href="#ch-25">Chapter 25</a>).</p>
+<h4>Prevent</h4>
+<ul>
+<li>Ship the runtime flags in your organisation's base image or Helm library chart, so every service starts from sane values.</li>
+<li>Graph heap used, non-heap and working set on one panel for every JVM service; the gap between them is where the next OOM comes from.</li>
+</ul>
+</div>
+
+<aside class="note prod">
+<p class="note-t">In production: heap dumps fill disks</p>
+<p><code>-XX:+HeapDumpOnOutOfMemoryError</code> is valuable, but a 1 GiB heap writes a 1 GiB file. Written to the container's own filesystem or an <code>emptyDir</code>, it counts against the Pod's ephemeral storage and can get the Pod evicted or fill the node's disk. Point <code>-XX:HeapDumpPath</code> at an <code>emptyDir</code> with a <code>sizeLimit</code> and copy dumps off promptly, or at a volume meant for them.</p>
+</aside>
+
+<aside class="note lab">
+<p class="note-t">Try it: watch an OOM kill</p>
+<p>Apply this Pod, which allocates 250 MB against a 200 Mi limit. It uses the same stress image as the Kubernetes documentation's memory exercise.</p>
+<pre class="code" data-lang="yaml" data-title="memory-hog.yaml"><code>apiVersion: v1
+kind: Pod
+metadata:
+  name: memory-hog
+  namespace: tidewater
+spec:
+  containers:
+    - name: stress
+      image: polinux/stress
+      command: ["stress"]
+      args: ["--vm", "1", "--vm-bytes", "250M", "--vm-hang", "1"]
+      resources:
+        requests:
+          memory: 100Mi
+        limits:
+          memory: 200Mi</code></pre>
+<pre class="term"><code>$ kubectl apply -f memory-hog.yaml
+$ kubectl get pod memory-hog -n tidewater -o wide -w
+$ kubectl describe pod memory-hog -n tidewater | grep -A 3 "Last State"
+$ docker exec codex-worker2 dmesg | grep -i "killed process" | tail -1
+$ kubectl delete pod memory-hog -n tidewater</code></pre>
+<p>Watch the status cycle through <code>OOMKilled</code> and <code>CrashLoopBackOff</code> as the back-off grows. Use the node name from <code>-o wide</code> in the <code>docker exec</code> command; the kernel line names the <code>stress</code> process. Change <code>--vm-bytes</code> to <code>150M</code> and the Pod runs happily.</p>
+</aside>

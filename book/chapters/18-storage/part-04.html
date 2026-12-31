@@ -1,0 +1,202 @@
+<h2 id="c18-csi">CSI: how storage plugs into Kubernetes</h2>
+
+<p>Kubernetes itself knows nothing about Azure disks, NetApp filers or Ceph. It talks to all of them through one interface. The <dfn>Container Storage Interface</dfn> (CSI) is a gRPC specification that a storage vendor implements once, as a <dfn>CSI driver</dfn>, and that any container orchestrator can call. Before CSI, volume plugins were compiled into Kubernetes itself ("in-tree"). A bug in the Azure disk code needed a Kubernetes release to fix, and every new storage system needed code merged into the core. The in-tree cloud plugins have since been migrated to CSI drivers and removed. PVs that still name the old types, such as <code>azureDisk</code>, are translated into calls to the matching CSI driver by <dfn>CSI migration</dfn>.</p>
+
+<h3 id="c18-csi-services">Three gRPC services</h3>
+
+<p>A CSI driver serves up to three gRPC services over a Unix socket. The split follows where the work has to happen: some operations need cloud API credentials and run once per cluster, others must run on the node where the disk appears.</p>
+
+<div class="tbl-wrap">
+<table>
+<thead><tr><th>Service</th><th>Runs in</th><th>Key calls</th></tr></thead>
+<tbody>
+<tr><td>Identity</td><td>Every driver process</td><td><code>GetPluginInfo</code>, <code>GetPluginCapabilities</code>, <code>Probe</code></td></tr>
+<tr><td>Controller</td><td>The controller plugin: a Deployment, usually two replicas with leader election</td><td><code>CreateVolume</code> / <code>DeleteVolume</code>, <code>ControllerPublishVolume</code> / <code>ControllerUnpublishVolume</code> (attach and detach), <code>ControllerExpandVolume</code>, <code>CreateSnapshot</code>, <code>ControllerModifyVolume</code></td></tr>
+<tr><td>Node</td><td>The node plugin: a privileged DaemonSet Pod on every node</td><td><code>NodeStageVolume</code> / <code>NodeUnstageVolume</code>, <code>NodePublishVolume</code> / <code>NodeUnpublishVolume</code>, <code>NodeExpandVolume</code>, <code>NodeGetVolumeStats</code>, <code>NodeGetInfo</code></td></tr>
+</tbody>
+</table>
+</div>
+
+<h3 id="c18-csi-sidecars">The controller plugin and its sidecars</h3>
+
+<p>The CSI specification is deliberately neutral. A driver knows how to create an Azure disk, but not what a PVC is. The translation is done by <dfn>CSI sidecars</dfn>: small, Kubernetes-aware containers maintained by SIG Storage that run next to the driver in the same Pod, watch Kubernetes objects, and turn changes into gRPC calls on the shared socket.</p>
+
+<dl class="kv">
+  <dt>external-provisioner</dt><dd>Watches claims addressed to its driver. Calls <code>CreateVolume</code> and creates the PV, or calls <code>DeleteVolume</code> when a <code>Delete</code> PV is released.</dd>
+  <dt>external-attacher</dt><dd>Watches VolumeAttachment objects. Calls <code>ControllerPublishVolume</code> to attach the disk to a VM and records <code>status.attached: true</code>.</dd>
+  <dt>external-resizer</dt><dd>Watches for claims whose requested size grew and calls <code>ControllerExpandVolume</code>. It also handles VolumeAttributesClass changes through <code>ControllerModifyVolume</code>.</dd>
+  <dt>external-snapshotter</dt><dd>Calls <code>CreateSnapshot</code> and <code>DeleteSnapshot</code>. It works with a separate, cluster-wide snapshot controller covered in <a class="xref" href="#c18-snapshots"></a>.</dd>
+  <dt>livenessprobe</dt><dd>Turns the driver's <code>Probe</code> call into an HTTP health endpoint for the kubelet.</dd>
+</dl>
+
+<p>The node plugin is simpler. It runs the driver's node service plus one sidecar, the <dfn>node-driver-registrar</dfn>, which tells the kubelet where the driver's socket is by dropping a registration socket into <code>/var/lib/kubelet/plugins_registry/</code>. The kubelet then calls the driver directly. The node plugin is privileged and mounts <code>/var/lib/kubelet</code> with bidirectional mount propagation, so the mounts it creates are visible to the host and to other Pods. <a class="xref" href="#c18-fig-csi-architecture"></a> puts the pieces together.</p>
+
+<figure class="fig" id="c18-fig-csi-architecture">
+<div class="fig-frame">
+<svg viewBox="0 0 960 472" role="img" aria-label="CSI architecture: the controller plugin Pod runs four Kubernetes sidecars that watch the API server and call the CSI driver's controller service over a socket; the driver calls the Azure API, which attaches the disk to the node's VM. On the node, the node-driver-registrar registers the node plugin with the kubelet, and the kubelet calls NodeStage and NodePublish on the driver's node service, which formats and mounts the disk.">
+  <rect class="d-cp" x="336" y="24" width="288" height="56" rx="8"/>
+  <text class="t-b t-mid" x="480" y="48">kube-apiserver</text>
+  <text class="t-sm t-mid" x="480" y="66">PVC · PV · VolumeAttachment · CSINode</text>
+
+  <rect class="d-zone-fill" x="16" y="128" width="448" height="248" rx="10"/>
+  <text class="t-cap" x="32" y="150">Controller plugin Pod</text>
+  <rect class="d-cp" x="32" y="164" width="184" height="36" rx="6"/>
+  <text class="t-mid" x="124" y="187">external-provisioner</text>
+  <rect class="d-cp" x="32" y="208" width="184" height="36" rx="6"/>
+  <text class="t-mid" x="124" y="231">external-attacher</text>
+  <rect class="d-cp" x="32" y="252" width="184" height="36" rx="6"/>
+  <text class="t-mid" x="124" y="275">external-resizer</text>
+  <rect class="d-cp" x="32" y="296" width="184" height="36" rx="6"/>
+  <text class="t-mid" x="124" y="319">external-snapshotter</text>
+  <line class="d-ln thin" x1="216" y1="182" x2="244" y2="182"/>
+  <line class="d-ln thin" x1="216" y1="226" x2="244" y2="226"/>
+  <line class="d-ln thin" x1="216" y1="270" x2="244" y2="270"/>
+  <line class="d-ln thin" x1="216" y1="314" x2="244" y2="314"/>
+  <line class="d-ln thin" x1="244" y1="182" x2="244" y2="314"/>
+  <line class="d-ln" x1="244" y1="248" x2="276" y2="248" marker-end="url(#ah)"/>
+  <rect class="d-store" x="280" y="200" width="168" height="96" rx="8"/>
+  <text class="t-b t-mid" x="364" y="228">CSI driver</text>
+  <text class="t-sm t-mid" x="364" y="248">controller service</text>
+  <text class="t-xs t-mid" x="364" y="270">listens on csi.sock</text>
+
+  <rect class="d-box" x="280" y="398" width="168" height="44" rx="8"/>
+  <text class="t-b t-mid" x="364" y="425">Azure API</text>
+  <line class="d-ln" x1="364" y1="296" x2="364" y2="394" marker-end="url(#ah)"/>
+  <text class="t-sm" x="372" y="352">API calls</text>
+
+  <rect class="d-zone" x="488" y="128" width="456" height="328" rx="10"/>
+  <text class="t-cap" x="504" y="150">Node</text>
+  <rect class="d-cp" x="528" y="168" width="160" height="56" rx="8"/>
+  <text class="t-b t-mid" x="608" y="201">kubelet</text>
+  <rect class="d-zone-fill" x="512" y="248" width="416" height="120" rx="10"/>
+  <rect class="d-cp" x="528" y="288" width="176" height="48" rx="6"/>
+  <text class="t-sm t-mid" x="616" y="317">node-driver-registrar</text>
+  <rect class="d-store" x="736" y="288" width="176" height="48" rx="6"/>
+  <text class="t-b t-mid" x="824" y="309">CSI driver</text>
+  <text class="t-sm t-mid" x="824" y="326">node service</text>
+  <text class="t-cap" x="528" y="358">Node plugin Pod</text>
+  <rect class="d-store" x="736" y="400" width="176" height="40" rx="6"/>
+  <text class="t-mid" x="824" y="425">attached disk</text>
+
+  <path class="d-ln acc" d="M124 128 V52 H332" marker-end="url(#ah-acc)"/>
+  <text class="t-sm t-acc" x="140" y="44">watch, create, update</text>
+  <line class="d-ln acc" x1="608" y1="168" x2="608" y2="84" marker-end="url(#ah-acc)"/>
+  <text class="t-sm t-acc" x="616" y="112">watch, write CSINode</text>
+  <line class="d-ln" x1="616" y1="288" x2="616" y2="228" marker-end="url(#ah)"/>
+  <text class="t-sm" x="624" y="268">registers</text>
+  <path class="d-ln sig" d="M688 196 H824 V284" marker-end="url(#ah-sig)"/>
+  <text class="t-sm t-sig" x="700" y="188">NodeStage, NodePublish</text>
+  <line class="d-ln" x1="824" y1="336" x2="824" y2="396" marker-end="url(#ah)"/>
+  <text class="t-sm" x="832" y="384">format, mount</text>
+  <line class="d-ln brass" x1="448" y1="420" x2="732" y2="420" marker-end="url(#ah-brass)"/>
+  <text class="t-sm t-brass" x="500" y="412">attaches disk to the VM</text>
+</svg>
+</div>
+<figcaption>The driver never watches Kubernetes. Sidecars watch the API server and call the controller service; the kubelet calls the node service. The cloud API does the physical attach, and the node service turns the new block device into a mounted file system.</figcaption>
+</figure>
+
+<h3 id="c18-csi-objects">CSIDriver, CSINode and VolumeAttachment</h3>
+
+<p>Three API objects make the driver's state visible to the rest of Kubernetes. A <dfn>CSIDriver</dfn> object, installed with the driver, declares how Kubernetes should treat it: <code>attachRequired</code> (false for file shares, which have no attach step), <code>fsGroupPolicy</code> (whether the kubelet may change file ownership, see <a class="xref" href="#c18-fsgroup"></a>), <code>podInfoOnMount</code> and the supported <code>volumeLifecycleModes</code>. A <dfn>CSINode</dfn> object, written by the kubelet for each node after registration, lists the drivers on that node with their node IDs, topology keys and <code>allocatable.count</code>: how many volumes of that driver the node can attach. The scheduler reads that count and will not place a Pod on a node that would exceed it.</p>
+
+<pre class="term"><code>$ kubectl get csidriver -o custom-columns=NAME:.metadata.name,ATTACH:.spec.attachRequired
+NAME                 ATTACH
+disk.csi.azure.com   true
+file.csi.azure.com   false
+$ kubectl get csinode aks-db-27384910-vmss000001 -o jsonpath='{.spec.drivers[?(@.name=="disk.csi.azure.com")].allocatable.count}{"\n"}'
+16</code></pre>
+
+<p>The node above is a <code>Standard_D8s_v5</code>, which Azure allows 16 data disks. From <span class="ver">v1.36 stable</span> a driver can ask the kubelet to refresh that count periodically, so disks attached outside Kubernetes no longer cause surprise attach failures.</p>
+
+<p>A <dfn>VolumeAttachment</dfn> is a cluster-scoped record of one intent: "attach this PV to this node". The <dfn>attach/detach controller</dfn> in kube-controller-manager creates one when a Pod using an attachable volume is scheduled to a node, and deletes it when no Pod on that node needs the volume any more. The external-attacher does the actual work and reports the result.</p>
+
+<pre class="term"><code>$ kubectl get volumeattachment
+NAME                                                                   ATTACHER             PV                                         NODE                         ATTACHED   AGE
+csi-5b0e2a6c1f9d8e7b4a3c2d1e0f9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d3e2f1a   disk.csi.azure.com   pvc-6f1d2c3a-8e4b-4a7f-9c1e-2b5d8a7f3e90   aks-db-27384910-vmss000001   true       41d</code></pre>
+
+<h3 id="c18-csi-sequence">From claim to mounted volume</h3>
+
+<p><a class="xref" href="#c18-fig-csi-sequence"></a> follows <code>data-orders-db-0</code> through all three phases. Notice that every arrow goes through the API server. No component calls another directly; each one watches objects and writes its result back for the next one to see.</p>
+
+<figure class="fig" id="c18-fig-csi-sequence">
+<div class="fig-frame">
+<svg viewBox="0 0 960 600" role="img" aria-label="Sequence diagram in three phases. Provision: the scheduler sets selected-node, the external-provisioner sees the unbound claim, calls CreateVolume and creates a PV, then the scheduler binds the Pod. Attach: the attach/detach controller creates a VolumeAttachment, the external-attacher calls ControllerPublishVolume and sets attached true. Mount: the kubelet sees the attached volume and calls NodeStageVolume, then NodePublishVolume, then starts the container.">
+  <rect class="d-soft" x="16" y="80" width="928" height="176" rx="8"/>
+  <rect class="d-soft" x="16" y="264" width="928" height="176" rx="8"/>
+  <rect class="d-soft" x="16" y="448" width="928" height="136" rx="8"/>
+  <text class="t-cap" x="24" y="104">Provision</text>
+  <text class="t-cap" x="24" y="288">Attach</text>
+  <text class="t-cap" x="24" y="472">Mount</text>
+
+  <rect class="d-cp" x="80" y="16" width="112" height="48" rx="8"/>
+  <text class="t-b t-mid" x="136" y="45">API server</text>
+  <rect class="d-cp" x="200" y="16" width="112" height="48" rx="8"/>
+  <text class="t-b t-mid" x="256" y="45">scheduler</text>
+  <rect class="d-cp" x="320" y="16" width="112" height="48" rx="8"/>
+  <text class="t-sm t-mid" x="376" y="36">external-</text>
+  <text class="t-sm t-mid" x="376" y="52">provisioner</text>
+  <rect class="d-cp" x="440" y="16" width="112" height="48" rx="8"/>
+  <text class="t-sm t-mid" x="496" y="36">attach/detach</text>
+  <text class="t-sm t-mid" x="496" y="52">controller</text>
+  <rect class="d-cp" x="560" y="16" width="112" height="48" rx="8"/>
+  <text class="t-sm t-mid" x="616" y="36">external-</text>
+  <text class="t-sm t-mid" x="616" y="52">attacher</text>
+  <rect class="d-cp" x="680" y="16" width="112" height="48" rx="8"/>
+  <text class="t-b t-mid" x="736" y="45">kubelet</text>
+  <rect class="d-store" x="800" y="16" width="112" height="48" rx="8"/>
+  <text class="t-sm t-mid" x="856" y="36">CSI node</text>
+  <text class="t-sm t-mid" x="856" y="52">plugin</text>
+
+  <line class="d-ln thin dash" x1="136" y1="64" x2="136" y2="584"/>
+  <line class="d-ln thin dash" x1="256" y1="64" x2="256" y2="584"/>
+  <line class="d-ln thin dash" x1="376" y1="64" x2="376" y2="584"/>
+  <line class="d-ln thin dash" x1="496" y1="64" x2="496" y2="584"/>
+  <line class="d-ln thin dash" x1="616" y1="64" x2="616" y2="584"/>
+  <line class="d-ln thin dash" x1="736" y1="64" x2="736" y2="584"/>
+  <line class="d-ln thin dash" x1="856" y1="64" x2="856" y2="584"/>
+
+  <line class="d-ln" x1="256" y1="100" x2="140" y2="100" marker-end="url(#ah)"/>
+  <text class="t-sm" x="148" y="92">selected-node</text>
+  <line class="d-ln" x1="136" y1="136" x2="372" y2="136" marker-end="url(#ah)"/>
+  <text class="t-sm" x="148" y="128">unbound PVC</text>
+  <rect class="d-store" x="370" y="160" width="12" height="24" rx="2"/>
+  <text class="t-sm t-b" x="392" y="176">CreateVolume</text>
+  <line class="d-ln" x1="376" y1="208" x2="140" y2="208" marker-end="url(#ah)"/>
+  <text class="t-sm" x="268" y="200">create PV</text>
+  <line class="d-ln" x1="256" y1="244" x2="140" y2="244" marker-end="url(#ah)"/>
+  <text class="t-sm" x="148" y="236">bind Pod</text>
+
+  <line class="d-ln" x1="136" y1="292" x2="492" y2="292" marker-end="url(#ah)"/>
+  <text class="t-sm" x="148" y="284">Pod needs disk</text>
+  <line class="d-ln brass" x1="496" y1="328" x2="140" y2="328" marker-end="url(#ah-brass)"/>
+  <text class="t-xs t-brass" x="386" y="320">VolumeAttachment</text>
+  <line class="d-ln brass" x1="136" y1="364" x2="612" y2="364" marker-end="url(#ah-brass)"/>
+  <text class="t-xs t-brass" x="148" y="356">VolumeAttachment</text>
+  <rect class="d-store" x="610" y="380" width="12" height="24" rx="2"/>
+  <text class="t-xs t-b" x="630" y="396">ControllerPublish</text>
+  <line class="d-ln brass" x1="616" y1="424" x2="140" y2="424" marker-end="url(#ah-brass)"/>
+  <text class="t-sm t-brass" x="508" y="416">attached: true</text>
+
+  <line class="d-ln sig" x1="136" y1="476" x2="732" y2="476" marker-end="url(#ah-sig)"/>
+  <text class="t-sm t-sig" x="148" y="468">volume attached</text>
+  <line class="d-ln sig" x1="736" y1="512" x2="852" y2="512" marker-end="url(#ah-sig)"/>
+  <text class="t-sm t-b t-sig" x="748" y="504">NodeStage</text>
+  <line class="d-ln sig" x1="736" y1="548" x2="852" y2="548" marker-end="url(#ah-sig)"/>
+  <text class="t-sm t-b t-sig" x="748" y="540">NodePublish</text>
+  <rect class="d-pod" x="730" y="560" width="12" height="20" rx="2"/>
+  <text class="t-sm" x="752" y="575">run container</text>
+</svg>
+</div>
+<figcaption>Provisioning, attaching and mounting are three separate hand-offs through the API server. A volume stuck at any point shows up as the last object in the chain that was written: an unbound claim, a VolumeAttachment with <code>attached: false</code>, or a mount error on the Pod.</figcaption>
+</figure>
+
+<h3 id="c18-stage-publish">NodeStage and NodePublish: why mounting takes two steps</h3>
+
+<p>The kubelet mounts a block volume in two steps because one disk on a node may serve several Pods. <code>NodeStageVolume</code> runs once per volume per node. The driver finds the newly attached block device, formats it if it is blank, checks the file system, and mounts it at a global staging directory under <code>/var/lib/kubelet/plugins/kubernetes.io/csi/</code>. <code>NodePublishVolume</code> runs once per Pod. It bind-mounts the staged directory into the Pod's own volume directory, <code>/var/lib/kubelet/pods/&lt;pod-uid&gt;/volumes/kubernetes.io~csi/&lt;pv-name&gt;/mount</code>, applying per-Pod options such as read-only. The container runtime finally bind-mounts that directory to the container's <code>mountPath</code>. Two Pods sharing an RWO volume on one node means one stage and two publishes. Drivers with nothing to stage, such as NFS, do not advertise the stage capability, and the kubelet goes straight to publish.</p>
+
+<p>Teardown runs the same chain backwards: unpublish for each Pod, unstage when the last Pod on the node is gone, then the attach/detach controller deletes the VolumeAttachment and the attacher detaches the disk. One safety rule matters later. The kubelet reports the volumes it still has mounted in the Node's <code>status.volumesInUse</code>, and the attach/detach controller will not detach a volume that a node still reports as in use. That rule protects your data from being yanked away from a live writer. It is also why a dead node can hold a disk hostage, as <a class="xref" href="#c18-stuck-detach"></a> explains.</p>
+
+<aside class="note debug">
+<p class="note-t">Debug it: follow a volume through the chain</p>
+<p><strong>Symptom:</strong> <code>orders-db-0</code> sits in <code>ContainerCreating</code>. <strong>Check, in order:</strong> <code>kubectl get pvc -n tidewater</code> (is the claim <code>Bound</code>?), <code>kubectl get volumeattachment | grep &lt;pv-name&gt;</code> (does an attachment exist for this node, and is <code>ATTACHED</code> true?), then <code>kubectl describe pod orders-db-0 -n tidewater</code> and read the events. <strong>Interpret:</strong> no attachment means the attach/detach controller is waiting, usually on another node that still holds the disk. <code>ATTACHED false</code> for minutes means the external-attacher or the cloud API is failing; read <code>kubectl describe volumeattachment</code> and the attacher's logs. Attached but not mounted points at the node plugin: check its logs with <code>kubectl logs -n kube-system</code> on the driver's node Pod for that node.</p>
+</aside>

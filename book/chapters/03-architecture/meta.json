@@ -1,0 +1,11 @@
+{
+  "lede": "A cluster is a database, one front door and a crowd of small programs that each watch for one kind of change. Learn every piece, how they talk, and exactly what breaks when one of them dies.",
+  "learn": [
+    "Name every control plane and node component and say what it reads and writes",
+    "Explain Raft and quorum, and why etcd runs with three or five members",
+    "Describe the list, watch, informer and work queue pattern behind every controller",
+    "Trace one kubectl apply through every hop until a container serves traffic",
+    "Predict what keeps working and what stops when each component fails",
+    "Choose between stacked and external etcd, and between managed control plane tiers"
+  ]
+}

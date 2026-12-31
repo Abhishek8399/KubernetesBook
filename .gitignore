@@ -1,0 +1,9 @@
+# build scratch
+book/_tmp/
+book/dist/
+**/_render/
+**/_jobs.json
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db

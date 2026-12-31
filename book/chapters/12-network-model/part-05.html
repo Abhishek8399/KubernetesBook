@@ -1,0 +1,162 @@
+<h2 id="c12-routing-models">Overlay, native routing and VPC-native networking</h2>
+
+<p>Cross-node traffic needs an underlay that can carry Pod addresses. There are exactly three strategies. Hide the Pod addresses inside packets addressed node to node (overlay). Teach the underlay where every Pod range lives (native routing). Or make Pod addresses real addresses of the underlay itself (VPC-native). Every plugin, on every platform, is one of these or a blend.</p>
+
+<h3 id="c12-overlay">Overlay: VXLAN and Geneve</h3>
+
+<aside class="note analogy">
+<p class="note-t">Think of it like this</p>
+<p>An overlay is an envelope inside an envelope. The inner letter is addressed from one Pod to another, but the postal service only reads outer envelopes, which are addressed from node to node. The sending node's mailroom puts the letter in an outer envelope; the receiving node's mailroom opens it and walks the inner letter to the right desk. The post office never learns that Pods exist. The price is the weight of the extra envelope, and a letter that fit the mailbox slot on its own may no longer fit with the wrapping.</p>
+</aside>
+
+<p>An <dfn>overlay network</dfn> builds a virtual Pod network on top of the node network by <dfn>encapsulation</dfn>: wrapping each Pod packet inside another packet addressed from node to node. <a class="xref" href="#c12-fig-vxlan"></a> follows Flannel's VXLAN mode. On node 1, the route <code>10.244.2.0/24 via 10.244.2.0 dev flannel.1 onlink</code> sends traffic for node 2's Pods into the <code>flannel.1</code> VTEP. A permanent neighbour entry gives the remote VTEP's MAC, and the VTEP's forwarding database maps that MAC to node 2's real address. The kernel builds an outer packet (UDP from <code>192.168.0.4</code> to <code>192.168.0.5</code>, port 8472, VNI 1) around the original frame. Node 2's kernel receives the UDP packet, strips the outer headers and delivers the inner packet to Pod C. The Flannel agent fills in those routes, neighbour entries and forwarding entries from annotations on each Node object.</p>
+
+<figure class="fig" id="c12-fig-vxlan">
+<div class="fig-frame">
+<svg viewBox="0 0 960 440" role="img" aria-label="Pod A's packet goes to the flannel.1 VTEP on node 1, which wraps it in outer Ethernet, IP, UDP and VXLAN headers addressed to node 2; node 2's VTEP strips them and delivers the packet to Pod C. A header strip shows 50 bytes of overhead, leaving a 1,450-byte Pod packet inside a 1,500-byte underlay MTU.">
+  <rect class="d-zone" x="24" y="24" width="408" height="192" rx="10"/>
+  <text class="t-cap" x="40" y="46">Node 1 · 192.168.0.4</text>
+  <rect class="d-pod" x="40" y="60" width="112" height="56" rx="8"/>
+  <text class="t-b t-mid" x="96" y="84">Pod A</text>
+  <text class="t-sm t-mid" x="96" y="104">10.244.1.4</text>
+  <rect class="d-net" x="176" y="60" width="120" height="56" rx="8"/>
+  <text class="t-b t-mid" x="236" y="84">flannel.1</text>
+  <text class="t-sm t-mid" x="236" y="104">VTEP, VNI 1</text>
+  <rect class="d-box" x="320" y="60" width="96" height="56" rx="8"/>
+  <text class="t-b t-mid" x="368" y="84">eth0</text>
+  <text class="t-sm t-mid" x="368" y="104">192.168.0.4</text>
+  <text class="t-sm t-mono" x="40" y="172">10.244.2.0/24 dev flannel.1</text>
+  <text class="t-sm t-mono" x="40" y="194">fdb: peer VTEP 192.168.0.5</text>
+
+  <rect class="d-zone" x="528" y="24" width="408" height="192" rx="10"/>
+  <text class="t-cap" x="544" y="46">Node 2 · 192.168.0.5</text>
+  <rect class="d-box" x="544" y="60" width="96" height="56" rx="8"/>
+  <text class="t-b t-mid" x="592" y="84">eth0</text>
+  <text class="t-sm t-mid" x="592" y="104">192.168.0.5</text>
+  <rect class="d-net" x="664" y="60" width="120" height="56" rx="8"/>
+  <text class="t-b t-mid" x="724" y="84">flannel.1</text>
+  <text class="t-sm t-mid" x="724" y="104">VTEP, VNI 1</text>
+  <rect class="d-pod" x="808" y="60" width="112" height="56" rx="8"/>
+  <text class="t-b t-mid" x="864" y="84">Pod C</text>
+  <text class="t-sm t-mid" x="864" y="104">10.244.2.3</text>
+  <text class="t-sm" x="544" y="172">kernel strips the outer headers</text>
+  <text class="t-sm" x="544" y="194">inner packet goes to Pod C</text>
+
+  <line class="d-ln acc" x1="152" y1="88" x2="172" y2="88" marker-end="url(#ah-acc)"/>
+  <line class="d-ln acc" x1="296" y1="88" x2="316" y2="88" marker-end="url(#ah-acc)"/>
+  <line class="d-ln acc" x1="416" y1="88" x2="540" y2="88" marker-end="url(#ah-acc)"/>
+  <text class="t-sm t-mid" x="480" y="78">UDP 8472</text>
+  <line class="d-ln acc" x1="640" y1="88" x2="660" y2="88" marker-end="url(#ah-acc)"/>
+  <line class="d-ln acc" x1="784" y1="88" x2="804" y2="88" marker-end="url(#ah-acc)"/>
+
+  <g class="d-step"><circle cx="96" cy="136" r="10"/><text x="96" y="140">1</text></g>
+  <g class="d-step"><circle cx="236" cy="136" r="10"/><text x="236" y="140">2</text></g>
+  <g class="d-step"><circle cx="480" cy="136" r="10"/><text x="480" y="140">3</text></g>
+  <g class="d-step"><circle cx="724" cy="136" r="10"/><text x="724" y="140">4</text></g>
+  <g class="d-step"><circle cx="864" cy="136" r="10"/><text x="864" y="140">5</text></g>
+
+  <!-- wire format strip -->
+  <path class="d-ln thin" d="M120 280 V272 H512 V280"/>
+  <text class="t-sm t-mid" x="316" y="262">50 bytes added by VXLAN</text>
+  <rect class="d-box" x="24" y="288" width="96" height="56"/>
+  <text class="t-b t-mid" x="72" y="312">Eth</text>
+  <text class="t-sm t-mid" x="72" y="332">14 B</text>
+  <rect class="d-net" x="120" y="288" width="112" height="56"/>
+  <text class="t-b t-mid" x="176" y="312">outer IP</text>
+  <text class="t-sm t-mid" x="176" y="332">20 B</text>
+  <rect class="d-net" x="232" y="288" width="80" height="56"/>
+  <text class="t-b t-mid" x="272" y="312">UDP</text>
+  <text class="t-sm t-mid" x="272" y="332">8 B</text>
+  <rect class="d-net" x="312" y="288" width="96" height="56"/>
+  <text class="t-b t-mid" x="360" y="312">VXLAN</text>
+  <text class="t-sm t-mid" x="360" y="332">8 B</text>
+  <rect class="d-pod" x="408" y="288" width="104" height="56"/>
+  <text class="t-b t-mid" x="460" y="312">inner Eth</text>
+  <text class="t-sm t-mid" x="460" y="332">14 B</text>
+  <rect class="d-pod" x="512" y="288" width="112" height="56"/>
+  <text class="t-b t-mid" x="568" y="312">inner IP</text>
+  <text class="t-sm t-mid" x="568" y="332">20 B</text>
+  <rect class="d-pod" x="624" y="288" width="88" height="56"/>
+  <text class="t-b t-mid" x="668" y="312">TCP</text>
+  <text class="t-sm t-mid" x="668" y="332">20 B</text>
+  <rect class="d-pod" x="712" y="288" width="224" height="56"/>
+  <text class="t-b t-mid" x="824" y="312">payload</text>
+  <text class="t-sm t-mid" x="824" y="332">up to 1,410 B</text>
+  <path class="d-ln thin" d="M512 352 V360 H936 V352"/>
+  <text class="t-sm t-mid" x="724" y="378">inner packet = Pod MTU 1,450 B</text>
+  <path class="d-ln thin" d="M120 392 V400 H936 V392"/>
+  <text class="t-sm t-mid" x="528" y="420">underlay MTU 1,500 B (outer Ethernet header not counted)</text>
+</svg>
+</div>
+<figcaption>VXLAN adds 50 bytes to every Pod packet: outer IP, UDP and VXLAN headers plus the inner Ethernet header. On a 1,500-byte underlay, the Pod's interface must therefore use an MTU of 1,450, which leaves 1,410 bytes of TCP payload per segment.</figcaption>
+</figure>
+
+<p>The strengths of an overlay are portability and independence. It works on any IP network that lets UDP through between nodes, consumes no underlay addresses for Pods, and needs nothing from the network team. Its costs are just as concrete. Every packet carries 50 extra bytes, which lowers the Pod MTU (<a class="xref" href="#c12-mtu"></a>). Encapsulation costs CPU, although modern NICs offload most of it. Pod addresses are invisible outside the cluster, so nothing outside can connect to a Pod directly, and Pod traffic leaving the cluster must be translated to a node address. Firewalls between nodes must allow the tunnel port. And plain captures on <code>eth0</code> show only node-to-node UDP until you decode the inner packet.</p>
+
+<p><strong>Geneve</strong> works the same way, with extensible option fields that let a plugin attach metadata to each packet; Cilium supports it alongside VXLAN. <strong>IP-in-IP</strong>, which Calico can use, wraps an IP packet directly in another IP header: only 20 bytes of overhead, but it is IP protocol 4, not UDP, and some networks drop it. Azure VNets do not carry it, so Calico on Azure VMs uses VXLAN instead.</p>
+
+<h3 id="c12-native">Native routing: host routes and BGP</h3>
+
+<p><dfn>Native routing</dfn> sends Pod packets unencapsulated and makes sure every hop knows where each Pod range lives. When all nodes share one layer-2 segment, each node simply holds a route per other node, as in <a class="xref" href="#c12-fig-cross-node"></a>. Flannel's <code>host-gw</code> mode, kindnet and Cilium's native-routing mode work this way.</p>
+
+<p>When routers sit between nodes, the routers must learn the Pod ranges too. <dfn>BGP</dfn> (Border Gateway Protocol), the protocol the internet uses to exchange routes, does this job. Calico runs a BGP daemon (BIRD) on every node that announces the node's Pod blocks. Small clusters use a full mesh, where every node peers with every other; larger ones use route reflectors or peer each node with its top-of-rack switch. The result is the fastest possible datapath, with zero overhead and Pod IPs routable from anywhere in the data centre. The price is coordination: the network team must accept the peering, the Pod ranges must not collide with anything else, and someone must be able to debug BGP at 3 a.m. Calico's <code>CrossSubnet</code> modes blend the two approaches: native routing between nodes on the same subnet, encapsulation only across subnet boundaries.</p>
+
+<h3 id="c12-vpc-native">VPC-native: Pods with real cloud addresses</h3>
+
+<p>In <dfn>VPC-native</dfn> networking, the cloud's virtual network (an Azure VNet, an AWS VPC, a Google VPC) assigns Pod addresses from its own address space. The cloud fabric already routes every address it owns, so Pod traffic flows exactly like VM traffic, with no tunnels and no route programming. Azure CNI Pod Subnet attaches Pod IPs from a dedicated subnet, AWS VPC CNI attaches secondary IPs or prefixes to the node's network interfaces, and GKE assigns each node an alias range from a secondary range of its subnet.</p>
+
+<p>The benefits are direct reachability (a VM in a peered network or an on-premises server can connect to a Pod by IP, and firewalls and flow logs see real Pod addresses) and full performance. The costs are address consumption and per-node limits: every Pod burns a VNet address, and the number of addresses a VM's network interfaces can hold caps Pods per node. That turns IP planning into a first-class design task (<a class="xref" href="#c12-ip-planning"></a>).</p>
+
+<p>Azure CNI Overlay is a deliberate blend. Pods get addresses from a private range outside the VNet, like an overlay, but Azure's network stack routes that range in a separate routing domain without encapsulation, so Pod-to-Pod performance matches VMs. Traffic from a Pod to anything outside the Pod range is translated to the node's address.</p>
+
+<div class="tbl-wrap">
+<table>
+<thead><tr><th></th><th>Overlay</th><th>Native routing</th><th>VPC-native</th><th>Azure CNI Overlay</th></tr></thead>
+<tbody>
+<tr><td>Pod addresses from</td><td>Private cluster range</td><td>Range the network knows</td><td>The VNet or VPC</td><td>Private range outside the VNet</td></tr>
+<tr><td>Encapsulation</td><td>Yes, 50 bytes (VXLAN)</td><td>No</td><td>No</td><td>No</td></tr>
+<tr><td>Underlay must know Pod routes</td><td>No</td><td>Yes (routes or BGP)</td><td>Cloud handles it</td><td>Azure handles it</td></tr>
+<tr><td>Outsiders can reach a Pod IP</td><td>No</td><td>Yes, if advertised</td><td>Yes</td><td>No</td></tr>
+<tr><td>Underlay addresses used</td><td>One per node</td><td>One per node</td><td>One per node plus one per Pod</td><td>One per node</td></tr>
+<tr><td>Examples</td><td>Flannel VXLAN, Cilium default, Calico VXLAN</td><td>Calico BGP, Flannel host-gw, Cilium native</td><td>Azure CNI Pod Subnet, AWS VPC CNI, GKE</td><td>AKS default</td></tr>
+</tbody>
+</table>
+</div>
+
+<aside class="note prod">
+<p class="note-t">In production: choosing a model</p>
+<p>On a managed cloud, use the provider's recommended mode unless you have a specific reason not to; for new AKS clusters that is Azure CNI Overlay. Choose VPC-native only when something outside the cluster must reach Pods by IP or must see Pod IPs as traffic sources, and budget the addresses first. On premises, choose BGP if the network team will peer with you, and VXLAN if they will not.</p>
+</aside>
+
+<h2 id="c12-mtu">MTU and encapsulation overhead</h2>
+
+<p>The <dfn>MTU</dfn> (maximum transmission unit) is the largest IP packet a link carries in one piece; Ethernet's default is 1,500 bytes. The <dfn>path MTU</dfn> is the smallest MTU along a route. TCP adapts to it with the <dfn>MSS</dfn> (maximum segment size), which each side advertises in its SYN packet: MTU minus 40 bytes of IPv4 and TCP headers, so 1,460 on plain Ethernet and 1,410 inside a VXLAN Pod.</p>
+
+<div class="tbl-wrap">
+<table>
+<thead><tr><th>Datapath</th><th>Overhead per packet</th><th>Pod MTU on a 1,500-byte underlay</th></tr></thead>
+<tbody>
+<tr><td>Native routing, VPC-native, Azure CNI Overlay</td><td>0</td><td>1,500</td></tr>
+<tr><td>IP-in-IP</td><td>20 bytes</td><td>1,480</td></tr>
+<tr><td>VXLAN or Geneve over IPv4</td><td>50 bytes (Geneve more if options are used)</td><td>1,450</td></tr>
+<tr><td>WireGuard encryption over IPv4</td><td>60 bytes</td><td>1,440</td></tr>
+<tr><td>WireGuard encryption over IPv6</td><td>80 bytes</td><td>1,420</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Underlays differ too. Azure VMs default to 1,500. AWS allows 9,001-byte jumbo frames inside a VPC but only 1,500 through internet and VPN gateways. Google VPC networks default to 1,460, so a VXLAN overlay there needs a Pod MTU of 1,410. Most plugins read the host interface's MTU and subtract their overhead automatically; trouble starts when something on the path is smaller than the plugin believes.</p>
+
+<p>Normally the network corrects for that. A router that cannot forward a packet marked "don't fragment" drops it and returns an ICMP "fragmentation needed" message (ICMPv6 "packet too big"), and the sender shrinks its packets. This is <dfn>path MTU discovery</dfn>. If a firewall, security group or appliance drops those ICMP messages, the sender never learns, and every packet above the real limit vanishes. That is an <dfn>MTU black hole</dfn>, and its symptoms are distinctive: TCP connections open fine, because handshake packets are small; small requests work; large responses or uploads hang and eventually time out. TLS handshakes stall right after the client's hello, because the server's certificate chain is the first large packet. The failure depends on payload size, so it looks intermittent.</p>
+
+<aside class="note debug">
+<p class="note-t">Debug it: small requests work, large ones hang</p>
+<p><strong>Symptom:</strong> <code>catalog</code> can call an on-premises inventory API over a VPN for small GETs, but large POSTs and some TLS handshakes hang. <strong>Check:</strong> read the Pod's MTU with <code>kubectl exec</code> and <code>ip link show eth0</code>. Then probe with "don't fragment" pings of increasing size: <code>ping -M do -s 1422 &lt;target&gt;</code> sends a 1,450-byte packet (1,422 bytes of data plus 28 of ICMP and IP headers). If the local interface is too small you get <code>ping: local error: message too long, mtu=1450</code>; if something downstream is too small the pings simply vanish. <code>tracepath &lt;target&gt;</code> reports where the path MTU drops, and <code>tcpdump</code> shows the same full-size segments being retransmitted. <strong>Interpret:</strong> pings that succeed up to some size and then disappear silently mean a smaller hop on the path that does not send ICMP back. IPsec VPN tunnels commonly allow only about 1,400 bytes.</p>
+</aside>
+
+<p>Fix the cause, not the symptom. Set the plugin's MTU to what the real path allows; plugins apply the MTU when they create a Pod's veth, so existing Pods keep the old value until they are recreated. Where you cannot control the whole path, clamp the MSS on the boundary device so TCP never sends oversized segments: <code>iptables -t mangle -A FORWARD -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu</code>. And allow ICMP type 3 code 4 (and ICMPv6 type 2) through every firewall you own; blocking it breaks path MTU discovery for everyone.</p>
+
+<aside class="note prod">
+<p class="note-t">In production: MTU changes ride along with other changes</p>
+<p>MTU problems rarely appear on day one. They appear when someone enables WireGuard encryption in the plugin (60 to 80 more bytes), routes Pod traffic through a new VPN or firewall, or moves a cluster to a network with a different default. Treat "does this change the path MTU?" as a checklist item for every network change, and keep a synthetic check that sends a large payload across nodes and to key external dependencies.</p>
+</aside>

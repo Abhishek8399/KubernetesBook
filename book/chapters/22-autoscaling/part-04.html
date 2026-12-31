@@ -1,0 +1,163 @@
+<h2 id="c22-vpa">The Vertical Pod Autoscaler</h2>
+
+<p>The HPA assumes each Pod is the right size and only changes how many there are. Often the size is the problem. Requests were copied from another service, guessed during a launch, or set two years ago for a different workload. The VPA watches what containers actually use and recommends, or applies, better requests.</p>
+
+<p>The VPA is not part of Kubernetes itself. It is a separate project in the <code>kubernetes/autoscaler</code> repository, made of a CustomResourceDefinition (a CRD, which adds a new object type to the API; <a class="xref" href="#ch-28">Chapter 28</a>) called <code>VerticalPodAutoscaler</code> and three components that each do one job, shown in <a class="xref" href="#c22-fig-vpa"></a>:</p>
+
+<ul>
+  <li>The <dfn>recommender</dfn> reads usage every minute from the resource metrics API, keeps a long history per container, and writes recommendations into the VPA object's status.</li>
+  <li>The <dfn>updater</dfn> compares running Pods with the recommendation and, depending on the mode, resizes them in place or evicts them so they are recreated with new values.</li>
+  <li>The <dfn>VPA admission controller</dfn> is a mutating webhook (<a class="xref" href="#ch-20">Chapter 20</a>) that rewrites the requests of every new Pod of the target to the recommended values as the Pod is created.</li>
+</ul>
+
+<figure class="fig" id="c22-fig-vpa">
+<div class="fig-frame">
+<svg viewBox="0 0 960 424" role="img" aria-label="The recommender reads usage from metrics.k8s.io and writes recommendations to the VerticalPodAutoscaler status. The updater reads the target and bounds and either resizes a running Pod in place or evicts it. The ReplicaSet recreates an evicted Pod, and the admission controller sets the new Pod's requests to the target.">
+  <!-- row 1 -->
+  <rect class="d-net" x="24" y="40" width="168" height="64" rx="8"/>
+  <text class="t-mono t-mid" x="108" y="68">metrics.k8s.io</text>
+  <text class="t-sm t-mid" x="108" y="88">usage every minute</text>
+  <rect class="d-cp" x="240" y="40" width="176" height="64" rx="8"/>
+  <text class="t-b t-mid" x="328" y="68">Recommender</text>
+  <text class="t-sm t-mid" x="328" y="88">8-day histograms</text>
+  <rect class="d-store" x="464" y="40" width="224" height="64" rx="8"/>
+  <text class="t-b t-mid" x="576" y="68">VerticalPodAutoscaler</text>
+  <text class="t-sm t-mono t-mid" x="576" y="88">status.recommendation</text>
+  <line class="d-ln" x1="192" y1="72" x2="236" y2="72" marker-end="url(#ah)"/>
+  <line class="d-ln" x1="416" y1="72" x2="460" y2="72" marker-end="url(#ah)"/>
+
+  <!-- row 2 -->
+  <rect class="d-cp" x="344" y="192" width="176" height="64" rx="8"/>
+  <text class="t-b t-mid" x="432" y="220">Updater</text>
+  <text class="t-sm t-mid" x="432" y="240">every minute</text>
+  <rect class="d-cp" x="632" y="192" width="200" height="64" rx="8"/>
+  <text class="t-b t-mid" x="732" y="220">Admission controller</text>
+  <text class="t-sm t-mid" x="732" y="240">mutating webhook</text>
+  <path class="d-ln" d="M496 104 V148 H432 V188" marker-end="url(#ah)"/>
+  <path class="d-ln" d="M656 104 V148 H732 V188" marker-end="url(#ah)"/>
+  <text class="t-sm t-mid" x="576" y="140">target, bounds</text>
+
+  <!-- row 3 -->
+  <rect class="d-pod" x="296" y="336" width="176" height="64" rx="8"/>
+  <text class="t-b t-mid" x="384" y="364">running Pod</text>
+  <text class="t-sm t-mid" x="384" y="384">requests 250m</text>
+  <rect class="d-pod" x="632" y="336" width="200" height="64" rx="8"/>
+  <text class="t-b t-mid" x="732" y="364">new Pod</text>
+  <text class="t-sm t-mid" x="732" y="384">requests = target</text>
+
+  <line class="d-ln acc" x1="368" y1="256" x2="368" y2="332" marker-end="url(#ah-acc)"/>
+  <text class="t-sm t-acc t-end" x="356" y="300">resize in place</text>
+  <line class="d-ln bad dash" x1="448" y1="256" x2="448" y2="332" marker-end="url(#ah-bad)"/>
+  <text class="t-sm t-bad" x="460" y="300">evict</text>
+  <path class="d-ln dash" d="M472 368 H576 V224 H628" marker-end="url(#ah)"/>
+  <text class="t-xs" x="588" y="300">ReplicaSet recreates</text>
+  <line class="d-ln acc" x1="732" y1="256" x2="732" y2="332" marker-end="url(#ah-acc)"/>
+  <text class="t-sm t-acc" x="744" y="300">sets requests</text>
+</svg>
+</div>
+<figcaption>The VPA changes requests at two moments only: when a Pod is created, through the admission webhook, and when the updater decides a running Pod is far enough off to resize or replace it.</figcaption>
+</figure>
+
+<h3 id="c22-vpa-recommender">How the recommender decides</h3>
+
+<p>The recommender aggregates usage per container name across all Pods of the target. For CPU it keeps a histogram of usage samples. For memory it keeps the peak of each 24-hour interval, for eight intervals. From these it computes three numbers per resource:</p>
+
+<ul>
+  <li><strong>Target:</strong> the 90th percentile, plus a 15% safety margin. This is what the VPA applies.</li>
+  <li><strong>Lower bound:</strong> derived from the 50th percentile. Below it the Pod is starved.</li>
+  <li><strong>Upper bound:</strong> derived from the 95th percentile. Above it the Pod is wasteful.</li>
+</ul>
+
+<p>Two floors apply: no recommendation goes below 25 millicores of CPU or 250 MiB of memory per Pod. When a container is OOM-killed (<a class="xref" href="#ch-10">Chapter 10</a>), the recommender records a memory sample of at least 1.2 times the usage at the kill, or 100 MiB more, whichever is larger, so the next target clears it. With little history the bounds are wide; they narrow as data accumulates over days.</p>
+
+<aside class="note deep">
+<p class="note-t">Under the hood: decaying histograms</p>
+<p>The CPU histogram does not weight all samples equally. Each sample's weight halves every 24 hours (the <code>--cpu-histogram-decay-half-life</code> flag), so yesterday's usage counts half as much as today's and last week's counts less than 1%. This lets the recommendation follow a service whose load has genuinely changed, while one quiet weekend does not erase a week of peaks. The recommender saves its histograms in <code>VerticalPodAutoscalerCheckpoint</code> objects so a restart does not lose the history.</p>
+</aside>
+
+<h3 id="c22-vpa-modes">Update modes</h3>
+
+<p>The <code>spec.updatePolicy.updateMode</code> field decides what the VPA does with its recommendation.</p>
+
+<div class="tbl-wrap">
+<table>
+<thead><tr><th>Mode</th><th>What happens</th><th>Use it for</th></tr></thead>
+<tbody>
+<tr><td><code>Off</code></td><td>Recommendations only, in <code>.status</code>. Nothing is changed.</td><td>Right-sizing reports; any workload that also has an HPA on CPU or memory</td></tr>
+<tr><td><code>Initial</code></td><td>Requests set by the admission controller when Pods are created. Running Pods are never touched.</td><td>Workloads that must not be disrupted but are redeployed often</td></tr>
+<tr><td><code>Recreate</code></td><td>The updater evicts Pods whose requests are far from the recommendation; replacements get new values.</td><td>Stateless services with several replicas and a PDB</td></tr>
+<tr><td><code>InPlaceOrRecreate</code></td><td>The updater resizes running Pods in place, falling back to eviction if the node cannot fit the new size.</td><td>The default choice on clusters with in-place resize (stable since v1.35)</td></tr>
+<tr><td><code>InPlace</code></td><td>Resize in place only; never evict. Alpha in VPA 1.7 behind a feature gate.</td><td>Single-replica or disruption-sensitive workloads, once it matures</td></tr>
+<tr><td><code>Auto</code></td><td>Deprecated since VPA 1.4; an alias for <code>Recreate</code>.</td><td>Nothing new; migrate existing objects</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>The updater is deliberately conservative. It acts on a Pod when its current requests fall outside the lower and upper bounds, or when the Pod has run for more than 12 hours and its requests differ from the target by more than 10%. It skips workloads with fewer than two live replicas unless you lower <code>updatePolicy.minReplicas</code>, and it evicts through the Eviction API, which honours PodDisruptionBudgets. A <dfn>PodDisruptionBudget</dfn> (PDB) limits how many Pods of a workload may be voluntarily taken down at once; <a class="xref" href="#ch-23">Chapter 23</a> owns it. In-place resize itself, with its <code>resizePolicy</code> field and resize states, is covered in <a class="xref" href="#ch-10">Chapter 10</a>.</p>
+
+<p>Here is a VPA for Tidewater's <code>catalog</code> service. It controls only requests, keeps them within sane bounds, and leaves the logging sidecar alone.</p>
+
+<pre class="code" data-lang="yaml" data-title="catalog-vpa.yaml"><code>apiVersion: autoscaling.k8s.io/v1
+kind: VerticalPodAutoscaler
+metadata:
+  name: catalog
+  namespace: tidewater
+spec:
+  targetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: catalog
+  updatePolicy:
+    updateMode: InPlaceOrRecreate
+    minReplicas: 2
+  resourcePolicy:
+    containerPolicies:
+      - containerName: catalog
+        minAllowed:
+          cpu: 100m
+          memory: 256Mi
+        maxAllowed:
+          cpu: "2"
+          memory: 2Gi
+        controlledResources: ["cpu", "memory"]
+        controlledValues: RequestsOnly   # leave limits as written
+      - containerName: log-shipper
+        mode: "Off"                      # quoted: bare Off is a YAML boolean</code></pre>
+
+<pre class="term"><code>$ kubectl get vpa catalog -n tidewater
+NAME      MODE                CPU    MEM         PROVIDED   AGE
+catalog   InPlaceOrRecreate   320m   642252800   True       6d</code></pre>
+
+<p>The columns show the target for the first container: 320 millicores and 642,252,800 bytes, about 612 MiB. <code>kubectl describe vpa catalog</code> shows all three numbers for every container.</p>
+
+<aside class="note gotcha">
+<p class="note-t">Gotcha: limits follow requests</p>
+<p>The default <code>controlledValues: RequestsAndLimits</code> scales limits in proportion to requests. A container written with <code>requests.cpu: 100m</code> and <code>limits.cpu: 1</code> has a 10:1 ratio; if the VPA raises the request to 800m, the limit becomes 8 CPUs. Use <code>RequestsOnly</code>, or set <code>maxAllowed</code>, so a recommendation cannot turn into an absurd limit. And for a JVM such as <code>payments</code>, a bigger memory request is useless unless the heap can grow with it: size the heap as a percentage of the container limit (<code>-XX:MaxRAMPercentage</code>) and remember that a running JVM does not resize its heap after an in-place change; it needs a restart.</p>
+</aside>
+
+<h3 id="c22-vpa-hpa">VPA and HPA together</h3>
+
+<p>Put a VPA in <code>Recreate</code> or <code>InPlaceOrRecreate</code> mode and an HPA on CPU utilization on the same Deployment, and they fight. Load rises and per-Pod CPU climbs. The HPA adds Pods. The VPA, seeing high usage, raises the CPU request. Utilization, which is usage divided by request, now drops, so the HPA removes Pods. Each remaining Pod gets more load, its usage climbs, and the VPA raises the request again. You end up with a few huge Pods, or an oscillation, but never the stable state either loop would reach alone.</p>
+
+<p>The safe combinations all give each loop its own knob:</p>
+
+<ul>
+  <li><strong>HPA on a custom or external metric, VPA on CPU and memory.</strong> <code>checkout</code> scales out on requests per second while the VPA sizes each Pod. Neither changes the other's input.</li>
+  <li><strong>HPA on CPU, VPA in <code>Off</code> mode.</strong> You read the recommendations and change requests yourself in Git, on your schedule.</li>
+  <li><strong>VPA only</strong> for workloads that cannot scale out, such as a single-replica admin tool or a leader-elected controller.</li>
+</ul>
+
+<aside class="note prod">
+<p class="note-t">In production: VPA as a right-sizing report</p>
+<p>The most valuable VPA deployment needs no trust at all: a VPA in <code>Off</code> mode for every Deployment in the cluster, and a weekly report comparing requests with targets. Open-source tools such as Goldilocks do exactly this. At Tidewater, the first report showed <code>catalog</code> requesting four times its 90th-percentile CPU; fixing that one service freed two nodes.</p>
+</aside>
+
+<aside class="note cloud">
+<p class="note-t">On AKS, EKS and GKE</p>
+<p>AKS offers the VPA as a managed add-on: <code>az aks update --resource-group rg-tidewater-prod --name aks-tidewater-prod-weu --enable-vpa</code>. GKE has it built in (<code>--enable-vertical-pod-autoscaling</code> on the cluster). On EKS you install it from the <code>kubernetes/autoscaler</code> repository or its Helm chart. Check which VPA version your managed add-on runs before relying on a mode such as <code>InPlaceOrRecreate</code>.</p>
+</aside>
+
+<aside class="note lab">
+<p class="note-t">Try it: get a recommendation</p>
+<p>Clone <code>https://github.com/kubernetes/autoscaler</code>, change into <code>vertical-pod-autoscaler</code> and run <code>./hack/vpa-up.sh</code> to install the CRDs and the three components into <code>kube-system</code>. Using the <code>checkout</code> stand-in from the HPA lab, delete its HPA first (<code>kubectl -n tidewater delete hpa checkout</code>), then apply a VPA with <code>updateMode: "Off"</code> targeting it. Start the load generator again. After two or three minutes, <code>kubectl -n tidewater get vpa</code> shows a CPU target; watch it change over the next ten minutes, and compare it with the 200m request you set.</p>
+</aside>

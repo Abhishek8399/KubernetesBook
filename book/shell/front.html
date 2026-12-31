@@ -1,0 +1,110 @@
+<section class="front flow" id="preface">
+<h2 class="front-t" id="preface-h">How to read this book</h2>
+
+<p>Kubernetes has a reputation for being hard. Most of that reputation comes from how it is usually taught: a pile of YAML, a list of object types, and very little about why any of it exists. This book takes the opposite route. Every chapter starts from the problem, shows the mechanism that solves it, and then shows what that mechanism looks like when it breaks at three in the morning.</p>
+
+<p>You do not need any Kubernetes experience to start. You do need to be comfortable with a Linux shell, YAML and basic networking terms such as IP address, port and DNS. If you already run containers in production, you will move fast through the early chapters and slow down where the real depth begins: networking, resources, scheduling, security and performance.</p>
+
+<h3 id="preface-layers">Three ways to read a chapter</h3>
+
+<ol class="steps">
+<li><strong>Intuition.</strong> What problem does this solve, in plain words, often with an analogy. After this layer you can explain the idea to a colleague.</li>
+<li><strong>Mechanism.</strong> How it actually works: the components, the fields, the defaults, the data flow. Diagrams show the parts that talk to each other and the path data takes.</li>
+<li><strong>Production reality.</strong> What goes wrong, what it looks like in <code>kubectl</code> output, how to diagnose it and how to prevent it. This is where you become the engineer other people call.</li>
+</ol>
+
+<h3 id="preface-paths">Reading paths</h3>
+
+<p>The book reads front to back, and each chapter assumes the ones before it. If you have a specific goal, these paths take you there with the fewest detours. Chapters 1 to 6 sit underneath all of them.</p>
+
+<div class="paths wide">
+  <div>
+    <h4>Productive in two weeks</h4>
+    <p>Deploy, expose, configure and debug real services with confidence.</p>
+    <div class="chips"><a href="#ch-01">01</a><a href="#ch-02">02</a><a href="#ch-03">03</a><a href="#ch-04">04</a><a href="#ch-05">05</a><a href="#ch-06">06</a><a href="#ch-07">07</a><a href="#ch-09">09</a><a href="#ch-13">13</a><a href="#ch-15">15</a><a href="#ch-30">30</a></div>
+  </div>
+  <div>
+    <h4>SRE and production depth</h4>
+    <p>Latency, capacity, failure modes, observability and incident response.</p>
+    <div class="chips"><a href="#ch-10">10</a><a href="#ch-11">11</a><a href="#ch-12">12</a><a href="#ch-14">14</a><a href="#ch-22">22</a><a href="#ch-23">23</a><a href="#ch-24">24</a><a href="#ch-25">25</a><a href="#ch-31">31</a><a href="#ch-32">32</a><a href="#ch-33">33</a></div>
+  </div>
+  <div>
+    <h4>Platform engineering</h4>
+    <p>Build, secure, upgrade and offer Kubernetes to other teams as a product.</p>
+    <div class="chips"><a href="#ch-16">16</a><a href="#ch-18">18</a><a href="#ch-19">19</a><a href="#ch-20">20</a><a href="#ch-21">21</a><a href="#ch-26">26</a><a href="#ch-27">27</a><a href="#ch-28">28</a><a href="#ch-29">29</a><a href="#ch-34">34</a></div>
+  </div>
+  <div>
+    <h4>Certification (CKAD, CKA, CKS)</h4>
+    <p>Selected study topics and exam strategy. Check the current exam outlines before booking.</p>
+    <div class="chips"><a href="#ch-05">05</a><a href="#ch-06">06</a><a href="#ch-08">08</a><a href="#ch-11">11</a><a href="#ch-13">13</a><a href="#ch-16">16</a><a href="#ch-18">18</a><a href="#ch-19">19</a><a href="#ch-21">21</a><a href="#ch-26">26</a><a href="#ch-34">34</a><a href="#ch-a">A</a></div>
+  </div>
+</div>
+
+<h3 id="preface-conventions">Conventions</h3>
+
+<p>Callouts in the text carry one kind of information each. The shape next to each label tells you which kind it is, so you can skim for the ones you need.</p>
+
+<div class="legend wide">
+  <div class="note analogy"><b class="note-t">Think of it like this</b>An everyday analogy for a new idea. Read these first when a concept feels abstract.</div>
+  <div class="note prod"><b class="note-t">In production</b>What experienced teams actually do, and the settings they change from the defaults.</div>
+  <div class="note gotcha"><b class="note-t">Gotcha</b>A trap that catches most people at least once. Look for these before a release.</div>
+  <div class="note debug"><b class="note-t">Debug it</b>A symptom, the exact commands to run, and how to read what they print.</div>
+  <div class="note deep"><b class="note-t">Under the hood</b>Internals for the advanced reader. Safe to skip on a first pass.</div>
+  <div class="note cloud"><b class="note-t">On AKS, EKS and GKE</b>How managed clouds implement the idea, led by Azure Kubernetes Service.</div>
+  <div class="note lab"><b class="note-t">Try it</b>A hands-on exercise for your local lab cluster. Doing these is how the ideas stick.</div>
+</div>
+
+<p>Chapters carry a level so you know what to expect: <span class="chip lvl-Foundation">Foundation</span> <span class="chip lvl-Core">Core</span> <span class="chip lvl-Advanced">Advanced</span> <span class="chip lvl-Expert">Expert</span>. Terminal sessions show commands after a <code>$</code> prompt and output without one; the Copy button copies only the commands. Features that arrived recently carry a version tag such as <span class="ver">v1.33+</span>, which tells you the Kubernetes release in which the feature reached the state described. Use the chapter questions for recall. In the HTML edition, open a question to see its answer. Examples assume a disposable lab. Check the context, scope and consequences before running any command. Terminal output is illustrative. Never paste credentials or run incident examples against production.</p>
+
+<h3 id="preface-tidewater">The running example: Tidewater</h3>
+
+<p>Examples throughout the book belong to one fictional online shop, Tidewater, so that each chapter builds on the last. The laptop lab uses a small web server as a stand-in. The wider architecture and incident timelines are worked examples, not a downloadable production stack.</p>
+
+<div class="tbl-wrap">
+<table>
+<thead><tr><th>Component</th><th>What it does</th><th>How it runs</th></tr></thead>
+<tbody>
+<tr><td><code>storefront</code></td><td>Web front end that customers browse</td><td>Deployment, Service, HTTPRoute</td></tr>
+<tr><td><code>checkout</code></td><td>Order API in Go; latency-critical</td><td>Deployment, autoscaler, disruption budget</td></tr>
+<tr><td><code>payments</code></td><td>Payment API on the JVM; calls an external payment provider</td><td>Deployment, network policy, Secret</td></tr>
+<tr><td><code>catalog</code></td><td>Product API in Python</td><td>Deployment</td></tr>
+<tr><td><code>orders-db</code></td><td>PostgreSQL database</td><td>StatefulSet with persistent volumes</td></tr>
+<tr><td><code>cache</code></td><td>Redis cache</td><td>StatefulSet</td></tr>
+<tr><td><code>email-worker</code></td><td>Sends emails from a message queue</td><td>Deployment scaled by queue length (KEDA)</td></tr>
+<tr><td><code>nightly-report</code></td><td>Builds the sales report every night</td><td>CronJob</td></tr>
+<tr><td><code>log-agent</code></td><td>Ships logs from every node</td><td>DaemonSet</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>Production runs on an Azure Kubernetes Service cluster called <code>aks-tidewater-prod-weu</code>, spread across three availability zones in West Europe. Everything you try yourself runs on a local lab cluster called <code>codex</code>.</p>
+
+<h3 id="preface-lab">Your local lab</h3>
+
+<p>On a phone, start with <a href="#ch-01">Chapter 1</a> and read the exercises as predictions. On a laptop, save this file and follow <a href="#ch-05">Chapter 5</a> to keep the lab separate from your normal clusters. Use Docker, <a href="https://kind.sigs.k8s.io/">kind</a> and <code>kubectl</code>.</p>
+
+<pre class="code" data-lang="yaml" data-title="codex-cluster.yaml"><code>kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+name: codex
+nodes:
+  - role: control-plane
+  - role: worker
+  - role: worker
+  - role: worker</code></pre>
+
+<pre class="term"><code>$ kind create cluster --config codex-cluster.yaml --kubeconfig "$PWD/codex.config"
+Creating cluster "codex" ...
+Set kubectl context to "kind-codex"
+$ kubectl --kubeconfig "$PWD/codex.config" get nodes
+NAME                  STATUS   ROLES           AGE   VERSION
+codex-control-plane   Ready    control-plane   52s   v1.36.0
+codex-worker          Ready    &lt;none&gt;          31s   v1.36.0
+codex-worker2         Ready    &lt;none&gt;          31s   v1.36.0
+codex-worker3         Ready    &lt;none&gt;          31s   v1.36.0</code></pre>
+
+<p>Only after you finish the lab, remove its local data and cluster with <code>kind delete cluster --name codex</code> whenever you want a clean slate. Breaking it is part of the plan.</p>
+
+<h3 id="preface-versions">A note on versions</h3>
+
+<p>This edition is written against Kubernetes v1.36. Kubernetes ships three minor releases a year and each is supported for about fourteen months, so by the time you read this a newer version may exist. The concepts in this book change slowly; specific defaults and feature states change faster. Where a detail depends on the version, the text says so, and the official release notes are the final word.</p>
+</section>

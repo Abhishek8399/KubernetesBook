@@ -1,0 +1,62 @@
+<h2 id="ca-target">Check the target before a command</h2>
+
+<pre class="code" data-lang="bash"><code>kubectl config current-context
+kubectl config get-contexts
+kubectl version --client
+kubectl api-resources --namespaced=true
+kubectl auth can-i get pods -n shop</code></pre>
+
+<p>Use <code>--context kind-codex</code> for lab changes. Replace uppercase names with real lab objects. An unexpected context, an authorization error or unknown data ownership is a reason to stop. Keep logs and object descriptions private.</p>
+
+<h2 id="ca-workload">Workload health</h2>
+
+<pre class="code" data-lang="bash"><code>kubectl -n shop get deploy,rs,pods -o wide
+kubectl -n shop get pods --show-labels
+kubectl -n shop describe pod POD
+kubectl -n shop logs POD -c web --since=10m --timestamps
+kubectl -n shop logs POD -c web --previous
+kubectl -n shop rollout history deploy/checkout
+kubectl -n shop get events --sort-by=.metadata.creationTimestamp</code></pre>
+
+<p>For a restart read the previous termination reason alongside the previous log. For no Pod at all inspect the ReplicaSet. For Pending inspect Pod scheduling events. For a healthy old revision and stalled new revision compare template, quota and readiness.</p>
+
+<h2 id="ca-network">Network and storage</h2>
+
+<pre class="code" data-lang="bash"><code>kubectl -n shop get service checkout -o wide
+kubectl -n shop get endpointslices -l kubernetes.io/service-name=checkout -o wide
+kubectl -n shop get networkpolicy
+kubectl -n shop get pvc
+kubectl get storageclass
+kubectl get nodes -L topology.kubernetes.io/zone</code></pre>
+
+<h2 id="ca-manifest">A manifest reading order</h2>
+
+<p>Read apiVersion and kind, then name and namespace. For a Deployment, line up selector.matchLabels with template.metadata.labels. For a Service, compare spec.selector with those same Pod labels. Follow targetPort to the container’s named port and actual socket. Check images, identities, requests, mounts, probes and graceful termination before changing replicas.</p>
+
+<pre class="code" data-lang="bash"><code>kubectl explain deployment.spec.template.spec.containers
+kubectl explain service.spec.ports
+kubectl --context kind-codex apply --dry-run=server -f shop.yaml</code></pre>
+
+<h2 id="ca-capstone">Final practicum · The Monday release</h2>
+
+<p>You inherit checkout at 09:00. It needs to serve 150 orders per second after any single zone fails. Each healthy replica sustains 35. The database supports 180 concurrent client connections. Reserve 30 for administration and other work. Each Pod currently opens 24. Deployments permit two surge Pods. You have three zones and a 99.9% success objective.</p>
+
+<aside class="note lab"><p class="note-t">Try it</p><p>Before reading on, sketch the smallest balanced steady fleet, the maximum connection budget per Pod at surge and one reason your first estimate could still be unsafe. Then draft a release gate and a rollback decision.</p></aside>
+
+<h3 id="ca-solution">Worked design</h3>
+
+<p>Five survivors supply 175 orders per second. Seven split 3/2/2 leaves only four after the largest loss. Eight split 3/3/2 leaves five. At surge ten copies share 150 connections, so the theoretical ceiling is fifteen each. The current 24 would demand 240. Terminating copies and other clients may still hold connections. Start below fifteen, use bounded pools and measure whether each replica still sustains 35. If it cannot, revisit the design.</p>
+
+<h3 id="ca-exercise">Round two · Debug under pressure</h3>
+
+<p>At 09:10 desired replicas are eight, eight old copies are available and two new copies are Running but unready. The rollout is stalled. At 09:12 checkout errors remain low but database connections reach 178. The new build opens its pool before checking readiness. Which action would you take first?</p>
+
+<p>Pause further expansion through the delivery owner. Compare pool occupancy by version with readiness failures, connection waits and database saturation. Keep known-good traffic serving. If the previous configuration is compatible, revert the candidate and confirm connections return to baseline as it drains. Adding replicas would increase demand on the scarce resource.</p>
+
+<h3 id="ca-assessment">Score the evidence</h3>
+
+<p>Give yourself one point for each item you can demonstrate to a peer. Draw the request path. Justify the capacity math. Show a failed rollout in the lab. Separate the three health checks. Locate a missing backend. Demonstrate one allowed and one denied request. Show a recovery point from a restore exercise. Explain a rollback boundary. Produce an incident timeline. Defend the design against a cheaper alternative.</p>
+
+<p>Keep a portfolio of diagrams, sanitized evidence, decision records and drill results. Repeat missed tasks without the answer. Ask another engineer to choose a surprise failure and review your recovery. Reading gives you a model. Independent practice and peer review show where it still breaks.</p>
+
+<p class="deeper"><a href="https://kubernetes.io/docs/reference/kubectl/quick-reference/">Go deeper · kubectl and Manifest Quick Reference</a></p>

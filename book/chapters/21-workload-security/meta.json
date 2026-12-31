@@ -1,0 +1,8 @@
+{
+  "lede": "A compromised image should have as little power as possible. Follow the controls from the build machine to the running process.",
+  "learn": [
+    "Separate provenance from scanning",
+    "Harden a container",
+    "Investigate a denied startup safely"
+  ]
+}

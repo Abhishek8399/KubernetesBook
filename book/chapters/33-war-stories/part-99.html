@@ -1,0 +1,55 @@
+<h2 id="c33-capacity">Ten short incident drills</h2>
+
+<p>Read the first two sentences of each drill, cover the rest and choose a discriminating measurement. These fictional incidents use illustrative numbers.</p>
+
+<h3 id="c33-case-hpa">Case 3 · The autoscaler that chased its tail</h3>
+
+<p>09:00 a sale begins. At 09:05 replicas swing from six to thirty and back. The team suspects too few nodes. But pending time is near zero and the latency signal falls sharply just as new replicas warm up. With no scale-down stabilization the controller removes the warm capacity immediately. Hold a safe floor, restore a measured stabilization window and test a queue-based demand signal. Replay the spike and compare oscillation and completed orders.</p>
+
+<h3 id="c33-case-spot">Case 4 · The spot storm and the second outage</h3>
+
+<p>10:12 several interruptible nodes disappear together. At 10:18 routine maintenance evicts the remaining healthy replica of a critical worker. There is no disruption budget. The provider event explains the first loss, while the eviction audit explains the second. Pause maintenance and recover a stable baseline. Add a budget for voluntary changes and spread critical copies onto reliable capacity. Rehearse both losses in sequence.</p>
+
+<h2 id="c33-wire">The network looked healthy</h2>
+
+<h3 id="c33-case-dns">Case 5 · Five seconds on a Friday</h3>
+
+<p>15:01 a new musl-based image rolls out. At 15:10 sporadic lookups take almost exactly five seconds. CoreDNS processing time looks normal. Capture in an isolated reproduction shows paired A and AAAA queries leaving the client while one never arrives at DNS. Search expansion from ndots increases the traffic. Correlated connection-tracking insertion failures on the affected kernel point to a packet race. Roll back the image for relief, test a supported node update and verify repeated dual-stack lookups. The resolver brand alone could not establish the cause.</p>
+
+<h3 id="c33-case-snat">Case 6 · Payments and the 512 ports</h3>
+
+<p>11:00 the pool grows. At 11:07 payment connections time out although internal calls work. The provider reports no matching requests. This cluster’s outbound rule now assigns 512 translated ports per backend and failed allocations rise alongside short-lived connections to one destination. Reuse bounded connections and suppress retry storms. Plan explicit egress capacity and alert on failed allocations. Check fresh connections during the next scale test.</p>
+
+<h3 id="c33-case-ips">Case 7 · Out of addresses at the worst moment</h3>
+
+<p>08:00 an upgrade requests surge nodes. At 08:04 allocation fails despite low Pod counts. Compute quota is healthy. The selected Azure CNI configuration reserves addresses per node including unused Pod seats. Pause the upgrade. Recalculate peak nodes, reserved addresses, other consumers and upgrade overlap. Provision reviewed capacity before retrying a single wave. Track free addresses against the next planned surge.</p>
+
+<h2 id="c33-state">Storage, admission and control</h2>
+
+<h3 id="c33-case-volume">Case 8 · The disk that could not follow</h3>
+
+<p>02:10 a zone disappears. At 02:14 the replacement database Pod stays Pending. More nodes start elsewhere but scheduler events report volume node affinity conflict. The single primary had a zonal disk. Fence it and invoke the tested database recovery plan in a surviving zone. Verify the last committed order. Practice failover with a replicated standby and measure acknowledged writes lost.</p>
+
+<h3 id="c33-case-guard">Case 9 · The guard that locked itself out</h3>
+
+<p>13:00 a node drains. At 13:02 the validation service has no endpoints and replacement Pods fail admission. Inspecting the failing rule shows it covers its own bootstrap path. Use the preapproved narrow recovery procedure with security oversight. Restore the validator, verify an invalid workload is still denied and redesign dependencies with redundant replicas and protected bootstrap scope.</p>
+
+<h3 id="c33-case-etcd">Case 10 · A night of copies</h3>
+
+<p>00:30 a new controller begins rewriting status continuously. At 04:00 writes fail near this cluster’s 2 GiB backend quota. Live object count barely changed, but audit write volume and historical revisions grew rapidly. Stop the writer, preserve recovery evidence and have the control-plane owner follow the space alarm procedure in Chapter 32. Compare status before writing and alert on write rate as well as size.</p>
+
+<h3 id="c33-case-cert">Case 11 · Day 366</h3>
+
+<p>07:00 automation reports an expired certificate. By 07:05 several independent clients fail. A clock check and the actual serving chain identify an expired control-plane leaf in a neglected kubeadm cluster. Follow the coordinated renewal runbook and verify every endpoint with fresh connections. Monitor expiry by owner and rehearse rotation well before the next deadline.</p>
+
+<h3 id="c33-case-human">Case 12 · The wrong terminal</h3>
+
+<p>16:00 a planned lab cleanup begins. At 16:01 production loses a Service. Audit records show a successful deletion from an administrator context. Stop changes, recover the reviewed Service definition and verify routing and orders. Without a source of truth the team had to reconstruct intent from a protected backup. Introduce separate contexts, time-limited elevation and reviewed delivery. Test that the everyday identity cannot repeat the mistake.</p>
+
+<aside class="note lab"><p class="note-t">Try it</p><p>Pick a case and remove the decisive clue. Write a second explanation consistent with everything remaining. Name the cheapest observation that separates the two.</p></aside>
+
+<div class="recap"><p class="note-t">Keep this in mind</p><p>Separate the trigger from the weakness that let it cause harm. Verify that the prevention works under the original trigger.</p></div>
+
+<div class="quiz"><p class="note-t">Check your reasoning</p><details><summary>Why would a disruption budget alone fail to solve Case 4?</summary><p>Spot loss is involuntary. The budget can help with the later drain only. Stable capacity and independent placement address the first loss.</p></details></div>
+
+<p class="deeper"><a href="https://kubernetes.io/docs/tasks/debug/">Go deeper · Incident Case Files</a></p>
